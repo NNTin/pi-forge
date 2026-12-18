@@ -1,0 +1,75 @@
+{
+  description = "pi-forge NixOS images for Raspberry Pi";
+
+  inputs = {
+    # Pi 3, 4 and 5 boards: vendor kernels, firmware, bootloader and SD images.
+    nixos-raspberrypi.url = "github:nvmd/nixos-raspberrypi/main";
+    # The daemon and its NixOS module, pinned to a release tag.
+    emeet-pixyd.url = "github:LarsArtmann/emeet-pixyd/v0.7.0";
+  };
+
+  # Prebuilt vendor kernels: without this cache every image rebuilds the kernel.
+  nixConfig = {
+    extra-substituters = [ "https://nixos-raspberrypi.cachix.org" ];
+    extra-trusted-public-keys = [
+      "nixos-raspberrypi.cachix.org-1:4iMO9LXa8BqhU+Rpg6LQKiGa2lsNh/j2oiYLNOQ5sPI="
+    ];
+  };
+
+  outputs =
+    {
+      self,
+      nixos-raspberrypi,
+      emeet-pixyd,
+      ...
+    }@inputs:
+    let
+      lib = nixos-raspberrypi.inputs.nixpkgs.lib;
+
+      boards = {
+        rpi3 = "raspberry-pi-3";
+        rpi4 = "raspberry-pi-4";
+        rpi5 = "raspberry-pi-5";
+      };
+      # base: NixOS only. emeet: NixOS with emeet-pixyd as a headless appliance.
+      variants = [
+        "base"
+        "emeet"
+      ];
+
+      mkSystem =
+        board: variant:
+        nixos-raspberrypi.lib.nixosSystem {
+          specialArgs = inputs // {
+            piForge = { inherit board variant; };
+          };
+          modules = [
+            {
+              imports = [
+                nixos-raspberrypi.nixosModules.${boards.${board}}.base
+                nixos-raspberrypi.nixosModules.sd-image
+              ];
+            }
+            ./modules/base.nix
+          ]
+          ++ lib.optional (variant == "emeet") ./modules/emeet-pixyd.nix;
+        };
+
+      names = lib.concatMap (board: map (variant: { inherit board variant; }) variants) (
+        lib.attrNames boards
+      );
+      nameOf = { board, variant }: "${board}-${variant}";
+    in
+    {
+      nixosConfigurations = lib.listToAttrs (
+        map (n: lib.nameValuePair (nameOf n) (mkSystem n.board n.variant)) names
+      );
+
+      # nix build .#images.rpi4-emeet
+      images = lib.listToAttrs (
+        map (
+          n: lib.nameValuePair (nameOf n) self.nixosConfigurations.${nameOf n}.config.system.build.sdImage
+        ) names
+      );
+    };
+}
