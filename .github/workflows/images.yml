@@ -1,0 +1,139 @@
+name: Build Raspberry Pi images
+
+on:
+  pull_request:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ao:
+    name: Build NNTin AO ARM64 bundle
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - name: Check out pi-forge
+        uses: actions/checkout@v4
+      - name: Check out pinned NNTin AO
+        uses: actions/checkout@v4
+        with:
+          repository: NNTin/ao
+          ref: 1746bc5f95e11ccb17cfc4fc1bb9b6c57bd5d832
+          path: ao
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: ao/backend/go.mod
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y build-essential file pkg-config
+      - name: Build host bundle from the fork
+        working-directory: ao
+        run: |
+          set -euo pipefail
+          version="$(tr -d '[:space:]' < deploy/nntin/UPSTREAM_VERSION)"
+          npm --prefix frontend pkg set "version=${version#v}"
+          npm --prefix frontend run build:daemon
+          npm --prefix frontend run build:tmux
+          npm --prefix frontend run build:acp-runtime
+          npm --prefix frontend run build:host
+      - name: Verify the ARM64 host bundle
+        run: |
+          set -euo pipefail
+          mkdir check
+          tar -xzf ao/frontend/dist-host/ao-host-linux-arm64.tar.gz -C check
+          file check/resources/daemon/ao | grep -q 'ARM aarch64'
+          check/resources/daemon/ao version
+          check/resources/acp-runtime/node/bin/node --version
+          check/resources/tmux/bin/tmux -V
+          git -C ao rev-parse HEAD > ao-revision
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ao-host
+          path: |
+            ao/frontend/dist-host/ao-host-linux-arm64.tar.gz
+            ao-revision
+          if-no-files-found: error
+          retention-days: 7
+
+  images:
+    name: Build and verify images
+    needs: ao
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check out pinned pi-gen
+        uses: actions/checkout@v4
+        with:
+          repository: RPi-Distro/pi-gen
+          ref: ac7da68984dee90bee0e581a3dd2af067ec824bd
+          path: pi-gen
+      - uses: actions/download-artifact@v4
+        with:
+          name: ao-host
+          path: ao-artifact
+      - name: Prepare image stages
+        run: |
+          set -euo pipefail
+          cp image/config pi-gen/config
+          cp -a image/stage-ao pi-gen/stage-ao
+          mkdir -p pi-gen/stage-ao/00-ao/files
+          cp ao-artifact/ao/frontend/dist-host/ao-host-linux-arm64.tar.gz pi-gen/stage-ao/00-ao/files/
+          cp ao-artifact/ao-revision pi-gen/stage-ao/00-ao/files/
+          cp image/ao.service pi-gen/stage-ao/00-ao/files/
+          chmod +x pi-gen/stage-ao/prerun.sh pi-gen/stage-ao/00-ao/01-run.sh
+      - name: Build base and AO images
+        working-directory: pi-gen
+        run: ./build-docker.sh
+      - name: Verify images and generate checksums
+        run: |
+          set -euo pipefail
+          mkdir release
+          for variant in lite ao; do
+            image="pi-gen/deploy/pi-forge-${variant}.img.xz"
+            test -s "$image"
+            test "$(stat -c %s "$image")" -lt 2147483648
+            sudo bash image/verify-image.sh "$image" "$variant"
+            cp "$image" release/
+          done
+          (cd release && sha256sum pi-forge-lite.img.xz pi-forge-ao.img.xz > SHA256SUMS)
+          cp ao-artifact/ao-revision release/AO_REVISION
+      - uses: actions/upload-artifact@v4
+        with:
+          name: images
+          path: release/*
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish prerelease
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: images
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: images
+          path: release
+      - name: Verify and publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          (cd release && sha256sum -c SHA256SUMS)
+          gh release create "$TAG" release/pi-forge-lite.img.xz release/pi-forge-ao.img.xz release/SHA256SUMS release/AO_REVISION \
+            --verify-tag --draft --prerelease --title "pi-forge $TAG" \
+            --notes "Raspberry Pi OS Lite 64-bit base and NNTin AO images. Prerelease: hardware compatibility and client authentication require validation. AO source revision is in AO_REVISION. Verify SHA256SUMS before flashing; configure credentials per device."
+          id="$(gh api "repos/$GH_REPO/releases?per_page=100" --paginate | jq -r --arg tag "$TAG" '.[] | select(.tag_name == $tag) | .id')"
+          [[ "$id" =~ ^[0-9]+$ ]]
+          gh api --method PATCH "repos/$GH_REPO/releases/$id" -F draft=false --silent

@@ -1,0 +1,18 @@
+[Unit]
+Description=NNTin AO host
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ao
+Group=ao
+Environment=HOME=/var/lib/ao
+Environment=AO_PORT=3001
+Environment=PATH=/var/lib/ao/.local/bin:/var/lib/ao/.ao/bin:/opt/ao-host/resources/acp-runtime/node/bin:/opt/ao-host/resources/tmux/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/opt/ao-host/resources/daemon/ao daemon
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

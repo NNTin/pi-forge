@@ -1,0 +1,8 @@
+IMG_NAME='pi-forge'
+IMG_FILENAME='pi-forge'
+ARCHIVE_FILENAME='pi-forge'
+PI_GEN_RELEASE='pi-forge'
+RELEASE='trixie'
+DEPLOY_COMPRESSION='xz'
+COMPRESSION_LEVEL='6'
+STAGE_LIST='stage0 stage1 stage2 stage-ao'
