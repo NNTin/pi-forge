@@ -17,19 +17,20 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Check out pi-forge
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
       - name: Check out pinned NNTin AO
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: NNTin/ao
           ref: 1746bc5f95e11ccb17cfc4fc1bb9b6c57bd5d832
           path: ao
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: ao/backend/go.mod
+          cache-dependency-path: ao/backend/go.sum
       - name: Install build dependencies
         run: sudo apt-get update && sudo apt-get install -y build-essential file pkg-config
       - name: Build host bundle from the fork
@@ -52,7 +53,7 @@ jobs:
           check/resources/acp-runtime/node/bin/node --version
           check/resources/tmux/bin/tmux -V
           git -C ao rev-parse HEAD > ao-revision
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ao-host
           path: |
@@ -67,16 +68,16 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 180
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Test Imager manifest generation
         run: python3 -m unittest discover -s image -p 'test_*.py'
       - name: Check out pinned pi-gen
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: RPi-Distro/pi-gen
           ref: ac7da68984dee90bee0e581a3dd2af067ec824bd
           path: pi-gen
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: ao-host
           path: ao-artifact
@@ -109,7 +110,7 @@ jobs:
           python3 image/create-imager-manifest.py release "$GITHUB_REPOSITORY" "$MANIFEST_TAG"
           (cd release && sha256sum pi-forge-lite.img.xz pi-forge-ao.img.xz pi-forge.rpi-imager-manifest > SHA256SUMS)
           cp ao-artifact/ao-revision release/AO_REVISION
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: images
           path: release/*
@@ -124,7 +125,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: images
           path: release
