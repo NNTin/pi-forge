@@ -15,11 +15,11 @@ each supported model.
 
 ## Flashing with customization
 
-1. Install a current Raspberry Pi Imager 2.x and download
-   `pi-forge.rpi-imager-manifest` from the desired GitHub release.
-2. Open that manifest with Imager, or select it under **App Options → Content
-   Repository → Use custom file**. Alternatively launch
-   `rpi-imager --repo /path/to/pi-forge.rpi-imager-manifest`.
+1. Install a current Raspberry Pi Imager 2.x. Under **App Options → Content
+   Repository → Use custom URL**, enter the permanent manifest URL:
+   `https://nntin.xyz/pi-forge/imager/pi-forge.rpi-imager-manifest`.
+   Apply and restart Imager if prompted. Alternatively launch
+   `rpi-imager --repo https://nntin.xyz/pi-forge/imager/pi-forge.rpi-imager-manifest`.
 3. Select your Pi model and either pi-forge Lite or pi-forge AO from the OS
    list. Do **not** select the downloaded `.img.xz` using **Use custom**:
    this bypasses the metadata needed for customization.
@@ -27,9 +27,10 @@ each supported model.
    in Imager's customization screens before writing. Pi 3 Model B requires
    2.4 GHz Wi-Fi. Protect the card and any customized configuration.
 
-The manifest downloads the matching release image and verifies its decompressed
-SHA-256 in Imager. Customization and first boot still need hardware testing.
-The existing v0.1.0 release does not have a manifest.
+The [pi-forge website](https://nntin.xyz/pi-forge/) updates the manifest to the
+newest published release, including prereleases. Imager downloads the matching
+release image and verifies its decompressed SHA-256. First boot still needs
+hardware testing. The existing v0.1.0 release does not have a manifest.
 
 ## Building and releases
 
@@ -54,4 +55,4 @@ expose an AO listener until it is configured and authenticated.
 Back up `/var/lib/ao` before replacing a card or upgrading. An image reflash
 overwrites the card and therefore destroys its data.
 
-The image selector website and remote provisioning are future work.
+Remote provisioning is future work.

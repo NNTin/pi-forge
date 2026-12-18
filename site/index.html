@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Raspberry Pi OS images with optional NNTin AO.">
+  <title>pi-forge — Raspberry Pi images</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="./">pi-forge</a>
+    <nav aria-label="Main navigation">
+      <a href="#images">Images</a>
+      <a href="#setup">Setup</a>
+      <a href="https://github.com/NNTin/pi-forge">GitHub</a>
+    </nav>
+  </header>
+  <main>
+    <section class="hero">
+      <p class="eyebrow">RASPBERRY PI OS · 64-BIT</p>
+      <h1>A fresh start for your Raspberry Pi.</h1>
+      <p class="lead">Choose a lightweight base image or start with the NNTin AO host already bundled.</p>
+      <a class="button" href="#setup">Get started <span aria-hidden="true">→</span></a>
+      <p class="release"><span class="badge">{{status}}</span> <a href="{{release_url}}">{{version}} release notes</a></p>
+    </section>
+    <section id="images">
+      <div class="section-heading">
+        <p class="eyebrow">CHOOSE YOUR IMAGE</p>
+        <h2>One foundation, two options.</h2>
+      </div>
+      <div class="cards">
+        <article class="card">
+          <p class="card-label">01 / THE ESSENTIALS</p>
+          <h3>pi-forge Lite</h3>
+          <p>Raspberry Pi OS Lite without AO. A minimal base for your own projects.</p>
+          <a href="{{lite_url}}">Download Lite <span aria-hidden="true">↗</span></a>
+        </article>
+        <article class="card card-accent">
+          <p class="card-label">02 / AO INCLUDED</p>
+          <h3>pi-forge AO</h3>
+          <p>The same lightweight OS with the NNTin AO ARM64 host bundle and service.</p>
+          <a href="{{ao_url}}">Download AO <span aria-hidden="true">↗</span></a>
+        </article>
+      </div>
+      <p class="fineprint">Both images are compressed <code>.img.xz</code> files. <a href="{{sums_url}}">Download SHA-256 checksums</a>.</p>
+    </section>
+    <section id="setup" class="setup">
+      <div class="section-heading">
+        <p class="eyebrow">QUICK START</p>
+        <h2>Ready in a few steps.</h2>
+        <p>Use a 32 GB or larger microSD card and Raspberry Pi Imager 2.x.</p>
+      </div>
+      <ol class="steps">
+        <li><strong>Set the image repository.</strong> In Imager, open App Options, edit the Content Repository, and choose a custom URL. Paste this permanent address:
+          <div class="manifest"><a href="./imager/pi-forge.rpi-imager-manifest">https://nntin.xyz/pi-forge/imager/pi-forge.rpi-imager-manifest</a></div>
+        </li>
+        <li><strong>Choose your image.</strong> Apply and restart if prompted, select your Pi, then select pi-forge Lite or pi-forge AO. Do not select “Use custom” for the image file.</li>
+        <li><strong>Customize and write.</strong> Set a unique hostname and user, configure Wi-Fi and enable SSH with your public key. Write the card, eject it safely, and boot.</li>
+      </ol>
+      <p class="fineprint">The repository URL stays the same as releases change. The Pi 3 Model B uses 2.4 GHz Wi-Fi.</p>
+    </section>
+    <section class="details">
+      <div>
+        <p class="eyebrow">COMPATIBILITY</p>
+        <h2>Built for Pi.</h2>
+        <p>Target models: Raspberry Pi 3 Model B v1.2, Pi 4 and Pi 5. Hardware compatibility and first boot still need validation.</p>
+      </div>
+      <div>
+        <p class="eyebrow">SECURITY &amp; AO</p>
+        <h2>Private by default.</h2>
+        <p>Images contain no device credentials. Keep your customized card secure. AO runs locally; remote access, Cloudflare and client authentication are not configured automatically. Do not expose an unauthenticated AO listener.</p>
+      </div>
+    </section>
+  </main>
+  <footer>
+    <span>pi-forge · A project by NNTin</span>
+    <a href="https://github.com/NNTin/pi-forge">Source &amp; documentation ↗</a>
+  </footer>
+</body>
+</html>
