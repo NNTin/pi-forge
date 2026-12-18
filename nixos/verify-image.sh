@@ -4,9 +4,9 @@
 #   verify-image.sh IMAGE.img.xz base|emeet
 #
 # The image must hold no credentials, SSH host keys or device identity, and the
-# emeet-pixyd daemon only in the emeet variant. NixOS creates /etc and the
-# running system at boot, so the root partition is checked through the Nix store
-# and the system profile.
+# emeet-pixyd daemon only in the emeet variant. The image's root has no /etc and
+# no system profile: NixOS creates them at boot from the system in the Nix
+# store, so the root is checked through the store.
 set -euo pipefail
 
 if [[ $# != 2 || ( "$2" != base && "$2" != emeet ) ]]; then
@@ -47,7 +47,7 @@ for customised in user-data network-config; do
 done
 [[ -f "$boot/config.txt" ]] || fail "config.txt is missing: the Pi would not boot"
 
-[[ -L "$root/nix/var/nix/profiles/system" ]] || fail "no system profile: this is not a NixOS root"
+[[ -f "$root/nix-path-registration" ]] || fail "no Nix store registration: this is not a NixOS SD image root"
 ls -d "$root"/nix/store/*-nixos-system-* >/dev/null 2>&1 || fail "no NixOS system in the store"
 
 if find "$root" -xdev \( -name 'ssh_host_*_key*' -o -name authorized_keys -o -name '*.nmconnection' \) -print -quit | grep -q .; then
