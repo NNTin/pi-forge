@@ -13,10 +13,28 @@ key using Raspberry Pi Imager when flashing. Do not use shared passwords or
 publish customized images. The first release is a prerelease until tested on
 each supported model.
 
+## Flashing with customization
+
+1. Install a current Raspberry Pi Imager 2.x and download
+   `pi-forge.rpi-imager-manifest` from the desired GitHub release.
+2. Open that manifest with Imager, or select it under **App Options → Content
+   Repository → Use custom file**. Alternatively launch
+   `rpi-imager --repo /path/to/pi-forge.rpi-imager-manifest`.
+3. Select your Pi model and either pi-forge Lite or pi-forge AO from the OS
+   list. Do **not** select the downloaded `.img.xz` using **Use custom**:
+   this bypasses the metadata needed for customization.
+4. Configure a unique hostname and user, Wi-Fi, and SSH with your public key
+   in Imager's customization screens before writing. Pi 3 Model B requires
+   2.4 GHz Wi-Fi. Protect the card and any customized configuration.
+
+The manifest downloads the matching release image and verifies its decompressed
+SHA-256 in Imager. Customization and first boot still need hardware testing.
+The existing v0.1.0 release does not have a manifest.
+
 ## Building and releases
 
 Push a `v*` tag to run the image workflow and publish a prerelease with both
-compressed images and SHA-256 checksums. Pull requests build and validate but
+compressed images, an Imager manifest and SHA-256 checksums. Pull requests build and validate but
 do not publish. The workflow pins pi-gen and the AO source commit. The image
 build uses the official pi-gen ARM64 stages and an ARM64 GitHub-hosted runner.
 The AO bundle contains the fork-built daemon, ACP runtime and tmux.

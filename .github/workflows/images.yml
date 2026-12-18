@@ -68,6 +68,8 @@ jobs:
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
+      - name: Test Imager manifest generation
+        run: python3 -m unittest discover -s image -p 'test_*.py'
       - name: Check out pinned pi-gen
         uses: actions/checkout@v4
         with:
@@ -92,6 +94,8 @@ jobs:
         working-directory: pi-gen
         run: ./build-docker.sh
       - name: Verify images and generate checksums
+        env:
+          MANIFEST_TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'v0.0.0-test' }}
         run: |
           set -euo pipefail
           mkdir release
@@ -102,7 +106,8 @@ jobs:
             sudo bash image/verify-image.sh "$image" "$variant"
             cp "$image" release/
           done
-          (cd release && sha256sum pi-forge-lite.img.xz pi-forge-ao.img.xz > SHA256SUMS)
+          python3 image/create-imager-manifest.py release "$GITHUB_REPOSITORY" "$MANIFEST_TAG"
+          (cd release && sha256sum pi-forge-lite.img.xz pi-forge-ao.img.xz pi-forge.rpi-imager-manifest > SHA256SUMS)
           cp ao-artifact/ao-revision release/AO_REVISION
       - uses: actions/upload-artifact@v4
         with:
@@ -131,9 +136,9 @@ jobs:
         run: |
           set -euo pipefail
           (cd release && sha256sum -c SHA256SUMS)
-          gh release create "$TAG" release/pi-forge-lite.img.xz release/pi-forge-ao.img.xz release/SHA256SUMS release/AO_REVISION \
+          gh release create "$TAG" release/pi-forge-lite.img.xz release/pi-forge-ao.img.xz release/pi-forge.rpi-imager-manifest release/SHA256SUMS release/AO_REVISION \
             --verify-tag --draft --prerelease --title "pi-forge $TAG" \
-            --notes "Raspberry Pi OS Lite 64-bit base and NNTin AO images. Prerelease: hardware compatibility and client authentication require validation. AO source revision is in AO_REVISION. Verify SHA256SUMS before flashing; configure credentials per device."
+            --notes "Raspberry Pi OS Lite 64-bit base and NNTin AO images. Prerelease: hardware compatibility and client authentication require validation. AO source revision is in AO_REVISION. Verify SHA256SUMS before flashing. To enable Imager customization, open pi-forge.rpi-imager-manifest with Raspberry Pi Imager and select an image from the list; do not use 'Use custom'. Configure credentials per device."
           id="$(gh api "repos/$GH_REPO/releases?per_page=100" --paginate | jq -r --arg tag "$TAG" '.[] | select(.tag_name == $tag) | .id')"
           [[ "$id" =~ ^[0-9]+$ ]]
           gh api --method PATCH "repos/$GH_REPO/releases/$id" -F draft=false --silent
