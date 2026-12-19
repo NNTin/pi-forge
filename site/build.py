@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import tempfile
 
-
+MANIFEST = "pi-forge-combined.rpi-imager-manifest"
 MANIFESTS = (
     "pi-forge.rpi-imager-manifest",
     "pi-forge-nixos.rpi-imager-manifest",
@@ -167,23 +167,23 @@ def build_site(release, manifest_paths, sums_path, output):
 
     # Generate download links for every discovered image.
     image_links = "\n".join(
-    (
-        '<article class="card">'
-        f'<p class="card-label">{i:02d} / PI-FORGE IMAGE</p>'
-        f'<h3>{html.escape(name.removesuffix(".img.xz").replace("pi-forge-", "pi-forge ").title())}</h3>'
-        f'<p>Raspberry Pi OS image: {html.escape(name)}</p>'
-        f'<a href="{html.escape(asset["browser_download_url"], quote=True)}">'
-        f'Download image <span aria-hidden="true">↗</span></a>'
-        '</article>'
-    )
-    for i, (name, asset) in enumerate(sorted(images.items()), 1)
+        (
+            '<article class="card">'
+            f'<p class="card-label">{i:02d} / PI-FORGE IMAGE</p>'
+            f'<h3>{html.escape(name.removesuffix(".img.xz").replace("pi-forge-", "pi-forge ").title())}</h3>'
+            f'<p>Raspberry Pi image: {html.escape(name)}</p>'
+            f'<a href="{html.escape(asset["browser_download_url"], quote=True)}">'
+            'Download image <span aria-hidden="true">↗</span></a>'
+            '</article>'
+        )
+        for i, (name, asset) in enumerate(sorted(images.items()), 1)
     )
 
     values = {
         "version": release["tag_name"],
         "status": "Prerelease" if release["prerelease"] else "Release",
         "release_url": release["html_url"],
-        "images_html": f"<ul>\n{image_links}\n</ul>",
+        "images_html": image_links,
         "sums_url": assets[CHECKSUMS]["browser_download_url"],
     }
 
@@ -210,18 +210,63 @@ def build_site(release, manifest_paths, sums_path, output):
         output / "style.css"
     )
 
+    # Build one combined Raspberry Pi Imager manifest.
+    combined_manifest = {
+        "imager": {},
+        "os_list": [],
+    }
+
+    for name, path in manifest_paths.items():
+        manifest = json.loads(
+            path.read_text(encoding="utf-8")
+        )
+
+        # Merge Imager metadata and device definitions.
+        for key, value in manifest.get("imager", {}).items():
+            if key == "devices":
+                existing = combined_manifest["imager"].setdefault(
+                    "devices", []
+                )
+
+                for device in value:
+                    if device not in existing:
+                        existing.append(device)
+            else:
+                if (
+                    key in combined_manifest["imager"]
+                    and combined_manifest["imager"][key] != value
+                ):
+                    raise ValueError(
+                        f"Conflicting Imager metadata: {key}"
+                    )
+
+                combined_manifest["imager"][key] = value
+
+        # Append all image entries.
+        combined_manifest["os_list"].extend(
+            manifest["os_list"]
+        )
+
+    # Publish only the combined manifest at the stable URL.
     imager_dir = output / "imager"
     imager_dir.mkdir(exist_ok=True)
 
-    for name, path in manifest_paths.items():
-        shutil.copyfile(path, imager_dir / name)
+    combined_path = imager_dir / MANIFEST
+
+    combined_path.write_text(
+        json.dumps(combined_manifest, indent=2) + "\n",
+        encoding="utf-8",
+    )
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
 
-    repository = os.environ["GITHUB_REPOSITORY"]
+    repository = os.environ.get(
+        "GITHUB_REPOSITORY",
+        "NNTin/pi-forge",
+    )
 
     lines = subprocess.check_output(
         [

@@ -178,15 +178,41 @@ class WebsiteBuildTest(unittest.TestCase):
             url = self.assets[name]["browser_download_url"]
             self.assertIn(url, page)
 
-        # Both manifests must be copied to the stable directory.
-        for manifest_name, source_path in self.manifest_paths.items():
-            destination = output / "imager" / manifest_name
+        # The combined manifest must be published.
+        destination = output / "imager" / build.MANIFEST
 
-            self.assertTrue(destination.is_file())
-            self.assertEqual(
-                destination.read_bytes(),
-                source_path.read_bytes(),
-            )
+        self.assertTrue(destination.is_file())
+
+        combined = json.loads(destination.read_text(encoding="utf-8"))
+
+        # All source manifest entries must be present.
+        expected_entries = [
+            entry
+            for entries in self.entries.values()
+            for entry in entries
+        ]
+
+        self.assertEqual(
+            len(combined["os_list"]),
+            len(expected_entries),
+        )
+
+        expected_urls = {
+            entry["url"] for entry in expected_entries
+        }
+
+        actual_urls = {
+            entry["url"] for entry in combined["os_list"]
+        }
+
+        self.assertEqual(actual_urls, expected_urls)
+
+        # Source manifests should not be published separately.
+        for manifest_name in self.manifest_paths:
+            if manifest_name != build.MANIFEST:
+                self.assertFalse(
+                    (output / "imager" / manifest_name).exists()
+                )
 
         self.assertTrue((output / "style.css").is_file())
 
