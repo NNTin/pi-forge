@@ -92,3 +92,9 @@ UI uses the same network allowlist. Imager's Raspberry Pi OS hardware,
 Raspberry Pi Connect and regional settings are configured separately in NixOS.
 Keep the customized card private because the firmware partition holds the
 Imager settings.
+
+Run the first-boot test from the repository root with
+`nix build --print-build-logs ./nixos#checks.x86_64-linux.imager-first-boot`.
+The test gives a NixOS VM an Imager-style FAT partition and checks the hostname,
+SSH login, and NetworkManager Wi-Fi profile before and after a reboot. The
+image workflow also checks the board-specific SD images before upload.

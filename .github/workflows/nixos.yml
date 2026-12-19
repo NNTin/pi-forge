@@ -23,9 +23,9 @@ permissions:
 
 jobs:
   check:
-    name: Test tools and evaluate every image
+    name: Test first boot and evaluate every image
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - name: Test the first-boot tools and Imager manifest
@@ -46,6 +46,9 @@ jobs:
             nix eval --raw ".#images.${image}.drvPath" >/dev/null
             echo "evaluated ${image}"
           done
+      - name: Boot a NixOS VM with Raspberry Pi Imager settings
+        working-directory: nixos
+        run: nix build --print-build-logs --no-link .#checks.x86_64-linux.imager-first-boot
 
   plan:
     name: Select images

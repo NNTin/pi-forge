@@ -71,5 +71,12 @@
           n: lib.nameValuePair (nameOf n) self.nixosConfigurations.${nameOf n}.config.system.build.sdImage
         ) names
       );
+
+      checks.x86_64-linux.imager-first-boot =
+        let
+          pkgs = import nixos-raspberrypi.inputs.nixpkgs { system = "x86_64-linux"; };
+          image = self.nixosConfigurations.rpi4-base.config;
+        in
+        pkgs.testers.runNixOSTest (import ./tests/imager-first-boot.nix { inherit image nixos-raspberrypi; });
     };
 }
