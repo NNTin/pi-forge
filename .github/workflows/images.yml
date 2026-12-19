@@ -15,14 +15,6 @@ on:
           - nixos
           - both
         default: raspberry-pi-os
-      images:
-        description: 'NixOS images to build, space separated (for example "rpi4-base rpi4-emeet")'
-        default: 'rpi4-base rpi4-emeet'
-        required: true
-      draft_release:
-        description: Attach the selected NixOS images to a draft prerelease for testing
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -36,21 +28,26 @@ jobs:
     steps:
       - name: Check out pi-forge
         uses: actions/checkout@v7
+
       - name: Check out pinned NNTin AO
         uses: actions/checkout@v7
         with:
           repository: NNTin/ao
           ref: 1746bc5f95e11ccb17cfc4fc1bb9b6c57bd5d832
           path: ao
+
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+
       - uses: actions/setup-go@v7
         with:
           go-version-file: ao/backend/go.mod
           cache-dependency-path: ao/backend/go.sum
+
       - name: Install build dependencies
         run: sudo apt-get update && sudo apt-get install -y build-essential file pkg-config
+
       - name: Build host bundle from the fork
         working-directory: ao
         run: |
@@ -61,6 +58,7 @@ jobs:
           npm --prefix frontend run build:tmux
           npm --prefix frontend run build:acp-runtime
           npm --prefix frontend run build:host
+
       - name: Verify the ARM64 host bundle
         run: |
           set -euo pipefail
@@ -71,6 +69,7 @@ jobs:
           check/resources/acp-runtime/node/bin/node --version
           check/resources/tmux/bin/tmux -V
           git -C ao rev-parse HEAD > ao-revision
+
       - uses: actions/upload-artifact@v7
         with:
           name: ao-host
@@ -81,24 +80,28 @@ jobs:
           retention-days: 7
 
   images:
-    name: Build and verify images
+    name: Build and verify Raspberry Pi OS images
     needs: ao
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v7
+
       - name: Test Imager manifest generation
         run: python3 -m unittest discover -s image -p 'test_*.py'
+
       - name: Check out pinned pi-gen
         uses: actions/checkout@v7
         with:
           repository: RPi-Distro/pi-gen
           ref: ac7da68984dee90bee0e581a3dd2af067ec824bd
           path: pi-gen
+
       - uses: actions/download-artifact@v8
         with:
           name: ao-host
           path: ao-artifact
+
       - name: Prepare image stages
         run: |
           set -euo pipefail
@@ -109,9 +112,11 @@ jobs:
           cp ao-artifact/ao-revision pi-gen/stage-ao/00-ao/files/
           cp image/ao.service pi-gen/stage-ao/00-ao/files/
           chmod +x pi-gen/stage-ao/prerun.sh pi-gen/stage-ao/00-ao/01-run.sh
+
       - name: Build base and AO images
         working-directory: pi-gen
         run: ./build-docker.sh
+
       - name: Verify images and generate checksums
         env:
           MANIFEST_TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'v0.0.0-test' }}
@@ -128,6 +133,7 @@ jobs:
           python3 image/create-imager-manifest.py release "$GITHUB_REPOSITORY" "$MANIFEST_TAG"
           (cd release && sha256sum pi-forge-lite.img.xz pi-forge-ao.img.xz pi-forge.rpi-imager-manifest > SHA256SUMS)
           cp ao-artifact/ao-revision release/AO_REVISION
+
       - uses: actions/upload-artifact@v7
         with:
           name: images
@@ -142,16 +148,19 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
+
       - name: Test the first-boot tools and Imager manifest
         run: |
           pip install pyyaml
           python3 -m unittest discover -s nixos/tests -p 'test_*.py'
           python3 -m unittest discover -s image -p 'test_imager_manifest.py'
+
       - uses: cachix/install-nix-action@v32
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
             accept-flake-config = true
+
       - name: Evaluate all six image configurations
         working-directory: nixos
         run: |
@@ -160,6 +169,7 @@ jobs:
             nix eval --raw ".#images.${image}.drvPath" >/dev/null
             echo "evaluated ${image}"
           done
+
       - name: Boot a NixOS VM with Raspberry Pi Imager settings
         working-directory: nixos
         run: nix build --print-build-logs --no-link .#checks.x86_64-linux.imager-first-boot
@@ -172,19 +182,9 @@ jobs:
       matrix: ${{ steps.select.outputs.matrix }}
     steps:
       - id: select
-        env:
-          IMAGES: ${{ inputs.images }}
         run: |
           set -euo pipefail
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            images=(rpi3-base rpi3-emeet rpi4-base rpi4-emeet rpi5-base rpi5-emeet)
-          else
-            read -r -d '' -a images <<< "$IMAGES" || true
-          fi
-          (( ${#images[@]} > 0 )) || { echo "Select at least one NixOS image" >&2; exit 1; }
-          for image in "${images[@]}"; do
-            [[ "$image" =~ ^rpi[345]-(base|emeet)$ ]] || { echo "Unknown image: $image" >&2; exit 1; }
-          done
+          images=(rpi3-base rpi3-emeet rpi4-base rpi4-emeet rpi5-base rpi5-emeet)
           echo "matrix=$(printf '%s\n' "${images[@]}" | jq -R . | jq -sc '{image: unique}')" >> "$GITHUB_OUTPUT"
 
   nixos-image:
@@ -197,18 +197,22 @@ jobs:
       matrix: ${{ fromJSON(needs.nixos-plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v7
+
       - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
           df -h /
+
       - uses: cachix/install-nix-action@v32
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
             accept-flake-config = true
+
       - name: Build the SD image
         working-directory: nixos
         run: nix build --print-build-logs --out-link result ".#images.${{ matrix.image }}"
+
       - name: Compress, verify and checksum
         run: |
           set -euo pipefail
@@ -223,40 +227,13 @@ jobs:
           sudo bash nixos/verify-image.sh "release/pi-forge-nixos-${variant}-${board}.img.xz" "$variant"
           (cd release && sha256sum ./*.img.xz > "${board}-${variant}.sha256")
           ls -l release
+
       - uses: actions/upload-artifact@v7
         with:
           name: nixos-${{ matrix.image }}
           path: release/*
           if-no-files-found: error
           retention-days: 7
-
-  nixos-draft:
-    name: Draft prerelease for testing
-    if: github.event_name == 'workflow_dispatch' && inputs.draft_release
-    needs: nixos-image
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: nixos-*
-          path: release
-          merge-multiple: true
-      - name: Create the draft
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          (cd release && cat ./*.sha256 > SHA256SUMS && rm ./*.sha256 && sha256sum -c SHA256SUMS)
-          tag="nixos-test-${GITHUB_RUN_ID}"
-          python3 image/create-imager-manifest.py --nixos release "$GITHUB_REPOSITORY" "$tag"
-          (cd release && sha256sum pi-forge-nixos.rpi-imager-manifest >> SHA256SUMS)
-          gh release create "$tag" release/* --draft --prerelease \
-            --target "$GITHUB_SHA" --title "NixOS test build ${GITHUB_RUN_ID}" \
-            --notes "Untested prototype images from ${GITHUB_SHA}. Not for general use."
 
   release:
     name: Publish Raspberry Pi OS and NixOS prerelease
@@ -270,19 +247,23 @@ jobs:
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v7
+
       - name: Free disk space for release assets
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc || true
           df -h /
+
       - uses: actions/download-artifact@v8
         with:
           name: images
           path: release
+
       - uses: actions/download-artifact@v8
         with:
           pattern: nixos-*
           path: release
           merge-multiple: true
+
       - name: Verify and assemble release assets
         env:
           TAG: ${{ github.ref_name }}
@@ -302,6 +283,7 @@ jobs:
           )
           python3 image/create-imager-manifest.py --nixos release "$GITHUB_REPOSITORY" "$TAG"
           (cd release && sha256sum pi-forge-nixos.rpi-imager-manifest >> SHA256SUMS && sha256sum -c SHA256SUMS)
+
       - name: Publish verified assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
