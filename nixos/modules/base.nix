@@ -34,10 +34,6 @@ in
   };
 
   config = {
-    # Enable HDMI hotplug on Raspberry Pi 3 Model B only.
-    hardware.raspberry-pi.extra-config = lib.mkIf (piForge.board == "rpi3") ''
-      hdmi_force_hotplug=1
-    '';
     system.stateVersion = lib.trivial.release;
     image.baseName = lib.mkForce "pi-forge-nixos-${piForge.variant}-${piForge.board}";
     sdImage.compressImage = false;

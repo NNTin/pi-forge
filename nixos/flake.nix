@@ -52,6 +52,7 @@
             }
             ./modules/base.nix
           ]
+          ++ lib.optional (board == "rpi3") ./modules/rpi3-hdmi.nix
           ++ lib.optional (variant == "emeet") ./modules/emeet-pixyd.nix;
         };
 
