@@ -5,6 +5,8 @@ on:
     paths:
       - 'nixos/**'
       - '.github/workflows/nixos.yml'
+      - 'image/create-imager-manifest.py'
+      - 'image/test_imager_manifest.py'
   workflow_dispatch:
     inputs:
       images:
@@ -26,10 +28,11 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-      - name: Test the first-boot tools
+      - name: Test the first-boot tools and Imager manifest
         run: |
           pip install pyyaml
           python3 -m unittest discover -s nixos/tests -p 'test_*.py'
+          python3 -m unittest discover -s image -p 'test_imager_manifest.py'
       - uses: cachix/install-nix-action@v32
         with:
           extra_nix_config: |
@@ -112,6 +115,7 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           pattern: nixos-*
@@ -124,6 +128,9 @@ jobs:
         run: |
           set -euo pipefail
           (cd release && cat ./*.sha256 > SHA256SUMS && rm ./*.sha256 && sha256sum -c SHA256SUMS)
-          gh release create "nixos-test-${GITHUB_RUN_ID}" release/* --draft --prerelease \
+          tag="nixos-test-${GITHUB_RUN_ID}"
+          python3 image/create-imager-manifest.py --nixos release "$GITHUB_REPOSITORY" "$tag"
+          (cd release && sha256sum pi-forge-nixos.rpi-imager-manifest >> SHA256SUMS)
+          gh release create "$tag" release/* --draft --prerelease \
             --target "$GITHUB_SHA" --title "NixOS test build ${GITHUB_RUN_ID}" \
             --notes "Untested prototype images from ${GITHUB_SHA}. Not for general use."

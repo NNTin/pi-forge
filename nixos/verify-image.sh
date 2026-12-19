@@ -42,7 +42,7 @@ root="$work/root"
 [[ "$(blkid -s LABEL -o value "${loop}p1")" == FIRMWARE ]] || fail "the firmware partition is not labelled FIRMWARE (cloud-init looks for it)"
 [[ -s "$boot/meta-data" ]] || fail "meta-data is missing: cloud-init's NoCloud datasource needs it"
 [[ -f "$boot/allowed-subnets" ]] || fail "allowed-subnets is missing"
-for customised in user-data network-config; do
+for customised in user-data network-config vendor-data firstrun.sh rpi-preseed.toml; do
 	[[ ! -e "$boot/$customised" ]] || fail "$customised is part of the image: it would hold device settings"
 done
 [[ -f "$boot/config.txt" ]] || fail "config.txt is missing: the Pi would not boot"
@@ -50,9 +50,8 @@ done
 [[ -f "$root/nix-path-registration" ]] || fail "no Nix store registration: this is not a NixOS SD image root"
 ls -d "$root"/nix/store/*-nixos-system-* >/dev/null 2>&1 || fail "no NixOS system in the store"
 
-if find "$root" -xdev \( -name 'ssh_host_*_key*' -o -name authorized_keys -o -name '*.nmconnection' \) -print -quit | grep -q .; then
-	fail "the image holds SSH host keys, authorized keys or Wi-Fi connections"
-fi
+credential="$(find "$root" -xdev \( -name 'ssh_host_*_key*' -o -name authorized_keys -o -name '*.nmconnection' \) -print -quit)"
+[[ -z "$credential" ]] || fail "credential or connection file in the image: ${credential#"$root"}"
 [[ ! -e "$root/var/lib/pi-forge" ]] || fail "device state (certificates, Wi-Fi hash) is part of the image"
 
 has_pixyd() { compgen -G "$root/nix/store/*-emeet-pixyd-*" >/dev/null; }

@@ -20,7 +20,7 @@ SITE_DIR = Path(__file__).resolve().parent
 def select_release(pages):
     releases = [
         release for page in pages for release in page
-        if not release["draft"] and release["published_at"]
+        if not release["draft"] and release["published_at"] and release["tag_name"].startswith("v")
     ]
     if not releases:
         raise ValueError("No published release is available")

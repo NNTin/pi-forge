@@ -2,6 +2,7 @@
   config,
   lib,
   pkgs,
+  nixos-raspberrypi,
   piForge,
   ...
 }:
@@ -38,7 +39,17 @@ in
     sdImage.compressImage = false;
     boot.zfs.forceImportRoot = false;
 
-    networking.hostName = lib.mkDefault "pi-forge";
+    # Keep nixpkgs pinned without putting its source tree (which contains SSH
+    # test keys) in the runtime closure.
+    nix.registry.nixpkgs.to = lib.mkForce {
+      type = "github";
+      owner = "NixOS";
+      repo = "nixpkgs";
+      inherit (nixos-raspberrypi.inputs.nixpkgs) rev;
+    };
+
+    # Leave /etc/hostname writable so Imager's hostname survives a reboot.
+    networking.hostName = lib.mkDefault "";
     # Imager's network-config names the interfaces eth0 and wlan0.
     networking.usePredictableInterfaceNames = false;
     networking.networkmanager.enable = true;
@@ -52,6 +63,8 @@ in
         addresses = true;
       };
     };
+    # Publish the hostname cloud-init assigns on first boot.
+    systemd.services.avahi-daemon.after = [ "cloud-init.service" ];
 
     # ---- Accounts: created on first boot from Imager's user-data. ----
     # No credentials and no SSH host keys are part of the image; sshd creates
@@ -76,6 +89,9 @@ in
       "d /etc/sudoers.d 0750 root root -"
       "L+ /bin/bash - - - - /run/current-system/sw/bin/bash"
     ];
+    # The FAT partition can hold the Wi-Fi passphrase and user password hash.
+    # The board module also supplies its automount options at this priority.
+    fileSystems."${firmware}".options = lib.mkForce [ "umask=0077" ];
 
     # Key-only SSH. cloud-init cannot edit NixOS's read-only sshd_config, so
     # Imager's "password authentication" choice is not honoured: set a public key.
@@ -100,7 +116,10 @@ in
         datasource.NoCloud.fs_label = config.sdImage.firmwarePartitionName;
         # Networking is configured by NetworkManager and pi-forge-network.
         network.config = "disabled";
-        users = lib.mkForce [ "default" ];
+        # A singular user: entry selects and extends default_user. Without
+        # such an entry, there is no login account to provision.
+        users = lib.mkForce [ ];
+        disable_root = true;
         # Imager sets only name, password and keys on this default user and
         # inherits its groups and sudo rule, as on Raspberry Pi OS.
         system_info = lib.mkForce {
@@ -122,7 +141,8 @@ in
             sudo = [ "ALL=(ALL) NOPASSWD:ALL" ];
           };
         };
-        # NixOS owns the host keys and sshd_config.
+        # NixOS owns the host keys and sshd_config. Imager's generated runcmd
+        # targets Raspberry Pi OS (for example, enabling its ssh.service).
         ssh_deletekeys = false;
         ssh_genkeytypes = [ ];
         cloud_init_modules = lib.mkForce [
@@ -134,14 +154,16 @@ in
         ];
         cloud_config_modules = lib.mkForce [
           "ssh"
-          "runcmd"
         ];
         cloud_final_modules = lib.mkForce [
-          "scripts-user"
           "ssh-authkey-fingerprints"
           "final-message"
         ];
       };
+    };
+    systemd.services.cloud-init-local = {
+      unitConfig.RequiresMountsFor = firmware;
+      before = [ "NetworkManager.service" ];
     };
     sdImage.populateFirmwareCommands = lib.mkAfter ''
       printf 'instance-id: pi-forge\n' > firmware/meta-data

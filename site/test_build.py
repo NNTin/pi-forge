@@ -53,7 +53,8 @@ class WebsiteBuildTest(unittest.TestCase):
     def test_selects_newest_published_including_prereleases(self):
         older = dict(self.release, id=2, published_at="2025-01-01T00:00:00Z", prerelease=False)
         draft = dict(self.release, id=3, published_at="2027-01-01T00:00:00Z", draft=True)
-        self.assertEqual(build.select_release([[older], [draft, self.release]]), self.release)
+        nixos = dict(self.release, id=4, tag_name="nixos-test-123", published_at="2027-01-01T00:00:00Z")
+        self.assertEqual(build.select_release([[older], [draft, nixos, self.release]]), self.release)
         with self.assertRaisesRegex(ValueError, "No published release"):
             build.select_release([[draft]])
 

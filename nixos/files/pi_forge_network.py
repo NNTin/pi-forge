@@ -111,9 +111,9 @@ def apply(config_path, nm_dir, state_path):
     data = Path(config_path).read_bytes()
     digest = hashlib.sha256(data).hexdigest()
     state = Path(state_path)
-    if state.is_file() and state.read_text().strip() == digest:
-        return False, None, []
     files, regdom, skipped = wifi_connections(yaml.safe_load(data))
+    if state.is_file() and state.read_text().strip() == digest:
+        return False, regdom, []
     directory = Path(nm_dir)
     directory.mkdir(parents=True, exist_ok=True)
     for old in directory.glob(f"{PREFIX}*.nmconnection"):
@@ -122,7 +122,7 @@ def apply(config_path, nm_dir, state_path):
     for name, text in files.items():
         write_private(directory / name, text)
     state.parent.mkdir(parents=True, exist_ok=True)
-    state.write_text(digest + "\n")
+    write_private(state, digest + "\n")
     return True, regdom, skipped
 
 
@@ -144,7 +144,7 @@ def main():
     for reason in skipped:
         print(f"skipped an access point: {reason}", file=sys.stderr)
     print("Wi-Fi connections written" if changed else "network-config unchanged")
-    if changed and regdom:
+    if regdom:
         subprocess.run([args.iw, "reg", "set", regdom], check=False)
     return 0
 

@@ -48,6 +48,39 @@ class ManifestTest(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse((Path(directory) / "pi-forge.rpi-imager-manifest").exists())
 
+    def test_nixos_manifest_supports_local_images_and_release_downloads(self):
+        with tempfile.TemporaryDirectory(prefix="pi forge ") as directory:
+            root = Path(directory)
+            images = {
+                "pi-forge-nixos-base-rpi4.img.xz": ("pi4-64bit", b"Pi 4 base"),
+                "pi-forge-nixos-emeet-rpi4.img.xz": ("pi4-64bit", b"Pi 4 EMEET"),
+                "pi-forge-nixos-base-rpi5.img.xz": ("pi5-64bit", b"Pi 5 base"),
+            }
+            for filename, (_, data) in images.items():
+                (root / filename).write_bytes(lzma.compress(data))
+            for release in ([], ["NNTin/pi-forge", "nixos-test-123"]):
+                subprocess.run(
+                    [sys.executable, str(SCRIPT), "--nixos", directory, *release], check=True
+                )
+                manifest = json.loads((root / "pi-forge-nixos.rpi-imager-manifest").read_text())
+                self.assertEqual(len(manifest["os_list"]), len(images))
+                self.assertEqual(
+                    [device["tags"] for device in manifest["imager"]["devices"]],
+                    [["pi4-64bit"], ["pi5-64bit"]],
+                )
+                for entry, (filename, (tag, data)) in zip(manifest["os_list"], images.items()):
+                    path = root / filename
+                    url = (
+                        f"https://github.com/NNTin/pi-forge/releases/download/nixos-test-123/{filename}"
+                        if release else path.as_uri()
+                    )
+                    self.assertEqual(entry["url"], url)
+                    self.assertEqual(entry["init_format"], "cloudinit")
+                    self.assertEqual(entry["devices"], [tag])
+                    self.assertEqual(entry["extract_size"], len(data))
+                    self.assertEqual(entry["extract_sha256"], hashlib.sha256(data).hexdigest())
+                    self.assertEqual(entry["image_download_size"], path.stat().st_size)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -28,9 +28,10 @@ each supported model.
    2.4 GHz Wi-Fi. Protect the card and any customized configuration.
 
 The [pi-forge website](https://nntin.xyz/pi-forge/) updates the manifest to the
-newest published release, including prereleases. Imager downloads the matching
-release image and verifies its decompressed SHA-256. First boot still needs
-hardware testing. The existing v0.1.0 release does not have a manifest.
+newest published Raspberry Pi OS release, including prereleases. Imager
+downloads the matching release image and verifies its decompressed SHA-256.
+First boot still needs hardware testing. The existing v0.1.0 release does not
+have a manifest.
 
 ## Building and releases
 
@@ -56,3 +57,38 @@ Back up `/var/lib/ao` before replacing a card or upgrading. An image reflash
 overwrites the card and therefore destroys its data.
 
 Remote provisioning is future work.
+
+## NixOS test images
+
+The **Build NixOS images** workflow has board-specific Base and EMEET variants
+for Pi 3 Model B v1.2, Pi 4 and Pi 5. The EMEET image bundles
+[emeet-pixyd](https://github.com/LarsArtmann/emeet-pixyd) for the EMEET PIXY
+camera. The default workflow selection builds both Pi 4 variants. The images
+and checksums are available in the workflow artifacts after verification. The
+optional draft prerelease also includes an Imager manifest whose download
+links become usable when the release is published.
+
+1. Download and extract the workflow artifacts for your board. Keep the
+   `.img.xz` files compressed and verify their checksums.
+2. From the repository root, generate a manifest that points to the local images.
+
+   ```sh
+   python3 image/create-imager-manifest.py --nixos /path/to/downloaded-images
+   ```
+
+3. In Raspberry Pi Imager 2.1 or later, open **App Options → Content
+   Repository → Use custom file** and choose the generated
+   `pi-forge-nixos.rpi-imager-manifest`. Select the board and variant from
+   the OS list to get the customization screens.
+4. Set the hostname, username, local password and Wi-Fi network. For SSH,
+   select public-key authentication and provide your public key. Reserve the
+   username `pixy` for the camera service on the EMEET image.
+
+On first boot, NixOS applies the hostname and user settings, imports the
+Wi-Fi connection into NetworkManager and generates the device's SSH host keys.
+SSH accepts public keys only and is limited to directly attached networks and
+any extra CIDRs in `allowed-subnets` on the firmware partition. The EMEET web
+UI uses the same network allowlist. Imager's Raspberry Pi OS hardware,
+Raspberry Pi Connect and regional settings are configured separately in NixOS.
+Keep the customized card private because the firmware partition holds the
+Imager settings.

@@ -74,7 +74,8 @@ class WifiTest(unittest.TestCase):
             written = [p for p in nm.glob("pi-forge-*.nmconnection")]
             self.assertEqual(len(written), 1)
             self.assertEqual(written[0].stat().st_mode & 0o777, 0o600)
-            self.assertFalse(network.apply(config, nm, state)[0])
+            self.assertEqual(state.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(network.apply(config, nm, state), (False, "DE", []))
 
 
 class LanTest(unittest.TestCase):
