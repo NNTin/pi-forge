@@ -47,13 +47,9 @@ def main():
     all_tags = [tag for _, _, tag in boards.values()]
     if args.nixos:
         images = [
-            (image, f"{name} ({device})", description, [tag])
+            (image, f"pi-forge NixOS EMEET ({device})", "64-bit NixOS with emeet-pixyd", [tag])
             for board, (device, _, tag) in boards.items()
-            for variant, name, description in [
-                ("base", "pi-forge NixOS Base", "64-bit NixOS"),
-                ("emeet", "pi-forge NixOS EMEET", "64-bit NixOS with emeet-pixyd"),
-            ]
-            if (image := args.directory / f"pi-forge-nixos-{variant}-{board}.img.xz").is_file()
+            if (image := args.directory / f"pi-forge-nixos-emeet-{board}.img.xz").is_file()
         ]
         if not images:
             parser.error("no NixOS board images found in the directory")
@@ -63,13 +59,10 @@ def main():
         init_format = "cloudinit"
         manifest_name = "pi-forge-nixos.rpi-imager-manifest"
     else:
-        images = [
-            (args.directory / f"pi-forge-{variant}.img.xz", name, description, all_tags)
-            for variant, name, description in [
-                ("lite", "pi-forge Lite", "Raspberry Pi OS Lite without AO"),
-                ("ao", "pi-forge AO", "Raspberry Pi OS Lite with NNTin AO"),
-            ]
-        ]
+        images = [(
+            args.directory / "pi-forge-ao.img.xz",
+            "pi-forge AO", "Raspberry Pi OS Lite with NNTin AO", all_tags,
+        )]
         icon = "https://downloads.raspberrypi.com/raspios_armhf/Raspberry_Pi_OS_(32-bit).png"
         init_format = "cloudinit-rpi"
         manifest_name = "pi-forge.rpi-imager-manifest"
@@ -81,7 +74,7 @@ def main():
         if args.repository:
             url = f"https://github.com/{args.repository}/releases/download/{args.tag}/{image.name}"
         entries.append({
-            "name": name,
+            "name": f"{name} {args.tag}" if args.tag else name,
             "description": description,
             "icon": icon,
             "url": url,

@@ -1,11 +1,48 @@
 import hashlib
+import io
 import json
 from pathlib import Path
 import re
 import tempfile
 import unittest
+from unittest import mock
+import urllib.error
 
 import build
+
+
+def official_entry(**changes):
+    return {
+        "name": "Raspberry Pi OS Lite (64-bit)",
+        "description": "A port of Debian with no desktop environment",
+        "icon": "https://downloads.raspberrypi.com/icon.png",
+        "url": "https://downloads.raspberrypi.com/raspios/lite-arm64.img.xz",
+        "extract_size": 3000,
+        "extract_sha256": "b" * 64,
+        "image_download_size": 500,
+        "release_date": "2026-01-01",
+        "init_format": "cloudinit-rpi",
+        "devices": ["pi5-64bit", "pi4-64bit", "pi3-64bit"],
+        "capabilities": ["rpi_connect"],
+        **changes,
+    }
+
+
+def official_list(*entries):
+    # The official list nests the entry, next to similarly named ones.
+    return {
+        "imager": {"devices": []},
+        "os_list": [
+            {"name": "Raspberry Pi OS (64-bit)"},
+            {
+                "name": "Raspberry Pi OS (other)",
+                "subitems": [
+                    {"name": "Raspberry Pi OS Lite (32-bit)"},
+                    *entries,
+                ],
+            },
+        ],
+    }
 
 
 class WebsiteBuildTest(unittest.TestCase):
@@ -15,6 +52,7 @@ class WebsiteBuildTest(unittest.TestCase):
         "pi-forge-nixos-base-rpi3.img.xz": "cloudinit",
         "pi-forge-nixos-emeet-rpi3.img.xz": "cloudinit",
         "pi-forge-nixos-base-rpi4.img.xz": "cloudinit",
+        "pi-forge-nixos-emeet-rpi4.img.xz": "cloudinit",
     }
 
     MANIFEST_IMAGES = {
@@ -26,6 +64,7 @@ class WebsiteBuildTest(unittest.TestCase):
             "pi-forge-nixos-base-rpi3.img.xz",
             "pi-forge-nixos-emeet-rpi3.img.xz",
             "pi-forge-nixos-base-rpi4.img.xz",
+            "pi-forge-nixos-emeet-rpi4.img.xz",
         ),
     }
 
@@ -33,6 +72,19 @@ class WebsiteBuildTest(unittest.TestCase):
         name
         for names in MANIFEST_IMAGES.values()
         for name in names
+    )
+
+    # In releases up to v0.2.1; verified, but not published.
+    UNMODIFIED_IMAGES = (
+        "pi-forge-lite.img.xz",
+        "pi-forge-nixos-base-rpi3.img.xz",
+        "pi-forge-nixos-base-rpi4.img.xz",
+    )
+
+    PUBLISHED_IMAGES = (
+        "pi-forge-ao.img.xz",
+        "pi-forge-nixos-emeet-rpi3.img.xz",
+        "pi-forge-nixos-emeet-rpi4.img.xz",
     )
 
     def setUp(self):
@@ -44,6 +96,7 @@ class WebsiteBuildTest(unittest.TestCase):
         self.entries = {}
         self.manifest_paths = {}
         self.devices = []
+        self.official_list = official_list(official_entry())
 
         for manifest_name, image_names in self.MANIFEST_IMAGES.items():
             self.entries[manifest_name] = []
@@ -86,6 +139,7 @@ class WebsiteBuildTest(unittest.TestCase):
         self.assets[filename] = self.asset(filename, data, url)
 
         self.entries[manifest_name].append({
+            "name": filename.removesuffix(".img.xz"),
             "url": url,
             "init_format": init_format,
             "image_download_size": len(data),
@@ -102,20 +156,43 @@ class WebsiteBuildTest(unittest.TestCase):
             for model in (3, 4, 5)
         ]
 
-        self.entries["pi-forge.rpi-imager-manifest"][0]["devices"] = [
+        self.entries["pi-forge.rpi-imager-manifest"][1]["devices"] = [
             "pi3-64bit", "pi4-64bit", "pi5-64bit"
         ]
 
         self.add_image(
             "pi-forge-nixos.rpi-imager-manifest",
-            "pi-forge-nixos-base-rpi5.img.xz",
+            "pi-forge-nixos-emeet-rpi5.img.xz",
             "cloudinit",
-            name="pi-forge NixOS Base (Raspberry Pi 5)",
+            name="pi-forge NixOS EMEET (Raspberry Pi 5)",
             devices=["pi5-64bit"],
         )
 
         self.write_fixture()
         self.release["assets"] = list(self.assets.values())
+
+    def build(self, output=None):
+        output = output or self.root / "public"
+
+        build.build_site(
+            self.release,
+            self.manifest_paths,
+            self.sums_path,
+            self.official_list,
+            output,
+        )
+
+        return output
+
+    def published(self, output):
+        combined = json.loads(
+            (output / "imager" / build.MANIFEST).read_text(encoding="utf-8")
+        )
+
+        return combined, (output / "index.html").read_text(encoding="utf-8")
+
+    def url(self, name):
+        return self.assets[name]["browser_download_url"]
 
     def write_fixture(self):
         self.manifest_paths = {}
@@ -194,24 +271,16 @@ class WebsiteBuildTest(unittest.TestCase):
             build.select_release([[draft]])
 
     def test_build_uses_verified_release_and_stable_manifest_paths(self):
-        output = self.root / "public"
-
-        build.build_site(
-            self.release,
-            self.manifest_paths,
-            self.sums_path,
-            output,
-        )
+        output = self.build()
 
         page = (output / "index.html").read_text()
 
         self.assertIn("Prerelease", page)
         self.assertIn(self.release["html_url"], page)
 
-        # Every discovered image must appear on the website.
-        for name in self.IMAGE_NAMES:
-            url = self.assets[name]["browser_download_url"]
-            self.assertIn(url, page)
+        # Every image we still offer must appear on the website.
+        for name in self.PUBLISHED_IMAGES:
+            self.assertIn(self.url(name), page)
 
         # The combined manifest must be published.
         destination = output / "imager" / build.MANIFEST
@@ -220,27 +289,14 @@ class WebsiteBuildTest(unittest.TestCase):
 
         combined = json.loads(destination.read_text(encoding="utf-8"))
 
-        # All source manifest entries must be present.
-        expected_entries = [
-            entry
-            for entries in self.entries.values()
-            for entry in entries
-        ]
-
+        # All offered source entries are present, then the official one.
         self.assertEqual(
-            len(combined["os_list"]),
-            len(expected_entries),
+            [entry["url"] for entry in combined["os_list"]],
+            [
+                *(self.url(name) for name in self.PUBLISHED_IMAGES),
+                official_entry()["url"],
+            ],
         )
-
-        expected_urls = {
-            entry["url"] for entry in expected_entries
-        }
-
-        actual_urls = {
-            entry["url"] for entry in combined["os_list"]
-        }
-
-        self.assertEqual(actual_urls, expected_urls)
 
         # Only the combined manifest and its alias are published.
         self.assertEqual(
@@ -254,14 +310,7 @@ class WebsiteBuildTest(unittest.TestCase):
         self.assertTrue((output / "style.css").is_file())
 
     def test_publishes_the_same_combined_manifest_under_both_names(self):
-        output = self.root / "public"
-
-        build.build_site(
-            self.release,
-            self.manifest_paths,
-            self.sums_path,
-            output,
-        )
+        output = self.build()
 
         combined = output / "imager" / "pi-forge-combined.rpi-imager-manifest"
         alias = output / "imager" / "pi-forge.rpi-imager-manifest"
@@ -271,14 +320,7 @@ class WebsiteBuildTest(unittest.TestCase):
         self.assertEqual(alias.read_bytes(), combined.read_bytes())
 
     def test_documented_imager_urls_are_published(self):
-        output = self.root / "public"
-
-        build.build_site(
-            self.release,
-            self.manifest_paths,
-            self.sums_path,
-            output,
-        )
+        output = self.build()
 
         base = "https://nntin.xyz/pi-forge/"
 
@@ -301,14 +343,7 @@ class WebsiteBuildTest(unittest.TestCase):
 
     def test_publishes_nothing_for_pi5(self):
         self.use_release_with_pi5_images()
-        output = self.root / "public"
-
-        build.build_site(
-            self.release,
-            self.manifest_paths,
-            self.sums_path,
-            output,
-        )
+        output = self.build()
 
         for path in output.rglob("*"):
             if path.is_file():
@@ -318,9 +353,7 @@ class WebsiteBuildTest(unittest.TestCase):
                         r"(?i)pi[ -]?5",
                     )
 
-        combined = json.loads(
-            (output / "imager" / build.MANIFEST).read_text(encoding="utf-8")
-        )
+        combined, page = self.published(output)
 
         self.assertEqual(
             [device["tags"] for device in combined["imager"]["devices"]],
@@ -332,35 +365,167 @@ class WebsiteBuildTest(unittest.TestCase):
         )
 
         # Every other image keeps its entry and its download card.
-        page = (output / "index.html").read_text(encoding="utf-8")
-        urls = [
-            self.assets[name]["browser_download_url"]
-            for name in self.IMAGE_NAMES
-        ]
+        urls = [self.url(name) for name in self.PUBLISHED_IMAGES]
 
         self.assertEqual(
-            [entry["url"] for entry in combined["os_list"]], urls
+            [entry["url"] for entry in combined["os_list"][:-1]], urls
         )
 
         for url in urls:
             self.assertIn(url, page)
 
-    def test_rejects_tampered_checksum_of_unpublished_pi5_image(self):
+    def test_rejects_tampered_checksum_of_unpublished_image(self):
         self.use_release_with_pi5_images()
-        name = "pi-forge-nixos-base-rpi5.img.xz"
-        self.assets[name]["digest"] = "sha256:" + "0" * 64
 
-        with self.assertRaisesRegex(
-            ValueError, f"Checksum mismatch: {name}"
+        for name in (
+            "pi-forge-nixos-emeet-rpi5.img.xz",
+            *self.UNMODIFIED_IMAGES,
         ):
-            build.build_site(
-                self.release,
-                self.manifest_paths,
-                self.sums_path,
-                self.root / "public",
+            with self.subTest(name=name):
+                digest = self.assets[name]["digest"]
+                self.assets[name]["digest"] = "sha256:" + "0" * 64
+
+                with self.assertRaisesRegex(
+                    ValueError, f"Checksum mismatch: {name}"
+                ):
+                    self.build()
+
+                self.assertFalse((self.root / "public").exists())
+                self.assets[name]["digest"] = digest
+
+    def test_publishes_no_unmodified_images_from_an_old_release(self):
+        names = {
+            "pi-forge-lite.img.xz": "pi-forge Lite",
+            "pi-forge-nixos-base-rpi3.img.xz": "pi-forge NixOS Base (Raspberry Pi 3 Model B)",
+            "pi-forge-nixos-base-rpi4.img.xz": "pi-forge NixOS Base (Raspberry Pi 4)",
+        }
+        for entries in self.entries.values():
+            for entry in entries:
+                filename = entry["url"].rsplit("/", 1)[1]
+                entry["name"] = names.get(filename, entry["name"])
+        self.write_fixture()
+        self.release["assets"] = list(self.assets.values())
+
+        output = self.build()
+        combined, page = self.published(output)
+
+        urls = [entry["url"] for entry in combined["os_list"]]
+        for name in self.UNMODIFIED_IMAGES:
+            with self.subTest(name=name):
+                self.assertNotIn(self.url(name), urls)
+                self.assertNotIn(name, page)
+
+        for path in output.rglob("*"):
+            if path.is_file():
+                with self.subTest(file=path.name):
+                    self.assertNotRegex(
+                        path.read_text(encoding="utf-8"),
+                        r"(?i)pi-forge[ -](lite|nixos[ -]base)",
+                    )
+
+    def test_builds_a_release_without_unmodified_images(self):
+        for name in self.UNMODIFIED_IMAGES:
+            del self.assets[name]
+        for entries in self.entries.values():
+            entries[:] = [
+                entry for entry in entries
+                if entry["url"].rsplit("/", 1)[1] not in self.UNMODIFIED_IMAGES
+            ]
+        self.write_fixture()
+        self.release["assets"] = list(self.assets.values())
+
+        combined, page = self.published(self.build())
+
+        self.assertEqual(
+            [entry["url"] for entry in combined["os_list"]],
+            [
+                *(self.url(name) for name in self.PUBLISHED_IMAGES),
+                official_entry()["url"],
+            ],
+        )
+        for name in self.PUBLISHED_IMAGES:
+            self.assertIn(self.url(name), page)
+
+    def test_adds_the_version_to_names_exactly_once(self):
+        # AO is from a new release, EMEET for Pi 3 from an old one.
+        self.entries["pi-forge.rpi-imager-manifest"][1]["name"] = "pi-forge AO v1"
+        self.entries["pi-forge-nixos.rpi-imager-manifest"][1]["name"] = (
+            "pi-forge NixOS EMEET (Raspberry Pi 3 Model B)"
+        )
+        self.write_fixture()
+        self.release["assets"] = list(self.assets.values())
+
+        combined, _ = self.published(self.build())
+
+        self.assertEqual(
+            [entry["name"] for entry in combined["os_list"]],
+            [
+                "pi-forge AO v1",
+                "pi-forge NixOS EMEET (Raspberry Pi 3 Model B) v1",
+                "pi-forge-nixos-emeet-rpi4 v1",
+                # The official image has no pi-forge version.
+                "Raspberry Pi OS Lite (64-bit)",
+            ],
+        )
+
+    def test_publishes_the_nested_official_entry_for_pi3_and_pi4_last(self):
+        combined, _ = self.published(self.build())
+
+        self.assertEqual(
+            combined["os_list"][-1],
+            official_entry(devices=["pi4-64bit", "pi3-64bit"]),
+        )
+
+    def test_rejects_unusable_official_entry_before_writing_site(self):
+        url = official_entry()["url"]
+        cases = {
+            "missing entry": (None, "no entry"),
+            "wrong host": (
+                {"url": "https://example.com/lite.img.xz"}, "url"
+            ),
+            "lookalike host": (
+                {"url": url.replace(".com/", ".com.example.com/")}, "url"
+            ),
+            "http URL": ({"url": url.replace("https:", "http:")}, "url"),
+            "wrong init_format": ({"init_format": "cloudinit"}, "init_format"),
+            "bad hash": ({"extract_sha256": "b" * 63}, "extract_sha256"),
+            "zero size": ({"extract_size": 0}, "extract_size"),
+            "negative size": (
+                {"image_download_size": -1}, "image_download_size"
+            ),
+            "text size": ({"extract_size": "3000"}, "extract_size"),
+            "no supported board": ({"devices": ["pi5-64bit"]}, "Pi 3 nor Pi 4"),
+        }
+
+        for case, (changes, message) in cases.items():
+            with self.subTest(case=case):
+                self.official_list = official_list(
+                    *([] if changes is None else [official_entry(**changes)])
+                )
+
+                with self.assertRaisesRegex(ValueError, message):
+                    self.build()
+
+                self.assertFalse((self.root / "public").exists())
+
+    def test_downloads_the_official_list_with_a_timeout(self):
+        response = io.BytesIO(json.dumps(self.official_list).encode())
+
+        with mock.patch.object(
+            build.urllib.request, "urlopen", return_value=response
+        ) as urlopen:
+            self.assertEqual(
+                build.download_official_list(), self.official_list
             )
 
-        self.assertFalse((self.root / "public").exists())
+        urlopen.assert_called_once_with(build.OFFICIAL_LIST_URL, timeout=30)
+
+        with mock.patch.object(
+            build.urllib.request, "urlopen",
+            side_effect=urllib.error.URLError("offline"),
+        ):
+            with self.assertRaises(urllib.error.URLError):
+                build.download_official_list()
 
     def test_accepts_images_distributed_across_multiple_manifests(self):
         images, _ = build.verify_release(
@@ -370,7 +535,7 @@ class WebsiteBuildTest(unittest.TestCase):
         )
 
         self.assertEqual(set(images), set(self.IMAGE_NAMES))
-        self.assertEqual(len(images), 5)
+        self.assertEqual(len(images), 6)
 
     def test_rejects_image_not_covered_by_any_manifest(self):
         manifest_name = "pi-forge-nixos.rpi-imager-manifest"
@@ -398,12 +563,7 @@ class WebsiteBuildTest(unittest.TestCase):
         with self.assertRaisesRegex(
             ValueError, "digest mismatch"
         ):
-            build.build_site(
-                self.release,
-                self.manifest_paths,
-                self.sums_path,
-                self.root / "public",
-            )
+            self.build()
 
         self.assertFalse((self.root / "public").exists())
 

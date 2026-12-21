@@ -1,8 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 
-if [[ $# != 2 || ( "$2" != lite && "$2" != ao ) ]]; then
-	echo "Usage: $0 IMAGE.img.xz lite|ao" >&2
+if [[ $# != 2 || "$2" != ao ]]; then
+	echo "Usage: $0 IMAGE.img.xz ao" >&2
 	exit 2
 fi
 
@@ -32,15 +32,10 @@ if find "$root/etc/ssh" -maxdepth 1 -name 'ssh_host_*_key*' -print -quit | grep 
 	echo "Image contains SSH host keys" >&2
 	exit 1
 fi
-if [[ "$variant" == ao ]]; then
-	test -x "$root/opt/ao-host/resources/daemon/ao"
-	test -x "$root/opt/ao-host/resources/acp-runtime/node/bin/node"
-	test -x "$root/opt/ao-host/resources/tmux/bin/tmux"
-	test -s "$root/opt/ao-host/REVISION"
-	test -L "$root/etc/systemd/system/multi-user.target.wants/ao.service"
-	grep -q '^ao:' "$root/etc/passwd"
-else
-	test ! -e "$root/opt/ao-host"
-	test ! -e "$root/etc/systemd/system/ao.service"
-fi
+test -x "$root/opt/ao-host/resources/daemon/ao"
+test -x "$root/opt/ao-host/resources/acp-runtime/node/bin/node"
+test -x "$root/opt/ao-host/resources/tmux/bin/tmux"
+test -s "$root/opt/ao-host/REVISION"
+test -L "$root/etc/systemd/system/multi-user.target.wants/ao.service"
+grep -q '^ao:' "$root/etc/passwd"
 echo "$variant image contents verified"

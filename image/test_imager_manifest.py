@@ -12,9 +12,10 @@ SCRIPT = Path(__file__).with_name("create-imager-manifest.py")
 
 
 class ManifestTest(unittest.TestCase):
-    def test_manifest_describes_both_compressed_images(self):
+    def test_manifest_describes_only_the_ao_image_with_its_version(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            # A Lite image left in the directory must not be offered.
             for variant in ("lite", "ao"):
                 (root / f"pi-forge-{variant}.img.xz").write_bytes(
                     lzma.compress(f"{variant} image".encode())
@@ -26,16 +27,16 @@ class ManifestTest(unittest.TestCase):
             text = (root / "pi-forge.rpi-imager-manifest").read_text()
             self.assertNotIn("pi5-64bit", text)
             manifest = json.loads(text)
-            self.assertEqual(len(manifest["os_list"]), 2)
-            for entry, variant in zip(manifest["os_list"], ("lite", "ao")):
-                data = f"{variant} image".encode()
-                filename = f"pi-forge-{variant}.img.xz"
-                self.assertEqual(entry["init_format"], "cloudinit-rpi")
-                self.assertEqual(entry["extract_size"], len(data))
-                self.assertEqual(entry["extract_sha256"], hashlib.sha256(data).hexdigest())
-                self.assertEqual(entry["image_download_size"], (root / filename).stat().st_size)
-                self.assertEqual(entry["url"], f"https://github.com/NNTin/pi-forge/releases/download/v0.1.1/{filename}")
-                self.assertEqual(set(entry["devices"]), {"pi3-64bit", "pi4-64bit"})
+            self.assertEqual([entry["name"] for entry in manifest["os_list"]], ["pi-forge AO v0.1.1"])
+            entry = manifest["os_list"][0]
+            data = b"ao image"
+            filename = "pi-forge-ao.img.xz"
+            self.assertEqual(entry["init_format"], "cloudinit-rpi")
+            self.assertEqual(entry["extract_size"], len(data))
+            self.assertEqual(entry["extract_sha256"], hashlib.sha256(data).hexdigest())
+            self.assertEqual(entry["image_download_size"], (root / filename).stat().st_size)
+            self.assertEqual(entry["url"], f"https://github.com/NNTin/pi-forge/releases/download/v0.1.1/{filename}")
+            self.assertEqual(set(entry["devices"]), {"pi3-64bit", "pi4-64bit"})
             self.assertEqual(
                 {tag for device in manifest["imager"]["devices"] for tag in device["tags"]},
                 set(manifest["os_list"][0]["devices"]),
@@ -54,13 +55,13 @@ class ManifestTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="pi forge ") as directory:
             root = Path(directory)
             images = {
-                "pi-forge-nixos-base-rpi4.img.xz": ("pi4-64bit", b"Pi 4 base"),
                 "pi-forge-nixos-emeet-rpi4.img.xz": ("pi4-64bit", b"Pi 4 EMEET"),
             }
             for filename, (_, data) in images.items():
                 (root / filename).write_bytes(lzma.compress(data))
-            # An image for an unsupported board must be left out of the manifest.
-            (root / "pi-forge-nixos-base-rpi5.img.xz").write_bytes(lzma.compress(b"Pi 5 base"))
+            # Base images and unsupported boards must be left out of the manifest.
+            for filename in ("pi-forge-nixos-base-rpi4.img.xz", "pi-forge-nixos-emeet-rpi5.img.xz"):
+                (root / filename).write_bytes(lzma.compress(filename.encode()))
             for release in ([], ["NNTin/pi-forge", "nixos-test-123"]):
                 subprocess.run(
                     [sys.executable, str(SCRIPT), "--nixos", directory, *release], check=True
@@ -69,6 +70,12 @@ class ManifestTest(unittest.TestCase):
                 self.assertNotIn("pi5-64bit", text)
                 manifest = json.loads(text)
                 self.assertEqual(len(manifest["os_list"]), len(images))
+                # Only a release has a version to show.
+                suffix = " nixos-test-123" if release else ""
+                self.assertEqual(
+                    [entry["name"] for entry in manifest["os_list"]],
+                    [f"pi-forge NixOS EMEET (Raspberry Pi 4){suffix}"],
+                )
                 self.assertEqual(
                     [device["tags"] for device in manifest["imager"]["devices"]],
                     [["pi4-64bit"]],

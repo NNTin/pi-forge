@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Raspberry Pi OS images with optional NNTin AO.">
+  <meta name="description" content="Raspberry Pi images with NNTin AO or EMEET PIXY support.">
   <title>pi-forge — Raspberry Pi images</title>
   <link rel="stylesheet" href="style.css">
 </head>
@@ -19,9 +19,9 @@
 
   <main>
     <section class="hero">
-      <p class="eyebrow">RASPBERRY PI OS · 64-BIT</p>
+      <p class="eyebrow">RASPBERRY PI · 64-BIT</p>
       <h1>A fresh start for your Raspberry Pi.</h1>
-      <p class="lead">Choose a lightweight base image or start with the NNTin AO host already bundled.</p>
+      <p class="lead">Start with the NNTin AO host or EMEET PIXY camera support already bundled.</p>
       <a class="button" href="#setup">Get started <span aria-hidden="true">→</span></a>
       <p class="release">
         <span class="badge">{{status}}</span>
@@ -38,6 +38,11 @@
       <div class="cards">
         {{images_html}}
       </div>
+
+      <p class="fineprint">
+        For plain Raspberry Pi OS Lite (64-bit), pick the official Raspberry Pi
+        image from the same Imager repository.
+      </p>
 
       <p class="fineprint">
         All images are compressed <code>.img.xz</code> files.
@@ -64,8 +69,8 @@
         <li>
           <strong>Choose your image.</strong>
           Apply and restart if prompted, select your Pi, then choose
-          your preferred pi-forge image from the Raspberry Pi OS or
-          NixOS catalog. Do not select "Use custom" for the image file.
+          a pi-forge image or Raspberry Pi OS Lite (64-bit) from the
+          list. Do not select "Use custom" for the image file.
         </li>
 
         <li>
