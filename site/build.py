@@ -11,6 +11,8 @@ import subprocess
 import tempfile
 
 MANIFEST = "pi-forge-combined.rpi-imager-manifest"
+# The README used this name before; people may still have it saved in Imager.
+MANIFEST_ALIAS = "pi-forge.rpi-imager-manifest"
 MANIFESTS = (
     "pi-forge.rpi-imager-manifest",
     "pi-forge-nixos.rpi-imager-manifest",
@@ -247,16 +249,14 @@ def build_site(release, manifest_paths, sums_path, output):
             manifest["os_list"]
         )
 
-    # Publish only the combined manifest at the stable URL.
+    # Publish the combined manifest at the stable URL and its alias.
     imager_dir = output / "imager"
     imager_dir.mkdir(exist_ok=True)
 
-    combined_path = imager_dir / MANIFEST
+    content = json.dumps(combined_manifest, indent=2) + "\n"
 
-    combined_path.write_text(
-        json.dumps(combined_manifest, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    for name in (MANIFEST, MANIFEST_ALIAS):
+        (imager_dir / name).write_text(content, encoding="utf-8")
 
 def main():
     parser = argparse.ArgumentParser()

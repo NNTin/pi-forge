@@ -1,0 +1,20 @@
+name: Test website
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test and build the website
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Test website generation
+        run: python3 -m unittest discover -s site -p 'test_*.py'
+      - name: Build website from newest published release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 site/build.py public

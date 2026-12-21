@@ -1,6 +1,7 @@
 import hashlib
 import json
 from pathlib import Path
+import re
 import tempfile
 import unittest
 
@@ -207,14 +208,62 @@ class WebsiteBuildTest(unittest.TestCase):
 
         self.assertEqual(actual_urls, expected_urls)
 
-        # Source manifests should not be published separately.
-        for manifest_name in self.manifest_paths:
-            if manifest_name != build.MANIFEST:
-                self.assertFalse(
-                    (output / "imager" / manifest_name).exists()
-                )
+        # Only the combined manifest and its alias are published.
+        self.assertEqual(
+            {path.name for path in (output / "imager").iterdir()},
+            {
+                "pi-forge-combined.rpi-imager-manifest",
+                "pi-forge.rpi-imager-manifest",
+            },
+        )
 
         self.assertTrue((output / "style.css").is_file())
+
+    def test_publishes_the_same_combined_manifest_under_both_names(self):
+        output = self.root / "public"
+
+        build.build_site(
+            self.release,
+            self.manifest_paths,
+            self.sums_path,
+            output,
+        )
+
+        combined = output / "imager" / "pi-forge-combined.rpi-imager-manifest"
+        alias = output / "imager" / "pi-forge.rpi-imager-manifest"
+
+        self.assertTrue(combined.is_file())
+        self.assertTrue(alias.is_file())
+        self.assertEqual(alias.read_bytes(), combined.read_bytes())
+
+    def test_documented_imager_urls_are_published(self):
+        output = self.root / "public"
+
+        build.build_site(
+            self.release,
+            self.manifest_paths,
+            self.sums_path,
+            output,
+        )
+
+        base = "https://nntin.xyz/pi-forge/"
+
+        for document in (
+            build.SITE_DIR.parent / "README.md",
+            build.SITE_DIR / "index.html",
+        ):
+            urls = re.findall(
+                re.escape(base) + r"imager/[^\s\"'`<>()]*",
+                document.read_text(encoding="utf-8"),
+            )
+
+            self.assertTrue(urls, f"No Imager URL in {document.name}")
+
+            for url in urls:
+                path = url.rstrip(".,;:").removeprefix(base)
+
+                with self.subTest(document=document.name, url=url):
+                    self.assertTrue((output / path).is_file())
 
     def test_accepts_images_distributed_across_multiple_manifests(self):
         images, _ = build.verify_release(

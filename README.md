@@ -3,6 +3,11 @@
 Public Raspberry Pi OS Lite 64-bit images for Raspberry Pi 3 Model B v1.2,
 Pi 4 and Pi 5, with a 32 GB or larger microSD card.
 
+> **Disclaimer:** [NNTin/ao](https://github.com/NNTin/ao) is based on
+> [OrchestratorInc/agent-orchestrator](https://github.com/OrchestratorInc/agent-orchestrator),
+> is meant for NNTin's personal use, and adds Authentik. It is not an official
+> Orchestrator release.
+
 - **Base**: Raspberry Pi OS Lite without AO.
 - **AO**: the same OS with the NNTin AO ARM64 host bundle and a local-only
   systemd service. The AO source revision is recorded in the release.
@@ -17,27 +22,29 @@ each supported model.
 
 1. Install a current Raspberry Pi Imager 2.x. Under **App Options → Content
    Repository → Use custom URL**, enter the permanent manifest URL:
-   `https://nntin.xyz/pi-forge/imager/pi-forge.rpi-imager-manifest`.
+   `https://nntin.xyz/pi-forge/imager/pi-forge-combined.rpi-imager-manifest`.
    Apply and restart Imager if prompted. Alternatively launch
-   `rpi-imager --repo https://nntin.xyz/pi-forge/imager/pi-forge.rpi-imager-manifest`.
-3. Select your Pi model and either pi-forge Lite or pi-forge AO from the OS
+   `rpi-imager --repo https://nntin.xyz/pi-forge/imager/pi-forge-combined.rpi-imager-manifest`.
+2. Select your Pi model and either pi-forge Lite or pi-forge AO from the OS
    list. Do **not** select the downloaded `.img.xz` using **Use custom**:
    this bypasses the metadata needed for customization.
-4. Configure a unique hostname and user, Wi-Fi, and SSH with your public key
+3. Configure a unique hostname and user, Wi-Fi, and SSH with your public key
    in Imager's customization screens before writing. Pi 3 Model B requires
    2.4 GHz Wi-Fi. Protect the card and any customized configuration.
 
 The [pi-forge website](https://nntin.xyz/pi-forge/) updates the manifest to the
 newest published Raspberry Pi OS release, including prereleases. Imager
 downloads the matching release image and verifies its decompressed SHA-256.
-First boot still needs hardware testing. The existing v0.1.0 release does not
-have a manifest.
+First boot still needs hardware testing.
 
 ## Building and releases
 
-Push a `v*` tag to run the image workflow and publish a prerelease with both
-compressed images, an Imager manifest and SHA-256 checksums. Pull requests build and validate but
-do not publish. The workflow pins pi-gen and the AO source commit. The image
+Push a `v*` tag to run the **Build Raspberry Pi images** workflow
+(`.github/workflows/images.yml`) and publish a prerelease with both OS families:
+the compressed Raspberry Pi OS and NixOS images, an Imager manifest for each
+family and SHA-256 checksums. Pull requests build and validate the Raspberry Pi
+OS images and test the NixOS configurations, but do not build NixOS SD images or
+publish. The workflow pins pi-gen and the AO source commit. The Raspberry Pi OS
 build uses the official pi-gen ARM64 stages and an ARM64 GitHub-hosted runner.
 The AO bundle contains the fork-built daemon, ACP runtime and tmux.
 
@@ -60,13 +67,13 @@ Remote provisioning is future work.
 
 ## NixOS test images
 
-The **Build NixOS images** workflow has board-specific Base and EMEET variants
-for Pi 3 Model B v1.2, Pi 4 and Pi 5. The EMEET image bundles
+The **Build Raspberry Pi images** workflow has board-specific NixOS Base and
+EMEET variants for Pi 3 Model B v1.2, Pi 4 and Pi 5. The EMEET image bundles
 [emeet-pixyd](https://github.com/LarsArtmann/emeet-pixyd) for the EMEET PIXY
-camera. The default workflow selection builds both Pi 4 variants. The images
-and checksums are available in the workflow artifacts after verification. The
-optional draft prerelease also includes an Imager manifest whose download
-links become usable when the release is published.
+camera. A manual run builds Raspberry Pi OS images by default; choose the
+`nixos` or `both` image family to build all six NixOS images. The images and
+checksums are available in the workflow artifacts after verification. Tagged
+releases also include the NixOS images and their Imager manifest.
 
 1. Download and extract the workflow artifacts for your board. Keep the
    `.img.xz` files compressed and verify their checksums.
