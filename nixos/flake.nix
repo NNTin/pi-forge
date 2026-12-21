@@ -2,7 +2,7 @@
   description = "pi-forge NixOS images for Raspberry Pi";
 
   inputs = {
-    # Pi 3, 4 and 5 boards: vendor kernels, firmware, bootloader and SD images.
+    # Pi 3 and 4 boards: vendor kernels, firmware, bootloader and SD images.
     nixos-raspberrypi.url = "github:nvmd/nixos-raspberrypi/main";
     # The daemon and its NixOS module, pinned to a release tag.
     emeet-pixyd.url = "github:LarsArtmann/emeet-pixyd/v0.7.0";
@@ -29,7 +29,6 @@
       boards = {
         rpi3 = "raspberry-pi-3";
         rpi4 = "raspberry-pi-4";
-        rpi5 = "raspberry-pi-5";
       };
       # base: NixOS only. emeet: NixOS with emeet-pixyd as a headless appliance.
       variants = [

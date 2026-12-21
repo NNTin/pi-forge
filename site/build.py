@@ -21,6 +21,8 @@ CHECKSUMS = "SHA256SUMS"
 REQUIRED_ASSETS = (*MANIFESTS, CHECKSUMS)
 IMAGE_SUFFIX = ".img.xz"
 SITE_DIR = Path(__file__).resolve().parent
+# Releases up to v0.2.1 still contain images for this unsupported board.
+UNSUPPORTED_DEVICE = "pi5-64bit"
 
 
 def select_release(pages):
@@ -162,54 +164,32 @@ def verify_release(release, manifest_paths, sums_path):
 
     return images, assets
 
+def drop_unsupported_device(manifest):
+    imager = manifest["imager"]
+    devices = []
+
+    for device in imager.get("devices", []):
+        tags = [tag for tag in device["tags"] if tag != UNSUPPORTED_DEVICE]
+        if tags:
+            devices.append({**device, "tags": tags})
+
+    imager["devices"] = devices
+    entries = []
+
+    for entry in manifest["os_list"]:
+        if "devices" in entry:
+            tags = [tag for tag in entry["devices"] if tag != UNSUPPORTED_DEVICE]
+            if not tags:
+                continue
+            entry = {**entry, "devices": tags}
+
+        entries.append(entry)
+
+    manifest["os_list"] = entries
+
 def build_site(release, manifest_paths, sums_path, output):
     images, assets = verify_release(
         release, manifest_paths, sums_path
-    )
-
-    # Generate download links for every discovered image.
-    image_links = "\n".join(
-        (
-            '<article class="card">'
-            f'<p class="card-label">{i:02d} / PI-FORGE IMAGE</p>'
-            f'<h3>{html.escape(name.removesuffix(".img.xz").replace("pi-forge-", "pi-forge ").title())}</h3>'
-            f'<p>Raspberry Pi image: {html.escape(name)}</p>'
-            f'<a href="{html.escape(asset["browser_download_url"], quote=True)}">'
-            'Download image <span aria-hidden="true">↗</span></a>'
-            '</article>'
-        )
-        for i, (name, asset) in enumerate(sorted(images.items()), 1)
-    )
-
-    values = {
-        "version": release["tag_name"],
-        "status": "Prerelease" if release["prerelease"] else "Release",
-        "release_url": release["html_url"],
-        "images_html": image_links,
-        "sums_url": assets[CHECKSUMS]["browser_download_url"],
-    }
-
-    page = (SITE_DIR / "index.html").read_text(encoding="utf-8")
-
-    for key, value in values.items():
-        page = page.replace(
-            "{{" + key + "}}",
-            value if key == "images_html"
-            else html.escape(value, quote=True)
-        )
-
-    if re.search(r"\{\{[a-z_]+\}\}", page):
-        raise ValueError(
-            "Website template contains an unresolved placeholder"
-        )
-
-    output.mkdir(parents=True, exist_ok=True)
-
-    (output / "index.html").write_text(page, encoding="utf-8")
-
-    shutil.copyfile(
-        SITE_DIR / "style.css",
-        output / "style.css"
     )
 
     # Build one combined Raspberry Pi Imager manifest.
@@ -248,6 +228,58 @@ def build_site(release, manifest_paths, sums_path, output):
         combined_manifest["os_list"].extend(
             manifest["os_list"]
         )
+
+    # Every release asset is verified above; filter only what is published.
+    drop_unsupported_device(combined_manifest)
+    published = {entry["url"] for entry in combined_manifest["os_list"]}
+
+    # Generate download links for every published image.
+    image_links = "\n".join(
+        (
+            '<article class="card">'
+            f'<p class="card-label">{i:02d} / PI-FORGE IMAGE</p>'
+            f'<h3>{html.escape(name.removesuffix(".img.xz").replace("pi-forge-", "pi-forge ").title())}</h3>'
+            f'<p>Raspberry Pi image: {html.escape(name)}</p>'
+            f'<a href="{html.escape(asset["browser_download_url"], quote=True)}">'
+            'Download image <span aria-hidden="true">↗</span></a>'
+            '</article>'
+        )
+        for i, (name, asset) in enumerate(sorted(
+            (name, asset) for name, asset in images.items()
+            if asset["browser_download_url"] in published
+        ), 1)
+    )
+
+    values = {
+        "version": release["tag_name"],
+        "status": "Prerelease" if release["prerelease"] else "Release",
+        "release_url": release["html_url"],
+        "images_html": image_links,
+        "sums_url": assets[CHECKSUMS]["browser_download_url"],
+    }
+
+    page = (SITE_DIR / "index.html").read_text(encoding="utf-8")
+
+    for key, value in values.items():
+        page = page.replace(
+            "{{" + key + "}}",
+            value if key == "images_html"
+            else html.escape(value, quote=True)
+        )
+
+    if re.search(r"\{\{[a-z_]+\}\}", page):
+        raise ValueError(
+            "Website template contains an unresolved placeholder"
+        )
+
+    output.mkdir(parents=True, exist_ok=True)
+
+    (output / "index.html").write_text(page, encoding="utf-8")
+
+    shutil.copyfile(
+        SITE_DIR / "style.css",
+        output / "style.css"
+    )
 
     # Publish the combined manifest at the stable URL and its alias.
     imager_dir = output / "imager"
