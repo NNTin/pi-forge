@@ -161,11 +161,11 @@ jobs:
             experimental-features = nix-command flakes
             accept-flake-config = true
 
-      - name: Evaluate all six image configurations
+      - name: Evaluate all four image configurations
         working-directory: nixos
         run: |
           set -euo pipefail
-          for image in rpi3-base rpi3-emeet rpi4-base rpi4-emeet rpi5-base rpi5-emeet; do
+          for image in rpi3-base rpi3-emeet rpi4-base rpi4-emeet; do
             nix eval --raw ".#images.${image}.drvPath" >/dev/null
             echo "evaluated ${image}"
           done
@@ -184,7 +184,7 @@ jobs:
       - id: select
         run: |
           set -euo pipefail
-          images=(rpi3-base rpi3-emeet rpi4-base rpi4-emeet rpi5-base rpi5-emeet)
+          images=(rpi3-base rpi3-emeet rpi4-base rpi4-emeet)
           echo "matrix=$(printf '%s\n' "${images[@]}" | jq -R . | jq -sc '{image: unique}')" >> "$GITHUB_OUTPUT"
 
   nixos-image:
@@ -272,7 +272,7 @@ jobs:
           (
             cd release
             sha256sum -c SHA256SUMS
-            for board in rpi3 rpi4 rpi5; do
+            for board in rpi3 rpi4; do
               for variant in base emeet; do
                 test -s "pi-forge-nixos-${variant}-${board}.img.xz"
                 sha256sum -c "${board}-${variant}.sha256"
@@ -293,7 +293,7 @@ jobs:
           set -euo pipefail
           cat > release-notes.md <<'EOF'
           - Raspberry Pi OS Lite 64-bit Base and NNTin AO images.
-          - NixOS Base and EMEET PIXY images for Raspberry Pi 3 Model B v1.2, Pi 4 and Pi 5.
+          - NixOS Base and EMEET PIXY images for Raspberry Pi 3 Model B v1.2 and Pi 4.
 
           Verify SHA256SUMS before flashing. Open pi-forge.rpi-imager-manifest
           for Raspberry Pi OS or pi-forge-nixos.rpi-imager-manifest for NixOS

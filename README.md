@@ -1,7 +1,7 @@
 # pi-forge
 
-Public Raspberry Pi OS Lite 64-bit images for Raspberry Pi 3 Model B v1.2,
-Pi 4 and Pi 5, with a 32 GB or larger microSD card.
+Public Raspberry Pi OS Lite 64-bit images for Raspberry Pi 3 Model B v1.2
+and Pi 4, with a 32 GB or larger microSD card.
 
 > **Disclaimer:** [NNTin/ao](https://github.com/NNTin/ao) is based on
 > [OrchestratorInc/agent-orchestrator](https://github.com/OrchestratorInc/agent-orchestrator),
@@ -68,10 +68,10 @@ Remote provisioning is future work.
 ## NixOS test images
 
 The **Build Raspberry Pi images** workflow has board-specific NixOS Base and
-EMEET variants for Pi 3 Model B v1.2, Pi 4 and Pi 5. The EMEET image bundles
+EMEET variants for Pi 3 Model B v1.2 and Pi 4. The EMEET image bundles
 [emeet-pixyd](https://github.com/LarsArtmann/emeet-pixyd) for the EMEET PIXY
 camera. A manual run builds Raspberry Pi OS images by default; choose the
-`nixos` or `both` image family to build all six NixOS images. The images and
+`nixos` or `both` image family to build all four NixOS images. The images and
 checksums are available in the workflow artifacts after verification. Tagged
 releases also include the NixOS images and their Imager manifest.
 

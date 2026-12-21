@@ -43,26 +43,15 @@ class WebsiteBuildTest(unittest.TestCase):
         self.assets = {}
         self.entries = {}
         self.manifest_paths = {}
+        self.devices = []
 
         for manifest_name, image_names in self.MANIFEST_IMAGES.items():
             self.entries[manifest_name] = []
 
             for name in image_names:
-                data = name.encode()
-                url = (
-                    f"https://github.com/NNTin/pi-forge/"
-                    f"releases/download/v1/{name}"
+                self.add_image(
+                    manifest_name, name, self.IMAGE_FORMATS[name]
                 )
-
-                self.assets[name] = self.asset(name, data, url)
-
-                self.entries[manifest_name].append({
-                    "url": url,
-                    "init_format": self.IMAGE_FORMATS[name],
-                    "image_download_size": len(data),
-                    "extract_size": 1024,
-                    "extract_sha256": "a" * 64,
-                })
 
         self.write_fixture()
 
@@ -87,11 +76,53 @@ class WebsiteBuildTest(unittest.TestCase):
             "browser_download_url": url or f"https://example.com/{name}",
         }
 
+    def add_image(self, manifest_name, filename, init_format, **metadata):
+        data = filename.encode()
+        url = (
+            f"https://github.com/NNTin/pi-forge/"
+            f"releases/download/v1/{filename}"
+        )
+
+        self.assets[filename] = self.asset(filename, data, url)
+
+        self.entries[manifest_name].append({
+            "url": url,
+            "init_format": init_format,
+            "image_download_size": len(data),
+            "extract_size": 1024,
+            "extract_sha256": "a" * 64,
+            **metadata,
+        })
+
+    def use_release_with_pi5_images(self):
+        # Releases up to v0.2.1 look like this: images shared between
+        # Pi 3, 4 and 5, and NixOS images built for Pi 5 alone.
+        self.devices = [
+            {"name": f"Raspberry Pi {model}", "tags": [f"pi{model}-64bit"]}
+            for model in (3, 4, 5)
+        ]
+
+        self.entries["pi-forge.rpi-imager-manifest"][0]["devices"] = [
+            "pi3-64bit", "pi4-64bit", "pi5-64bit"
+        ]
+
+        self.add_image(
+            "pi-forge-nixos.rpi-imager-manifest",
+            "pi-forge-nixos-base-rpi5.img.xz",
+            "cloudinit",
+            name="pi-forge NixOS Base (Raspberry Pi 5)",
+            devices=["pi5-64bit"],
+        )
+
+        self.write_fixture()
+        self.release["assets"] = list(self.assets.values())
+
     def write_fixture(self):
         self.manifest_paths = {}
 
         for manifest_name, entries in self.entries.items():
             manifest = json.dumps({
+                "imager": {"devices": self.devices},
                 "os_list": entries
             }).encode()
 
@@ -105,7 +136,10 @@ class WebsiteBuildTest(unittest.TestCase):
             )
 
         checksum_names = (
-            *self.IMAGE_NAMES,
+            *(
+                name for name in self.assets
+                if name.endswith(build.IMAGE_SUFFIX)
+            ),
             *build.MANIFESTS,
         )
 
@@ -264,6 +298,69 @@ class WebsiteBuildTest(unittest.TestCase):
 
                 with self.subTest(document=document.name, url=url):
                     self.assertTrue((output / path).is_file())
+
+    def test_publishes_nothing_for_pi5(self):
+        self.use_release_with_pi5_images()
+        output = self.root / "public"
+
+        build.build_site(
+            self.release,
+            self.manifest_paths,
+            self.sums_path,
+            output,
+        )
+
+        for path in output.rglob("*"):
+            if path.is_file():
+                with self.subTest(file=path.name):
+                    self.assertNotRegex(
+                        path.read_text(encoding="utf-8"),
+                        r"(?i)pi[ -]?5",
+                    )
+
+        combined = json.loads(
+            (output / "imager" / build.MANIFEST).read_text(encoding="utf-8")
+        )
+
+        self.assertEqual(
+            [device["tags"] for device in combined["imager"]["devices"]],
+            [["pi3-64bit"], ["pi4-64bit"]],
+        )
+        self.assertEqual(
+            combined["os_list"][0]["devices"],
+            ["pi3-64bit", "pi4-64bit"],
+        )
+
+        # Every other image keeps its entry and its download card.
+        page = (output / "index.html").read_text(encoding="utf-8")
+        urls = [
+            self.assets[name]["browser_download_url"]
+            for name in self.IMAGE_NAMES
+        ]
+
+        self.assertEqual(
+            [entry["url"] for entry in combined["os_list"]], urls
+        )
+
+        for url in urls:
+            self.assertIn(url, page)
+
+    def test_rejects_tampered_checksum_of_unpublished_pi5_image(self):
+        self.use_release_with_pi5_images()
+        name = "pi-forge-nixos-base-rpi5.img.xz"
+        self.assets[name]["digest"] = "sha256:" + "0" * 64
+
+        with self.assertRaisesRegex(
+            ValueError, f"Checksum mismatch: {name}"
+        ):
+            build.build_site(
+                self.release,
+                self.manifest_paths,
+                self.sums_path,
+                self.root / "public",
+            )
+
+        self.assertFalse((self.root / "public").exists())
 
     def test_accepts_images_distributed_across_multiple_manifests(self):
         images, _ = build.verify_release(

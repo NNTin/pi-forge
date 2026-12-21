@@ -1,7 +1,7 @@
 # pi-forge
 
 This public repository builds Raspberry Pi OS images for Raspberry Pi 3 Model B
-v1.2, Pi 4 and Pi 5. Release both a base image without AO and an image bundling
+v1.2 and Pi 4. Release both a base image without AO and an image bundling
 the NNTin AO fork. Keep the image build and AO source revisions explicit.
 
 Images and release assets are public. Never embed Wi-Fi credentials, SSH private

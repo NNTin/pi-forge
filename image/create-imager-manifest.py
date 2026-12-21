@@ -39,7 +39,6 @@ def main():
     boards = {
         "rpi3": ("Raspberry Pi 3 Model B", "Model B v1.2", "pi3-64bit"),
         "rpi4": ("Raspberry Pi 4", "Model B", "pi4-64bit"),
-        "rpi5": ("Raspberry Pi 5", "Model 5", "pi5-64bit"),
     }
     devices = [
         {"name": name, "description": description, "tags": [tag]}
