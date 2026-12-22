@@ -175,6 +175,10 @@ jobs:
         working-directory: nixos
         run: nix build --print-build-logs --no-link .#checks.x86_64-linux.imager-first-boot
 
+      - name: Check in a NixOS VM that only the service account runs emeet-pixyd
+        working-directory: nixos
+        run: nix build --print-build-logs --no-link .#checks.x86_64-linux.emeet-pixyd-user
+
   nixos-plan:
     name: Select NixOS images
     if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.image_family != 'raspberry-pi-os')
