@@ -359,8 +359,6 @@ has "ok    Pages run 51036315994 (workflow_run) deployed since the build started
 skill_md=$here/../SKILL.md
 step8=$(sed -n '/^### 8\./,/^### 9\./p' "$skill_md" | grep -F 'verify-release TAG COMMIT' | head -1)
 step9=$(sed -n '/^### 9\./,/^### 10\./p' "$skill_md" | grep -E '^(<skill>/scripts/verify-release|diff) ')
-docs_tmp=$tmp_root/docs
-mkdir -p "$docs_tmp"
 before=$(grep -o '/tmp/[^ ]*' <<<"$step8")
 if [[ -n "$before" ]] && grep -qF -- "diff $before " <<<"$step9"; then
 	ok "SKILL.md: step 9 diffs against the file step 8 saves ($before)"
@@ -368,15 +366,49 @@ else
 	out="$step8"$'\n'"$step9"
 	fail "SKILL.md: step 9 does not diff against step 8's file"
 fi
+if grep -qF -- '| tee ' <<<"$step8"; then
+	ok "SKILL.md: step 8 saves its output through tee"
+else
+	out=$step8
+	fail "SKILL.md: step 8 no longer uses tee; update the pipefail case below"
+fi
+
+# run_documented COMMANDS: runs the commands like a careful shell session, with
+# errexit, nounset and pipefail, in the test repository; /tmp is replaced by
+# a fresh directory, $docs_tmp. Sets $out and $rc.
+run_documented() {
+	docs_tmp=$(mktemp -d "$tmp_root/docs.XXXXXX")
+	local cmds
+	# Placeholders first, on the documented text only; then /tmp, then the
+	# skill path, so no replacement rewrites a path inserted earlier (the
+	# checkout itself may live under /tmp).
+	cmds=$(sed -e "s|TAG|v0.3.0|g" -e "s|COMMIT|$RELEASE_COMMIT|g" \
+		-e "s|/tmp/|$docs_tmp/|g" -e "s|<skill>|$here/..|g" <<<"$1")
+	out=$(cd "$REPO_DIR" && bash -c "set -euo pipefail"$'\n'"$cmds" 2>&1)
+	rc=$?
+}
+
 new_github
-cmds=$(printf '%s\n%s\n' "$step8" "$step9" | sed -e "s|<skill>|$here/..|g" -e "s|/tmp/|$docs_tmp/|g" -e "s|TAG|v0.3.0|g" -e "s|COMMIT|$RELEASE_COMMIT|g")
-out=$(cd "$REPO_DIR" && bash -e -c "$cmds" 2>&1)
-rc=$?
+run_documented "$step8"$'\n'"$step9"
 expect_rc 0 "SKILL.md: steps 8 and 9 run as documented, diff empty"
 if [[ -s "$docs_tmp/pi-forge-v0.3.0-verify-before.txt" ]]; then
 	ok "SKILL.md: step 8 leaves the saved output at its fixed path"
 else
 	fail "SKILL.md: no saved output"
+fi
+
+# A failing verify-release inside step 8's tee pipeline must fail the run.
+# Step 8 runs alone: step 9's second verify-release would fail too and hide a
+# missing pipefail.
+new_github
+edit_release '.prerelease = false'
+run_documented "$step8"
+expect_rc 1 "SKILL.md: a failing verify-release in step 8's pipeline fails the run"
+has "FAIL  not marked as a prerelease" "SKILL.md: the failure comes from verify-release"
+if [[ -s "$docs_tmp/pi-forge-v0.3.0-verify-before.txt" ]]; then
+	ok "SKILL.md: tee still saved the failing output"
+else
+	fail "SKILL.md: tee saved nothing"
 fi
 
 # ------------------------------------------------------------ fakes refuse writes
