@@ -1,0 +1,149 @@
+#!/bin/sh
+# tunnel open|close|list [ALIAS]
+#
+# One shared SSH tunnel per camera, reused by every worktree and agent on this
+# machine: 127.0.0.1:<free port> here -> 127.0.0.1:8090 on the Pi. Tunnels stay
+# until closed. ALIAS is an entry written by the setup script (pixy-<host>).
+. "$(dirname "$0")/common.sh"
+
+usage() {
+	say "usage: ${0##*/} open ALIAS | close ALIAS | list [ALIAS]" >&2
+	exit 2
+}
+
+# Local TCP ports in use in any state, IPv4 and IPv6, in decimal.
+used_ports() {
+	for _f in /proc/net/tcp /proc/net/tcp6; do
+		[ -r "$_f" ] || continue
+		awk 'NR > 1 { split($2, a, ":"); print a[2] }' "$_f"
+	done | while read -r _h; do printf '%d\n' "0x$_h"; done
+	for _r in "$TUNNEL_DIR"/*; do
+		[ -f "$_r" ] && record_get "$_r" port
+	done
+	return 0
+}
+
+# A random port in 20000-32767: below Linux's default ephemeral range, so it
+# does not race outgoing connections, and not in use now.
+pick_port() {
+	_used=$(used_ports)
+	_n=0
+	while [ "$_n" -lt 200 ]; do
+		_r=$(od -An -N2 -tu2 /dev/urandom | tr -d ' ')
+		_p=$((20000 + _r % 12768))
+		printf '%s\n' "$_used" | grep -qx "$_p" || { echo "$_p"; return 0; }
+		_n=$((_n + 1))
+	done
+	return 1
+}
+
+# The pid of our ssh process listening on PORT for ALIAS.
+find_pid() { # ALIAS PORT
+	_ino=$(listen_inode "$2")
+	[ -n "$_ino" ] || return 1
+	for _d in /proc/[0-9]*; do
+		_p=${_d#/proc/}
+		pid_is_our_ssh "$_p" "$1" "$2" 2>/dev/null || continue
+		pid_has_socket "$_p" "$_ino" && { echo "$_p"; return 0; }
+	done
+	return 1
+}
+
+open_tunnel() {
+	_alias=$1
+	_rec="$TUNNEL_DIR/$_alias"
+	lock_acquire "tunnel-$_alias" 60 || die "timed out waiting for another run to open $_alias"
+	trap 'lock_release "tunnel-$_alias"' EXIT
+	trap 'exit 1' INT TERM HUP
+
+	if [ -f "$_rec" ]; then
+		case $(record_status "$_rec") in
+		live)
+			say "Reusing the tunnel to $_alias: $(tunnel_url "$_alias")"
+			return 0
+			;;
+		deaf) record_kill "$_rec"; rm -f "$_rec" ;;
+		*) rm -f "$_rec" ;;
+		esac
+	fi
+
+	_try=0
+	while [ "$_try" -lt 5 ]; do
+		_try=$((_try + 1))
+		_port=$(pick_port) || die "no free local port found"
+		# Word splitting of tunnel_args is intended: it is the argument list.
+		# shellcheck disable=SC2046
+		if ssh $(tunnel_args "$_alias" "$_port") </dev/null >"$_rec.log" 2>&1; then
+			_pid=$(find_pid "$_alias" "$_port") ||
+				die "ssh started but nothing of ours listens on 127.0.0.1:$_port; see $_rec.log"
+			{
+				printf 'alias=%s\n' "$_alias"
+				printf 'port=%s\n' "$_port"
+				printf 'pid=%s\n' "$_pid"
+				printf 'remote=%s\n' "$REMOTE_ADDR"
+				printf 'started=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+			} >"$_rec.tmp.$$"
+			mv "$_rec.tmp.$$" "$_rec"
+			say "Opened a tunnel to $_alias: http://127.0.0.1:$_port"
+			return 0
+		fi
+		# Someone took the port between picking and binding: pick another.
+		grep -qiE 'address already in use|cannot listen to port|could not request local forwarding' "$_rec.log" ||
+			break
+	done
+	cat "$_rec.log" >&2
+	die "could not open a tunnel to $_alias (ssh output above)"
+}
+
+close_tunnel() {
+	_alias=$1
+	_rec="$TUNNEL_DIR/$_alias"
+	lock_acquire "tunnel-$_alias" 60 || die "timed out waiting for another run on $_alias"
+	trap 'lock_release "tunnel-$_alias"' EXIT
+	trap 'exit 1' INT TERM HUP
+	if [ ! -f "$_rec" ]; then
+		say "No tunnel to $_alias is open."
+		return 0
+	fi
+	record_kill "$_rec"
+	rm -f "$_rec" "$_rec.log"
+	say "Closed the tunnel to $_alias."
+}
+
+list_tunnels() {
+	_found=0
+	for _rec in "$TUNNEL_DIR"/*; do
+		[ -f "$_rec" ] || continue
+		case "$_rec" in *.log | *.tmp.*) continue ;; esac
+		_a=${_rec##*/}
+		[ -z "${1:-}" ] || [ "$_a" = "$1" ] || continue
+		_url=$(tunnel_url "$_a")
+		[ -n "$_url" ] || continue
+		printf '%s\t%s\tpid %s\tsince %s\n' "$_a" "$_url" "$(record_get "$_rec" pid)" "$(record_get "$_rec" started)"
+		_found=1
+	done
+	[ "$_found" = 1 ] || say "No tunnels are open${1:+ to $1}."
+}
+
+[ $# -ge 1 ] || usage
+cmd=$1
+shift
+case "$cmd" in
+open | close) [ $# -eq 1 ] || usage ;;
+list) [ $# -le 1 ] || usage ;;
+*) usage ;;
+esac
+if [ $# -eq 1 ]; then
+	is_name "$1" || die "not a valid alias: $1"
+fi
+
+prune
+
+case "$cmd" in
+open)
+	is_marked_alias "$1" || die "$1 is not an entry of this skill in $SSH_CONFIG; run setup first (see ssh-info)"
+	open_tunnel "$1"
+	;;
+close) close_tunnel "$1" ;;
+list) list_tunnels "${1:-}" ;;
+esac

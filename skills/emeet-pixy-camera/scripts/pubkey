@@ -1,0 +1,10 @@
+#!/bin/sh
+# pubkey: print this machine's public key for the cameras and its fingerprint,
+# creating ~/.ssh/emeet-pixy-camera_ed25519 first if it does not exist.
+. "$(dirname "$0")/common.sh"
+
+[ $# -eq 0 ] || { say "usage: ${0##*/}" >&2; exit 2; }
+prune
+ensure_key
+cat "$KEY.pub"
+ssh-keygen -l -f "$KEY.pub"
