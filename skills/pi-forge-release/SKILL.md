@@ -1,6 +1,6 @@
 ---
 name: pi-forge-release
-description: Make a release of NNTin/pi-forge. Decide whether the changes since the last tag warrant one, confirm the pins (NNTin/ao, pi-gen, emeet-pixyd), the version and the commit with the maintainer, push the vX.Y.Z tag, watch the image build, verify the published prerelease against the GitHub API digests, replace the release notes and check the website. Use when the user asks to release pi-forge, cut or tag a new pi-forge version, publish new pi-forge images, write or fix pi-forge release notes, or check a pi-forge release.
+description: Make a release of NNTin/pi-forge. Decide whether the changes since the last tag warrant one, confirm the pins (NNTin/ao, pi-gen, emeet-pixyd), the version and the commit with the maintainer, write the release notes in releases/vX.Y.Z.md and merge them, push the vX.Y.Z tag, watch the image build, verify the published prerelease (assets against the GitHub API digests, body against the notes) and check the website. Use when the user asks to release pi-forge, cut or tag a new pi-forge version, publish new pi-forge images, write or fix pi-forge release notes, or check a pi-forge release.
 ---
 
 # Releasing pi-forge
@@ -8,20 +8,26 @@ description: Make a release of NNTin/pi-forge. Decide whether the changes since 
 A pi-forge release is a GitHub prerelease of NNTin/pi-forge made by the image
 workflow (`.github/workflows/images.yml`) when a `vX.Y.Z` tag is pushed. It
 holds the Raspberry Pi OS AO and EMEET images, the four NixOS images, their two
-Imager manifests, `SHA256SUMS` and `AO_REVISION`. The website then publishes
-the combined Imager manifest.
+Imager manifests, `SHA256SUMS` and `AO_REVISION`. Its body is composed from
+`releases/TAG.md` at the tagged commit, which is merged before the tag is
+pushed, followed by `releases/common.md`
+([pi-forge#27](https://github.com/NNTin/pi-forge/issues/27)). The website then
+publishes the combined Imager manifest.
 
 The worked example is
 [v0.3.0](https://github.com/NNTin/pi-forge/releases/tag/v0.3.0)
 ([build run](https://github.com/NNTin/pi-forge/actions/runs/51029924039),
 [Pages run](https://github.com/NNTin/pi-forge/actions/runs/51036315994)),
-made by hand with these steps ([pi-forge#24](https://github.com/NNTin/pi-forge/issues/24)).
+made by hand with these steps ([pi-forge#24](https://github.com/NNTin/pi-forge/issues/24))
+before the notes moved into the repository; its notes were edited in after
+publishing. `releases/v0.3.0.md` holds them, as published, as an example of the
+format.
 
 Run everything from a pi-forge checkout with `gh` logged in with push access to
 NNTin/pi-forge. `<skill>` below is this skill's directory. The scripts in
-`<skill>/scripts/` need bash, git, jq and curl, and only read from GitHub. The
-two steps that change GitHub, pushing the tag and replacing the notes, are the
-manual commands in steps 6 and 9.
+`<skill>/scripts/` need bash, git, jq, curl and python3, and only read from
+GitHub. The two steps that change GitHub, the notes pull request and pushing
+the tag, are the manual commands in steps 5 and 7.
 
 Show every time to the user in Europe/Berlin (the scripts do; for other
 timestamps use `TZ=Europe/Berlin date -d <UTC time>`).
@@ -38,9 +44,13 @@ timestamps use `TZ=Europe/Berlin date -d <UTC time>`).
 - **Releases are prereleases** until the images are tested on hardware. The
   workflow already creates them as prereleases; do not change that.
 - **Version:** semver tags `vX.Y.Z` (v0.3.0 followed v0.2.1).
-- **Never** delete or move a tag or release, never re-run the publish job, and
-  never change the workflows as part of a release. On any failure, stop and
-  report (see [Failures](#failures)).
+- **The notes are merged before the tag.** The workflow publishes the body
+  composed from `releases/TAG.md` at the tagged commit; a tag without that file
+  fails before any image is built and gets no release. The notes are not edited
+  after publishing, except to [correct them](#correcting-the-published-notes).
+- **Never** delete or move a tag or release, never re-run a job, and never
+  change the workflows as part of a release. On any failure, stop and report
+  (see [Failures](#failures-and-recovery)).
 
 ## Stop and ask: exactly two things
 
@@ -62,10 +72,13 @@ both in one message when you can.
    from step 1 once it is merged.
 2. **The version and the exact commit to release.** Propose the next version
    (before 1.0: a minor bump for new or removed images or features, a patch
-   bump for fixes only) and the full SHA of `origin/main`'s head.
+   bump for fixes only) and the full SHA of `origin/main`'s head, `BASE`. The
+   commit that is tagged is the merge of the notes pull request on top of
+   `BASE` (step 5), which adds only `releases/TAG.md`.
 
-Everything else, including classifying the changes, tagging and pushing the
-tag, editing the notes and the checks, is done without asking.
+Everything else, including classifying the changes, writing the notes and
+opening their pull request, tagging and pushing the tag, and the checks, is done
+without asking. Show the maintainer the notes with the pull request.
 
 ## Procedure
 
@@ -107,22 +120,54 @@ whether the emeet-pixyd pin file and `nixos/flake.nix` agree. A mismatch
 ### 4. Ask the maintainer
 
 Ask the two questions above: the pins with the comparison from step 3, and the
-version and commit. Include your classification from step 2 so the maintainer
+version and `BASE`. Include your classification from step 2 so the maintainer
 sees why a release is warranted.
 
-### 5. Preconditions
+### 5. Write the release notes and merge them
+
+On a branch from `BASE`, write `releases/TAG.md` in the format of
+[Release notes](#release-notes), with the pinned revisions from `pins BASE`.
+Check each line's summary against its PR.
 
 ```sh
+git switch -c release-notes-TAG BASE
+```
+
+Then check the file as the workflow will (it must print
+`releases/TAG.md is valid`) and open a pull request that changes only this
+file:
+
+```sh
+python3 image/release-notes.py check releases NNTin/pi-forge TAG "$(git rev-parse BASE)"
+git add releases/TAG.md
+git commit -m "docs: release notes for TAG"
+git push -u origin release-notes-TAG
+gh pr create --base main --title "docs: release notes for TAG" --body "Release notes for TAG, from BASE."
+```
+
+The pull request's CI checks every notes file too. It is reviewed and merged
+like any other pull request; do not merge it yourself unless the maintainer
+asks. Its merge commit on `main` is `COMMIT`, the commit to tag.
+
+### 6. Preconditions
+
+```sh
+git fetch origin
+git diff --name-only BASE COMMIT
 <skill>/scripts/preflight TAG COMMIT
 ```
 
-It checks that `TAG` is semver and above every existing tag, that no tag and
-no release (drafts included) exist for it on GitHub, and that `COMMIT` is the
-head of `main` on GitHub and in the local `origin/main`. Every line must be
-`ok`; otherwise stop and report. If `main` moved since the maintainer agreed,
-ask again about the commit.
+The `git diff` must print only `releases/TAG.md`: anything else means `main`
+moved since the maintainer agreed; ask again about the commit. `preflight`
+checks that `TAG` is semver and above every existing tag, that no tag and no
+release (drafts included) exist for it on GitHub, that `COMMIT` is the head of
+`main` on GitHub and in the local `origin/main`, and that `releases/TAG.md` at
+`COMMIT` is valid (checked by `image/release-notes.py` of `COMMIT`, as the
+workflow will) and links the NNTin/ao, pi-gen and emeet-pixyd pins of `COMMIT`.
+Every line must be `ok`; otherwise stop and report. A notes problem is fixed
+with another pull request, then start this step again with its merge commit.
 
-### 6. Tag and push the tag
+### 7. Tag and push the tag
 
 ```sh
 git tag -a TAG -m "pi-forge TAG" COMMIT
@@ -131,58 +176,42 @@ git push origin refs/tags/TAG
 
 Push nothing else. The push starts the image workflow.
 
-### 7. Watch the build
+### 8. Watch the build
 
 ```sh
 gh run list --workflow images.yml --branch TAG --json databaseId,status,createdAt,url
 gh run watch RUN_ID --exit-status --interval 60
 ```
 
-The run may take a few seconds to appear. v0.3.0 took about 32 minutes for 9
-jobs. The last job publishes the release with a generic body. If the run
-fails, stop and report (see [Failures](#failures)).
+The run may take a few seconds to appear. Its first job, "Check the release
+notes", takes seconds; every build waits for it. v0.3.0 took about 32 minutes
+for 9 jobs. The last job composes the body from the notes and publishes the
+release. If the run fails, stop and report (see
+[Failures](#failures-and-recovery)).
 
-### 8. Verify the release
+### 9. Verify the release
 
 ```sh
-<skill>/scripts/verify-release TAG COMMIT | tee /tmp/pi-forge-TAG-verify-before.txt
+<skill>/scripts/verify-release TAG COMMIT | tee /tmp/pi-forge-TAG-verify.txt
 ```
 
-Use these fixed paths outside the repository (with `TAG` replaced, for example
-`/tmp/pi-forge-v0.4.0-verify-before.txt`): step 9 compares against this file,
-and shell variables do not carry over between commands.
+Use this fixed path outside the repository (with `TAG` replaced, for example
+`/tmp/pi-forge-v0.4.0-verify.txt`): a [correction](#correcting-the-published-notes)
+compares against it, and shell variables do not carry over between commands.
 
 It checks, without downloading the ~7.5 GB of images, that the release is a
-published prerelease named `pi-forge TAG`, that the tag points at `COMMIT`, the
-asset set (10 assets), that `SHA256SUMS` lists every other asset as
+published prerelease named `pi-forge TAG`, that the tag points at `COMMIT`,
+that the body equals the one the workflow composes from `releases/TAG.md` at
+the tagged commit (it prints a diff if not), the asset set (10 assets), that
+`SHA256SUMS` lists every other asset as
 `<sha256>  <name>` with the asset's API digest, `AO_REVISION` against the
 NNTin/ao pin, and that both manifests point at `releases/download/TAG/`, offer
 `passwordless_sudo` and give each image's download size and
 `image_download_sha256` equal to its API digest. Releases up to v0.3.0 are
 checked in their older format (see [SHA256SUMS and download
 hashes](#current-behaviour-worth-knowing)); the output says which format it
-used. Any `FAIL`: stop and report.
-
-### 9. Replace the release notes
-
-Write the notes to `/tmp/pi-forge-TAG-notes.md` (outside the repository), in
-the order of the [template](#release-notes). Check each line's summary against
-its PR before publishing. Then:
-
-```sh
-gh release edit TAG --notes-file /tmp/pi-forge-TAG-notes.md
-<skill>/scripts/verify-release TAG COMMIT > /tmp/pi-forge-TAG-verify-after.txt
-diff /tmp/pi-forge-TAG-verify-before.txt /tmp/pi-forge-TAG-verify-after.txt
-```
-
-Pass no other option to `gh release edit`. The `diff` must print nothing (the
-notes are not part of the output), so the assets and the prerelease flag did
-not change. If it shows a difference, stop and report it.
-
-This is the current flow: the workflow publishes with its generic body and the
-notes are replaced afterwards. [pi-forge#27](https://github.com/NNTin/pi-forge/issues/27)
-may move the notes into the repository or a draft; follow the workflow if it
-changes.
+used. Releases up to v0.3.0 also had their notes edited by hand, so their body
+is not compared (a `note` says so). Any `FAIL`: stop and report.
 
 ### 10. Check the website
 
@@ -207,14 +236,22 @@ cancelled), stop and report.
 
 ### 11. Report
 
-Report the release URL, the build and Pages runs (with Europe/Berlin times),
-the verification result and the notes. Say that the images are prereleases that
-still need hardware validation.
+Report the release URL, the notes pull request, the build and Pages runs (with
+Europe/Berlin times) and the verification result. Say that the images are
+prereleases that still need hardware validation.
 
 ## Release notes
 
-Keep them short, in this order. Leave out **Removed** or **Misc** when there is
-nothing to list. Every item links its PR.
+`releases/TAG.md` holds the part of the notes that is particular to a release.
+The workflow publishes it followed by `releases/common.md`: the list of images,
+the EMEET camera page tip (the SSH tunnel on both EMEET images, HTTPS on the
+LAN on NixOS EMEET, [pi-forge#19](https://github.com/NNTin/pi-forge/issues/19)),
+flashing and verification, and the hardware-validation line. Change
+`common.md` in its own pull request when the images change (a test checks that
+it names every image asset); never copy it into `TAG.md`.
+
+Keep the notes short, in this order. Leave out **Removed** or **Misc** when
+there is nothing to list. Every item links its PR.
 
 ```markdown
 ## Image changes
@@ -227,7 +264,6 @@ nothing to list. Every item links its PR.
 
 ## Pinned revisions
 
-- Release commit [`SHORT`](https://github.com/NNTin/pi-forge/commit/FULL_SHA)
 - NNTin/ao [`SHORT`](https://github.com/NNTin/ao/commit/FULL_SHA)
 - pi-gen [`SHORT`](https://github.com/RPi-Distro/pi-gen/commit/FULL_SHA)
 - emeet-pixyd [`vX.Y.Z`](https://github.com/LarsArtmann/emeet-pixyd/releases/tag/vX.Y.Z)
@@ -235,48 +271,86 @@ nothing to list. Every item links its PR.
 ## Misc (no image impact)
 
 - One line per change without image impact ([#N](https://github.com/NNTin/pi-forge/pull/N)).
-
-## Using the images
-
-Verify SHA256SUMS before flashing. Open pi-forge.rpi-imager-manifest
-for Raspberry Pi OS or pi-forge-nixos.rpi-imager-manifest for NixOS
-in Raspberry Pi Imager, then select your board and image. Set the
-hostname and credentials for each device. AO_REVISION records the
-source revision used for the AO bundle.
-
-These prerelease images still require hardware validation.
 ```
 
-The last section is the flashing and verification text of the workflow's
-default body, unchanged. Take the pinned revisions from `pins TAG` (the tagged
-commit), not from memory. The default body also lists the images and has the
-EMEET tip `ssh -L 8090:127.0.0.1:8090 user@pi`; the v0.3.0 notes dropped both,
-and whether the template keeps them is open in
-[pi-forge#27](https://github.com/NNTin/pi-forge/issues/27) (the web UI is
-reached differently on the images, [pi-forge#19](https://github.com/NNTin/pi-forge/issues/19)).
+Take the pinned revisions from `pins BASE`, not from memory; `preflight`
+checks the links against the pins of the release commit. The notes cannot name
+the release commit, since they are part of it: the workflow adds
+``- Release commit [`SHORT`](https://github.com/NNTin/pi-forge/commit/FULL_SHA)``
+as the first pinned revision. (`releases/v0.3.0.md`, written after its tag,
+names it itself; the script then adds nothing.)
 
-The [v0.3.0 notes](https://github.com/NNTin/pi-forge/releases/tag/v0.3.0) are
-an example.
+`image/release-notes.py` checks the file: it starts with a `##` heading, has
+**Image changes** and **Pinned revisions** with at least one `- ` item each, no
+empty or repeated section, no level-1 heading and none of the headings of
+`common.md`. Other sections are allowed.
+[v0.3.0](https://github.com/NNTin/pi-forge/releases/tag/v0.3.0) and
+`releases/v0.3.0.md` are an example.
 
-## Failures
+## Correcting the published notes
+
+Only when the published body turns out wrong, for example a wrong summary or
+link; not as a step of a normal release. Write the corrected body to a file,
+starting from the published one, publish it and verify the release again:
+
+```sh
+gh release view TAG --json body --jq .body > /tmp/pi-forge-TAG-notes.md
+```
+
+Correct `/tmp/pi-forge-TAG-notes.md`; keep everything else as it is. Then:
+
+```sh
+gh release edit TAG --notes-file /tmp/pi-forge-TAG-notes.md
+<skill>/scripts/verify-release TAG COMMIT --body /tmp/pi-forge-TAG-notes.md > /tmp/pi-forge-TAG-verify-after.txt
+diff /tmp/pi-forge-TAG-verify.txt /tmp/pi-forge-TAG-verify-after.txt
+```
+
+Pass no other option to `gh release edit`. `verify-release` must pass. The
+`diff` (against the output saved in step 9) must show only the body check (and,
+if step 9 failed on the body, its diff lines and the summary line), so the
+assets and the prerelease flag did not change. Otherwise stop and report. Then
+make the same correction in `releases/TAG.md` with a pull request, so the
+repository has the published notes; `verify-release` keeps composing from the
+tagged commit, so pass `--body` to verify this release later.
+
+## Failures and recovery
 
 Stop and report: what failed, the run or job URL, and the state of the tag and
 the release. Read the release state with
 `gh release view TAG --json isDraft,isPrerelease,assets` (it also finds
 drafts). Do not delete, move or recreate the tag or the release, do not re-run
-any job, and do not edit the workflow. The maintainer decides.
+any job, and do not edit the workflow. The maintainer decides; the run is at
+the tagged commit, so a re-run uses the same notes and pins.
 
-What the maintainer needs to know, from
-[pi-forge#27](https://github.com/NNTin/pi-forge/issues/27):
+What the maintainer needs to know, by where the run stopped
+([pi-forge#27](https://github.com/NNTin/pi-forge/issues/27)):
 
-- If a build job failed, the publish job did not run and there is no release
-  yet; only the tag exists.
-- The publish job creates a draft, uploads the assets, then publishes it. While
-  the release is still a **draft**, re-running the publish job uploads the
-  assets again (`--clobber`) and publishes it.
-- Once the release is **published**, re-running the publish job fails on
-  purpose ("Release TAG is already published"). A published release cannot be
-  published twice.
+- **"Check the release notes" failed** (no or invalid `releases/TAG.md` at the
+  tagged commit): no image was built and there is no release. Re-running cannot
+  help, because the notes must be part of the tagged commit and the tag is never
+  moved. The tag stays without a release; the way forward is the next version,
+  with its notes merged first. `preflight` catches this before tagging.
+- **A build job failed:** the publish job did not run and there is no release
+  yet; only the tag exists. Re-running the failed jobs starts the builds again
+  (for example after the NixOS first-boot hang,
+  [pi-forge#31](https://github.com/NNTin/pi-forge/issues/31)).
+- **The publish job failed and there is no release** (`gh release view TAG`
+  finds none): it failed before creating the draft, for example while verifying
+  or composing. Re-running it creates the release.
+- **The release is still a draft** (`isDraft` true): the publish job failed
+  after creating it, while uploading or publishing. Re-running the publish job
+  uploads all assets again (`--clobber`), sets the composed body and publishes
+  it. Then verify it (step 9).
+- **The release is published** (`isDraft` false): re-running the publish job
+  fails on purpose ("Release TAG is already published") and changes nothing; a
+  published release cannot be published twice. Run `verify-release`. If only
+  the body is wrong, [correct the notes](#correcting-the-published-notes). If an
+  asset is wrong, the release stays as it is (people may have downloaded it);
+  the fix is a new version.
+
+After a re-run publishes the release, check the website (step 10); if no Pages
+run deployed it, the maintainer can start the Pages workflow by hand
+(`workflow_dispatch`).
 
 ## Current behaviour worth knowing
 
@@ -293,8 +367,10 @@ What the maintainer needs to know, from
 
   Image runs for pull requests or `workflow_dispatch` produce **skipped**
   `workflow_run` Pages runs; that is normal. Every Pages run, whatever started
-  it, builds the newest published release. Editing the notes starts no Pages
-  run, and none is needed: the site does not use the notes.
+  it, builds the newest published release. Merging the notes pull request
+  starts one (a push to `main`) that still shows the previous release; that is
+  normal and publishes nothing new. Correcting the notes starts no Pages run,
+  and none is needed: the site does not use the notes.
 - **The official Raspberry Pi OS Lite entry changes on its own schedule**
   ([pi-forge#25](https://github.com/NNTin/pi-forge/issues/25)). The site fetches
   it from Raspberry Pi at every build (`site/build.py`) and a weekly cron in
@@ -328,20 +404,23 @@ What the maintainer needs to know, from
 - **Drafts are not found by tag.** `gh api .../releases/tags/TAG` returns 404
   for a draft; `gh release view TAG` and the release list show it.
 
-When #25, #26 or #27 change this behaviour, update this skill and its scripts
-in the same pull request.
+When the workflow's behaviour changes (as in #25, #26 and #27), update this
+skill and its scripts in the same pull request.
 
 ## Scripts
 
 All read-only against GitHub. Exit status 0 means all checks passed, 1 a check
 failed, 2 a usage or lookup error.
 
-- `preflight TAG COMMIT`: preconditions for step 5; prints the previous tag.
+- `preflight TAG COMMIT`: preconditions for step 6, the notes at `COMMIT`
+  included; prints the previous tag.
 - `changes PREV_TAG [COMMIT]`: changes since the previous tag, with paths and a
   hint; local git only. Exit 3 when no change touches image paths.
 - `pins [COMMIT]`: the pins and their upstream comparison.
-- `verify-release TAG [COMMIT]`: checks a published release; deterministic
-  output to diff before and after the notes edit. The expected asset list is
+- `verify-release TAG [COMMIT] [--body FILE]`: checks a published release,
+  its body against the notes composed at the tagged commit, or against `FILE`
+  after a correction; deterministic output to diff before and after a
+  correction. The expected asset list is
   `EXPECTED_ASSETS` in `scripts/common.sh`; a pull request that adds or removes
   release assets changes it too.
 - `site-check TAG`: the Pages run that deployed `TAG`, live manifests and the
@@ -352,4 +431,6 @@ failed, 2 a usage or lookup error.
 `bash <skill>/tests/run.sh` runs every script against a temporary git
 repository and fake `gh` and `curl` (`tests/fake-bin/`) that serve the v0.3.0
 data in `tests/fixtures/v0.3.0/` and refuse every call that could change
-GitHub. No network.
+GitHub. It also runs step 9 and the correction as written here. No network.
+The notes script and the workflow steps that use it are tested in
+`image/test_release_notes.py`.

@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# verify-release TAG [COMMIT]
+# verify-release TAG [COMMIT] [--body FILE]
 # Verifies a published release read-only, without downloading the images. It
 # downloads only SHA256SUMS, AO_REVISION and the two Imager manifests (a few
 # KB) and checks:
 #   - the release is published, a prerelease, named "pi-forge TAG";
 #   - TAG points at COMMIT on GitHub (if COMMIT is given);
+#   - the body equals the one the image workflow composes from releases/ at
+#     the tagged commit (read from the local checkout), or FILE with --body
+#     (after a correction); line endings and trailing newlines aside;
 #   - the asset set is exactly the expected one;
 #   - every SHA256SUMS line has the form "<sha256>  <asset name>", matches
 #     the asset's API digest, and SHA256SUMS lists every asset but itself;
@@ -20,16 +23,36 @@
 # images) and does not list AO_REVISION, which is then checked against its API
 # digest only, and the manifests carry no image_download_sha256 (one that is
 # there must still match).
-# The output is deterministic: save it before editing the notes and diff it
+# Releases up to v0.3.0 also came before pi-forge#27: their notes were edited
+# by hand, so their body is only compared with --body.
+# The output is deterministic: save it before correcting the notes and diff it
 # with a second run afterwards.
 # Exit status: 0 all checks passed, 1 a check failed, 2 usage or lookup error.
 here=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source-path=SCRIPTDIR source=common.sh
 . "$here/common.sh"
 
-[[ $# -ge 1 && $# -le 2 ]] || die "usage: verify-release TAG [COMMIT]"
-tag=$1
-want_commit=${2:-}
+usage="usage: verify-release TAG [COMMIT] [--body FILE]"
+body_file=
+args=()
+while [[ $# -gt 0 ]]; do
+	case $1 in
+	--body)
+		[[ $# -ge 2 ]] || die "$usage"
+		body_file=$2
+		shift 2
+		;;
+	-*) die "$usage" ;;
+	*)
+		args+=("$1")
+		shift
+		;;
+	esac
+done
+[[ ${#args[@]} -ge 1 && ${#args[@]} -le 2 ]] || die "$usage"
+tag=${args[0]}
+want_commit=${args[1]:-}
+[[ -z "$body_file" || -f "$body_file" ]] || die "no file $body_file"
 in_repo
 legacy=false
 if is_legacy_release "$tag"; then
@@ -75,6 +98,38 @@ if [[ -n "$want_commit" ]]; then
 		pass "$tag points at $want_commit"
 	else
 		fail "$tag points at $tagged, not $want_commit"
+	fi
+fi
+
+# The body. GitHub may store CRLF line endings; trailing newlines differ
+# between tools.
+normalized() { printf '%s\n' "$(sed 's/\r$//' "$1")"; }
+jq -j '.body // ""' "$rel" >"$tmp/body.published"
+expected=
+if [[ -n "$body_file" ]]; then
+	expected=$body_file
+	source="$body_file"
+elif $legacy; then
+	note "the body is not compared: notes up to $LAST_LEGACY_RELEASE were edited by hand after publishing (pi-forge#27)"
+elif ! git cat-file -e "$tagged^{commit}" 2>/dev/null; then
+	fail "commit $tagged is not in the local checkout (git fetch origin), cannot compose the body"
+else
+	mkdir "$tmp/notes"
+	if ! extract_notes "$tagged" "$tmp/notes"; then
+		fail "no $NOTES_DIR/ or $NOTES_SCRIPT at the tagged commit, cannot compose the body"
+	elif msg=$(notes_script "$tmp/notes" compose "$NOTES_DIR" "$REPO" "$tag" "$tagged" body.composed); then
+		expected=$tmp/notes/body.composed
+		source="the body composed from $NOTES_DIR/$tag.md at the tagged commit"
+	else
+		fail "cannot compose the body at the tagged commit: $msg"
+	fi
+fi
+if [[ -n "$expected" ]]; then
+	if diff -u --label expected --label published <(normalized "$expected") <(normalized "$tmp/body.published") >"$tmp/body.diff"; then
+		pass "the body equals $source"
+	else
+		fail "the body differs from $source:"
+		sed 's/^/      /' "$tmp/body.diff"
 	fi
 fi
 
