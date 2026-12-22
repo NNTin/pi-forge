@@ -138,11 +138,11 @@ user asks for. `preset push` moves the camera physically.
 On the Pi, `sudo journalctl _SYSTEMD_USER_UNIT=emeet-pixyd.service` shows the
 daemon's logs.
 
-sudo may ask for a password. Both images inherit passwordless sudo from their
-default user only when Imager does not override it: Imager 2.0.11 and later
-write `sudo: null` unless passwordless sudo is selected, and offer that option
-only for OS entries that declare it, which the pi-forge entries do not. Then sudo
-asks for the login user's password (and is not possible without one).
+sudo may ask for a password. Imager 2.0.11 and later write `sudo: null`, which
+removes the default user's passwordless sudo, unless "Enable passwordless sudo"
+was ticked when the card was written; the pi-forge entries offer that option.
+Without it, sudo asks for the login user's password, and is not possible if the
+user set only an SSH key and no password.
 `sudo -n` fails instead of waiting for a password; if it reports that a password
 is required, use the HTTP API through the tunnel, which needs no sudo, or ask
 the user to run the command in their own terminal with `ssh -t ALIAS 'sudo ...'`.

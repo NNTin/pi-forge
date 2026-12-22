@@ -30,6 +30,7 @@ OFFICIAL_LIST_URL = (
 )
 OFFICIAL_HOST = "downloads.raspberrypi.com"
 OFFICIAL_ENTRY = "Raspberry Pi OS Lite (64-bit)"
+PASSWORDLESS_SUDO = "passwordless_sudo"
 def select_release(pages):
     releases = [
         release for page in pages for release in page
@@ -215,6 +216,16 @@ def add_version(entry, version):
 
     return {**entry, "name": f"{entry['name']} {version}"}
 
+def offer_passwordless_sudo(entry):
+    # Imager 2.0.11 and later remove the default user's NOPASSWD rule unless
+    # "Enable passwordless sudo" is ticked, and offer that checkbox only for
+    # entries with this capability. Releases before it was added lack it.
+    capabilities = list(entry.get("capabilities", []))
+    if PASSWORDLESS_SUDO not in capabilities:
+        capabilities.append(PASSWORDLESS_SUDO)
+
+    return {**entry, "capabilities": capabilities}
+
 def download_official_list():
     with urllib.request.urlopen(OFFICIAL_LIST_URL, timeout=30) as response:
         return json.load(response)
@@ -309,8 +320,9 @@ def build_site(release, manifest_paths, sums_path, official_list, output):
         for name, asset in images.items()
         if is_unmodified_image(name)
     }
+    # The official entry is added afterwards and stays as Raspberry Pi wrote it.
     entries = [
-        add_version(entry, release["tag_name"])
+        offer_passwordless_sudo(add_version(entry, release["tag_name"]))
         for entry in combined_manifest["os_list"]
         if entry["url"] not in unmodified
     ]

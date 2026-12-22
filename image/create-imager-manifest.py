@@ -7,6 +7,11 @@ import lzma
 import re
 from pathlib import Path
 
+# Imager 2.0.11 and later write `sudo: null` for the login user, which removes
+# the default user's NOPASSWD rule, unless "Enable passwordless sudo" is
+# ticked. Imager offers that checkbox only for entries with this capability.
+CAPABILITIES = ["passwordless_sudo"]
+
 
 def image_details(path):
     digest = hashlib.sha256()
@@ -92,6 +97,7 @@ def main():
             "release_date": datetime.datetime.now(datetime.timezone.utc).date().isoformat(),
             "init_format": init_format,
             "devices": tags,
+            "capabilities": list(CAPABILITIES),
         })
     manifest = {"imager": {"devices": devices}, "os_list": entries}
     (args.directory / manifest_name).write_text(
