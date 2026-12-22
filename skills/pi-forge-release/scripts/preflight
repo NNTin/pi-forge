@@ -89,7 +89,7 @@ if [[ -n "$commit" ]]; then
 		}
 		pin_linked NNTin/ao "https://github.com/$AO_REPO/commit/$(ao_pin "$commit")"
 		pin_linked pi-gen "https://github.com/$PIGEN_REPO/commit/$(pigen_pin "$commit")"
-		pin_linked emeet-pixyd "https://github.com/$EMEET_REPO/releases/tag/$(emeet_pin_version "$commit")"
+		pin_linked emeet-pixyd "$(emeet_url "$(emeet_pin_version "$commit")")"
 	else
 		fail "$msg"
 	fi

@@ -6,7 +6,6 @@
     "revision": "ac7da68984dee90bee0e581a3dd2af067ec824bd"
   },
   "emeet-pixyd": {
-    "version": "v0.7.0",
-    "linux_arm64_sha256": "df582d5b495326f2caea0870bcd4635587435c4f135c0492d92bad9071e4061d"
+    "version": "b860d27ccb2bccda43cbc526c2e8bcda9d38dbb7"
   }
 }

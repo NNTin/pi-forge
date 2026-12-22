@@ -116,10 +116,10 @@ before flashing. Each compressed image must be smaller than 2 GiB.
 what both need:
 
 - **Pins.** `shared/pins.json` holds the NNTin/ao commit of the AO bundle, the
-  pi-gen commit, and the emeet-pixyd release with the SHA-256 of its ARM64
-  archive. The workflow and the scripts read it with
+  pi-gen commit, and the NNTin/emeet-pixyd commit (upstream plus a fix) of the
+  EMEET images. The workflow and the scripts read it with
   `python3 shared/pins.py get NAME.FIELD`, for example `get ao.revision`. Nix
-  cannot read a flake input from a file, so the emeet-pixyd release is also in
+  cannot read a flake input from a file, so the emeet-pixyd commit is also in
   `os/nixos/flake.nix` and `flake.lock`; `python3 shared/pins.py check` fails
   when they differ, and CI runs it.
 - **Service settings.** `shared/services.json` holds what both operating

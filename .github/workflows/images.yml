@@ -239,14 +239,19 @@ jobs:
           name: ao-host
           path: ao-artifact
 
-      - name: Download the pinned emeet-pixyd release
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27"
+          cache: false
+
+      - name: Build the pinned emeet-pixyd, with upstream's release flags
         run: |
           set -euo pipefail
           version=$(python3 shared/pins.py get emeet-pixyd.version)
-          sha256=$(python3 shared/pins.py get emeet-pixyd.linux_arm64_sha256)
-          curl -fsSL --retry 3 -o emeet-pixyd.tar.gz \
-            "https://github.com/LarsArtmann/emeet-pixyd/releases/download/${version}/emeet-pixyd_linux_arm64.tar.gz"
-          echo "${sha256}  emeet-pixyd.tar.gz" | sha256sum -c -
+          git init -q emeet-pixyd
+          git -C emeet-pixyd fetch -q --depth 1 https://github.com/NNTin/emeet-pixyd.git "$version"
+          git -C emeet-pixyd checkout -q --detach "$version"
+          CGO_ENABLED=0 go build -C emeet-pixyd -trimpath -ldflags "-s -w -X main.buildVersion=$version" .
 
       - name: Prepare image stages
         run: |
@@ -263,7 +268,7 @@ jobs:
           chmod +x pi-gen/stage-ao/prerun.sh pi-gen/stage-ao/00-ao/01-run.sh
           cp -a os/raspios/stage-emeet pi-gen/stage-emeet
           mkdir -p pi-gen/stage-emeet/00-emeet/files
-          tar -xzf emeet-pixyd.tar.gz -C pi-gen/stage-emeet/00-emeet/files emeet-pixyd LICENSE
+          cp emeet-pixyd/emeet-pixyd emeet-pixyd/LICENSE pi-gen/stage-emeet/00-emeet/files/
           python3 os/raspios/render-unit.py emeet-pixyd pi-gen/stage-emeet/00-emeet/files/emeet-pixyd.service
           cp os/raspios/70-emeet-pixy.rules pi-gen/stage-emeet/00-emeet/files/
           chmod +x pi-gen/stage-emeet/prerun.sh pi-gen/stage-emeet/00-emeet/01-run.sh

@@ -80,9 +80,9 @@ both in one message when you can.
    comparison from `<skill>/scripts/pins` (step 3):
    - NNTin/ao: `ao.revision` in `shared/pins.json`, against NNTin/ao `main`;
    - pi-gen: `pi-gen.revision`, against its `arm64` branch;
-   - emeet-pixyd: `emeet-pixyd.version`, which must equal the version in
-     `os/nixos/flake.nix` and its `flake.lock`, against the latest emeet-pixyd
-     release.
+   - emeet-pixyd: `emeet-pixyd.version`, a commit of NNTin/emeet-pixyd that must
+     equal the one in `os/nixos/flake.nix` and its `flake.lock`, against the
+     latest upstream release.
 
    For v0.3.0, AO `1746bc5` was kept although NNTin/ao `main` was one commit
    ahead. A bump is a change to the images: it goes through its own pull
@@ -323,7 +323,7 @@ there is nothing to list. Every item links its PR.
 
 - NNTin/ao [`SHORT`](https://github.com/NNTin/ao/commit/FULL_SHA)
 - pi-gen [`SHORT`](https://github.com/RPi-Distro/pi-gen/commit/FULL_SHA)
-- emeet-pixyd [`vX.Y.Z`](https://github.com/LarsArtmann/emeet-pixyd/releases/tag/vX.Y.Z)
+- emeet-pixyd [`SHORT`](https://github.com/NNTin/emeet-pixyd/commit/FULL_SHA)
 
 ## Misc (no image impact)
 

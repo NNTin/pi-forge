@@ -167,7 +167,8 @@ notes_script() {
 emeet_pin_file() { first_file "$1" "$PINS" "${OLD_EMEET_PINS[@]}"; }
 
 # emeet_pin_version REF, emeet_pin_sha256 REF: the pinned release and the
-# SHA-256 of its ARM64 archive; nothing if REF has no pin.
+# SHA-256 of its ARM64 archive; nothing if REF has no pin. Since pi-forge#40 the
+# version is a commit of our fork, without a SHA-256.
 emeet_pin_version() { emeet_pin "$1" version version; }
 emeet_pin_sha256() { emeet_pin "$1" linux_arm64_sha256 sha256; }
 # emeet_pin REF FIELD KEY: FIELD of the pin in PINS, KEY of an older pin file.
@@ -181,6 +182,14 @@ emeet_pin() {
 	fi
 }
 
+# emeet_url VERSION: the page of a pinned release, or of a commit of our fork.
+emeet_url() {
+	case $1 in
+		v*) echo "https://github.com/$EMEET_REPO/releases/tag/$1" ;;
+		*) echo "https://github.com/NNTin/emeet-pixyd/commit/$1" ;;
+	esac
+}
+
 # flake_file REF: the NixOS flake at REF; fails if REF has none.
 flake_file() { first_file "$1" "${FLAKES[@]}"; }
 
@@ -189,7 +198,7 @@ flake_file() { first_file "$1" "${FLAKES[@]}"; }
 flake_emeet_version() {
 	local file
 	file=$(flake_file "$1") || return 0
-	file_at "$1" "$file" | sed -n 's|.*emeet-pixyd\.url *= *"github:LarsArtmann/emeet-pixyd/\([^"]*\)".*|\1|p'
+	file_at "$1" "$file" | sed -n 's|.*emeet-pixyd\.url *= *"github:[^/]*/emeet-pixyd/\([^"]*\)".*|\1|p'
 }
 
 # Releases up to v0.3.0 came before pi-forge#26: their SHA256SUMS names the

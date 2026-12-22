@@ -10,10 +10,8 @@ The pins:
                                      built from
     pi-gen.revision                  the RPi-Distro/pi-gen commit (arm64
                                      branch) that builds Raspberry Pi OS
-    emeet-pixyd.version              the LarsArtmann/emeet-pixyd release tag
-    emeet-pixyd.linux_arm64_sha256   the SHA-256 of that release's
-                                     emeet-pixyd_linux_arm64.tar.gz, from its
-                                     checksums.txt
+    emeet-pixyd.version              the NNTin/emeet-pixyd commit: upstream
+                                     v0.7.0 plus the fix for pi-forge#3
 
 Nix cannot read a flake input from a file, so the emeet-pixyd version is also
 in os/nixos/flake.nix and flake.lock. `check` fails when they differ.
@@ -27,17 +25,14 @@ import sys
 ROOT = Path(__file__).resolve().parent.parent
 PINS = ROOT / "shared/pins.json"
 FLAKE = ROOT / "os/nixos/flake.nix"
-EMEET_PIXYD = "LarsArtmann/emeet-pixyd"
+EMEET_PIXYD = "NNTin/emeet-pixyd"
 
 COMMIT = r"[0-9a-f]{40}"
 # Every pin and what its value looks like.
 FIELDS = {
     "ao": {"revision": COMMIT},
     "pi-gen": {"revision": COMMIT},
-    "emeet-pixyd": {
-        "version": r"v\d+\.\d+\.\d+",
-        "linux_arm64_sha256": r"[0-9a-f]{64}",
-    },
+    "emeet-pixyd": {"version": COMMIT},
 }
 
 
@@ -114,7 +109,7 @@ def flake_problems(pins, flake=FLAKE):
     if not isinstance(node, dict):
         node = {}
     owner, repo = EMEET_PIXYD.split("/")
-    original = {"type": "github", "owner": owner, "repo": repo, "ref": version}
+    original = {"type": "github", "owner": owner, "repo": repo, "rev": version}
     if node.get("original") != original:
         problems.append(
             f"{lock_path.name} locks emeet-pixyd from {node.get('original')}, the pins need"

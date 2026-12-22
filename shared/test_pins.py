@@ -13,20 +13,21 @@ import pins
 from test_release_checksums import WORKFLOW
 
 SCRIPT = Path(pins.__file__)
+VERSION = "c" * 40
 PINS = {
     "ao": {"revision": "a" * 40},
     "pi-gen": {"revision": "b" * 40},
-    "emeet-pixyd": {"version": "v1.2.3", "linux_arm64_sha256": "c" * 64},
+    "emeet-pixyd": {"version": VERSION},
 }
-FLAKE = '{\n  inputs = {\n    emeet-pixyd.url = "github:LarsArtmann/emeet-pixyd/%s";\n  };\n}\n'
+FLAKE = '{\n  inputs = {\n    emeet-pixyd.url = "github:NNTin/emeet-pixyd/%s";\n  };\n}\n'
 
 
-def lock(ref="v1.2.3", rev="d" * 40, repo="emeet-pixyd"):
+def lock(ref=VERSION, rev="d" * 40, repo="emeet-pixyd"):
     return {
         "nodes": {
             "emeet-pixyd": {
-                "locked": {"owner": "LarsArtmann", "repo": repo, "rev": rev, "type": "github"},
-                "original": {"owner": "LarsArtmann", "ref": ref, "repo": repo, "type": "github"},
+                "locked": {"owner": "NNTin", "repo": repo, "rev": rev, "type": "github"},
+                "original": {"owner": "NNTin", "rev": ref, "repo": repo, "type": "github"},
             },
             "root": {"inputs": {"emeet-pixyd": "emeet-pixyd"}},
         },
@@ -55,8 +56,7 @@ class LoadTest(TempDirTest):
         loaded = self.load(PINS)
         self.assertEqual(pins.get(loaded, "ao.revision"), "a" * 40)
         self.assertEqual(pins.get(loaded, "pi-gen.revision"), "b" * 40)
-        self.assertEqual(pins.get(loaded, "emeet-pixyd.version"), "v1.2.3")
-        self.assertEqual(pins.get(loaded, "emeet-pixyd.linux_arm64_sha256"), "c" * 64)
+        self.assertEqual(pins.get(loaded, "emeet-pixyd.version"), VERSION)
 
     def test_rejects_an_unknown_pin(self):
         loaded = self.load(PINS)
@@ -75,13 +75,12 @@ class LoadTest(TempDirTest):
             "a list": [],
             "a missing pin": changed(lambda p: p.pop("pi-gen")),
             "an extra pin": changed(lambda p: p.update(nixpkgs={"revision": "e" * 40})),
-            "a missing field": changed(lambda p: p["emeet-pixyd"].pop("linux_arm64_sha256")),
+            "a missing field": changed(lambda p: p["emeet-pixyd"].pop("version")),
             "an extra field": changed(lambda p: p["ao"].update(branch="main")),
             "a branch name": changed(lambda p: p["ao"].update(revision="main")),
             "a short commit": changed(lambda p: p["pi-gen"].update(revision="ac7da68")),
             "an upper-case commit": changed(lambda p: p["ao"].update(revision="A" * 40)),
-            "a version without v": changed(lambda p: p["emeet-pixyd"].update(version="1.2.3")),
-            "a short hash": changed(lambda p: p["emeet-pixyd"].update(linux_arm64_sha256="c" * 40)),
+            "a release tag": changed(lambda p: p["emeet-pixyd"].update(version="v1.2.3")),
             "a number": changed(lambda p: p["ao"].update(revision=1)),
             "a trailing newline": changed(lambda p: p["ao"].update(revision="a" * 40 + "\n")),
         }
@@ -95,7 +94,7 @@ class LoadTest(TempDirTest):
 
 
 class FlakeCheckTest(TempDirTest):
-    def problems(self, flake_version="v1.2.3", flake=None, **lock_args):
+    def problems(self, flake_version=VERSION, flake=None, **lock_args):
         (self.dir / "flake.nix").write_text(flake if flake is not None else FLAKE % flake_version)
         (self.dir / "flake.lock").write_text(json.dumps(lock(**lock_args)))
         return pins.flake_problems(PINS, self.dir / "flake.nix")
@@ -105,15 +104,15 @@ class FlakeCheckTest(TempDirTest):
 
     def test_another_version_in_flake_nix_is_a_problem(self):
         (problem,) = self.problems(flake_version="v1.2.4")
-        self.assertIn("flake.nix has github:LarsArtmann/emeet-pixyd/v1.2.4", problem)
-        self.assertIn("need github:LarsArtmann/emeet-pixyd/v1.2.3", problem)
+        self.assertIn("flake.nix has github:NNTin/emeet-pixyd/v1.2.4", problem)
+        self.assertIn(f"need github:NNTin/emeet-pixyd/{VERSION}", problem)
 
     def test_flake_nix_without_the_input_is_a_problem(self):
         cases = {
             "no input": "{ inputs = { }; }\n",
-            "a commented input": "{\n  # " + (FLAKE % "v1.2.3").splitlines()[2].strip() + "\n}\n",
-            "two inputs": FLAKE % "v1.2.3" + FLAKE % "v1.2.3",
-            "a branch": '{\n  emeet-pixyd.url = "github:LarsArtmann/emeet-pixyd";\n}\n',
+            "a commented input": "{\n  # " + (FLAKE % VERSION).splitlines()[2].strip() + "\n}\n",
+            "two inputs": FLAKE % VERSION + FLAKE % VERSION,
+            "a branch": '{\n  emeet-pixyd.url = "github:NNTin/emeet-pixyd";\n}\n',
         }
         for name, flake in cases.items():
             with self.subTest(case=name):
@@ -133,7 +132,7 @@ class FlakeCheckTest(TempDirTest):
         self.assertEqual(len(self.problems(repo="emeet-pixyd-fork")), 2)
 
     def test_a_lock_without_the_input_is_a_problem(self):
-        (self.dir / "flake.nix").write_text(FLAKE % "v1.2.3")
+        (self.dir / "flake.nix").write_text(FLAKE % VERSION)
         (self.dir / "flake.lock").write_text(json.dumps({"nodes": {"root": {"inputs": {}}}, "root": "root"}))
         self.assertEqual(len(pins.flake_problems(PINS, self.dir / "flake.nix")), 2)
 
@@ -144,12 +143,12 @@ class FlakeCheckTest(TempDirTest):
             pins.flake_problems(PINS, self.dir / "flake.nix")
 
     def test_a_missing_flake_lock_is_an_error(self):
-        (self.dir / "flake.nix").write_text(FLAKE % "v1.2.3")
+        (self.dir / "flake.nix").write_text(FLAKE % VERSION)
         with self.assertRaisesRegex(pins.PinError, r"cannot read .*flake\.lock"):
             pins.flake_problems(PINS, self.dir / "flake.nix")
 
     def test_a_lock_without_the_expected_keys_is_an_error(self):
-        (self.dir / "flake.nix").write_text(FLAKE % "v1.2.3")
+        (self.dir / "flake.nix").write_text(FLAKE % VERSION)
         complete = lock()
         cases = {
             "not JSON": ("{", "is not JSON"),
@@ -167,7 +166,7 @@ class FlakeCheckTest(TempDirTest):
                     pins.flake_problems(PINS, self.dir / "flake.nix")
 
     def test_a_locked_input_without_the_expected_keys_is_a_problem(self):
-        (self.dir / "flake.nix").write_text(FLAKE % "v1.2.3")
+        (self.dir / "flake.nix").write_text(FLAKE % VERSION)
         for node in ({}, {"locked": "x", "original": None}, "emeet-pixyd"):
             with self.subTest(node=node):
                 content = lock()
@@ -183,7 +182,7 @@ class FlakeCheckTest(TempDirTest):
         (self.dir / "shared/pins.json").write_text(json.dumps(PINS))
         for write in (
             lambda: None,
-            lambda: (self.dir / "os/nixos/flake.nix").write_text(FLAKE % "v1.2.3"),
+            lambda: (self.dir / "os/nixos/flake.nix").write_text(FLAKE % VERSION),
             lambda: (self.dir / "os/nixos/flake.lock").write_text("{}"),
         ):
             write()
@@ -231,7 +230,7 @@ class RepositoryTest(unittest.TestCase):
                 ("RPi-Distro/pi-gen", "${{ steps.pins.outputs.revision }}"),
             ],
         )
-        for pin in ("ao.revision", "pi-gen.revision", "emeet-pixyd.version", "emeet-pixyd.linux_arm64_sha256"):
+        for pin in ("ao.revision", "pi-gen.revision", "emeet-pixyd.version"):
             with self.subTest(pin=pin):
                 self.assertIn(f"$(python3 shared/pins.py get {pin})", text)
 

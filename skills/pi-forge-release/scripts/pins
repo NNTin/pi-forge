@@ -63,25 +63,24 @@ compare_emeet() {
 	else
 		version=$(emeet_pin_version "$commit")
 		sha=$(emeet_pin_sha256 "$commit")
-		if [[ -z "$version" || -z "$sha" ]]; then
-			fail "emeet-pixyd: $pin_file lacks the version or the SHA-256"
+		if [[ -z "$version" ]]; then
+			fail "emeet-pixyd: $pin_file lacks the version"
 			return
 		fi
-		printf 'emeet-pixyd: %s (sha256 %s)\n' "$version" "$sha"
+		printf 'emeet-pixyd: %s%s\n' "$version" "${sha:+ (sha256 $sha)}"
 		if [[ "$version" == "$flake_version" ]]; then
 			pass "$pin_file and $flake both use $version"
 		else
 			fail "$pin_file has $version, ${flake:-the NixOS flake} has ${flake_version:-nothing}; they must match"
 		fi
 	fi
-	printf '  https://github.com/%s/releases/tag/%s\n' "$EMEET_REPO" "$version"
+	printf '  %s\n' "$(emeet_url "$version")"
 	latest=$(gh api "repos/$EMEET_REPO/releases/latest") || die "cannot read the latest $EMEET_REPO release"
 	jq -r --arg v "$version" --arg pins "$PINS" --arg flake "${FLAKES[0]}" '
 		"  latest release: \(.tag_name), published \(.published_at[0:10])" +
 		(if .tag_name == $v then " (the pin)" else
 			"\n  https://github.com/LarsArtmann/emeet-pixyd/releases/tag/\(.tag_name)" +
-			"\n  A bump changes emeet-pixyd.version and emeet-pixyd.linux_arm64_sha256 (from that" +
-			"\n  release'"'"'s checksums.txt) in \($pins), and the version in \($flake) and its" +
+			"\n  A bump rebases the fork, and changes the commit in \($pins) and in \($flake) and its" +
 			"\n  flake.lock (nix flake update emeet-pixyd). python3 shared/pins.py check compares them." end)' <<<"$latest"
 }
 

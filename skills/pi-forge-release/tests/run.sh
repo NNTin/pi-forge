@@ -500,8 +500,14 @@ jq '.tag_name = "v0.8.0"' "$fixtures/api/emeet-latest.json" >"$G/api/repos_LarsA
 run pins
 expect_rc 0 "pins: newer emeet-pixyd release"
 has "latest release: v0.8.0" "pins: shows the newer release"
-has "A bump changes emeet-pixyd.version and emeet-pixyd.linux_arm64_sha256" "pins: explains a bump"
-has "in shared/pins.json, and the version in os/nixos/flake.nix and its" "pins: names the files of a bump"
+has "A bump rebases the fork" "pins: explains a bump"
+has "in shared/pins.json and in os/nixos/flake.nix and its" "pins: names the files of a bump"
+
+# Since pi-forge#40 the emeet-pixyd pin is a commit of our fork.
+commit_on "$MAIN" sed -i "s|v0.7.0|$PIGEN_PIN|; s|LarsArtmann|NNTin|; s|linux_arm64_sha256|unused|" shared/pins.json os/nixos/flake.nix
+run pins "$CASE"
+expect_rc 0 "pins: a commit of the emeet-pixyd fork"
+has "https://github.com/NNTin/emeet-pixyd/commit/$PIGEN_PIN" "pins: links the commit in the fork"
 
 # The emeet-pixyd pin and the flake differ, in each layout.
 new_github
@@ -547,10 +553,10 @@ run pins "$CASE"
 expect_rc 1 "pins: pins.json without the NNTin/ao pin"
 has "FAIL  NNTin/ao: no pin for NNTin/ao in shared/pins.json" "pins: names pins.json"
 has "RPi-Distro/pi-gen arm64: identical" "pins: still compares the other pins"
-commit_on "$MAIN" sed -i 's|"linux_arm64_sha256"|"sha256"|' shared/pins.json
+commit_on "$MAIN" sed -i 's|"version"|"release"|' shared/pins.json
 run pins "$CASE"
-expect_rc 1 "pins: pins.json without the emeet-pixyd SHA-256"
-has "FAIL  emeet-pixyd: shared/pins.json lacks the version or the SHA-256" "pins: reports the incomplete emeet-pixyd pin"
+expect_rc 1 "pins: pins.json without the emeet-pixyd version"
+has "FAIL  emeet-pixyd: shared/pins.json lacks the version" "pins: reports the incomplete emeet-pixyd pin"
 commit_on v0.3.0 sed -i '/repository: RPi-Distro/,/ref:/s|ref: .*|path: pi-gen|' .github/workflows/images.yml
 run pins "$CASE"
 expect_rc 1 "pins: an old workflow without the pi-gen ref"
@@ -566,9 +572,8 @@ expect_rc 2 "pins: unknown commit"
 real=$(cd "$here" && git rev-parse --show-toplevel 2>/dev/null) || real=
 if [[ -n "$real" && -f "$real/shared/pins.json" ]]; then
 	# shellcheck source-path=SCRIPTDIR source=../scripts/common.sh
-	out=$(cd "$real" && . "$scripts/common.sh" && ao_pin HEAD && pigen_pin HEAD && emeet_pin_version HEAD && flake_emeet_version HEAD && emeet_pin_sha256 HEAD)
-	if [[ $(sed -n 1,2p <<<"$out" | grep -cE '^[0-9a-f]{40}$') -eq 2 && $(sed -n 3p <<<"$out") == "$(sed -n 4p <<<"$out")" &&
-		$(sed -n 3p <<<"$out") == v* && $(sed -n 5p <<<"$out") =~ ^[0-9a-f]{64}$ ]]; then
+	out=$(cd "$real" && . "$scripts/common.sh" && ao_pin HEAD && pigen_pin HEAD && emeet_pin_version HEAD && flake_emeet_version HEAD)
+	if [[ $(grep -cE '^[0-9a-f]{40}$' <<<"$out") -eq 4 && $(sed -n 3p <<<"$out") == "$(sed -n 4p <<<"$out")" ]]; then
 		ok "pins: reads this repository's pins and flake.nix"
 	else
 		fail "pins: cannot read this repository's pins"

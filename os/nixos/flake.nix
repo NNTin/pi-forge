@@ -4,8 +4,8 @@
   inputs = {
     # Pi 3 and 4 boards: vendor kernels, firmware, bootloader and SD images.
     nixos-raspberrypi.url = "github:nvmd/nixos-raspberrypi/main";
-    # The daemon and its NixOS module, pinned to a release tag.
-    emeet-pixyd.url = "github:LarsArtmann/emeet-pixyd/v0.7.0";
+    # The daemon and its NixOS module, from our fork: see shared/pins.py.
+    emeet-pixyd.url = "github:NNTin/emeet-pixyd/b860d27ccb2bccda43cbc526c2e8bcda9d38dbb7";
     # The NNTin AO ARM64 host bundle. The directory here is only a placeholder:
     # the images workflow overrides it with the bundle it builds.
     ao-host = {
