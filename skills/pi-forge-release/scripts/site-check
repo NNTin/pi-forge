@@ -48,11 +48,17 @@ if [[ -n "$since" ]]; then
 		LC_ALL=C sort -t$'\t' -k5 | while IFS=$'\t' read -r id ev st co at url; do
 		printf '  %s  %-12s %-10s %-9s %s  %s\n' "$id" "$ev" "$st" "$co" "$(berlin "$at")" "$url"
 	done
-	deploy=$(jq -r --arg d "$done_at" '[.[] | select(.event == "workflow_run" and .createdAt >= $d and .conclusion == "success")] | sort_by(.createdAt) | first | .databaseId // empty' <<<"$pages")
+	# Compare with the build's start, not its last update: the build's
+	# updatedAt can be later than the moment its completion started Pages.
+	# The API cannot tie a workflow_run run to the run that triggered it (its
+	# head_sha is main's head at that moment), so take the first successful
+	# workflow_run run since the build started. Pull request and manual image
+	# runs produce skipped Pages runs, which do not count.
+	deploy=$(jq -r --arg s "$since" '[.[] | select(.event == "workflow_run" and .createdAt >= $s and .conclusion == "success")] | sort_by(.createdAt) | first | .databaseId // empty' <<<"$pages")
 	if [[ -n "$deploy" ]]; then
-		pass "Pages run $deploy (workflow_run) deployed after the build"
+		pass "Pages run $deploy (workflow_run) deployed since the build started"
 	else
-		fail "no successful workflow_run Pages run after the build (yet?)"
+		fail "no successful workflow_run Pages run since the build started (yet?)"
 	fi
 	note "skipped workflow_run Pages runs belong to pull request or manual image builds and are normal (pi-forge#25)"
 	printf '\n'

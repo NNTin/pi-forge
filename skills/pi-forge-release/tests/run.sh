@@ -315,7 +315,7 @@ new_github
 run site-check v0.3.0
 expect_rc 0 "site-check: v0.3.0"
 has "Image build 51029924039: completed success, started 2026-12-22 11:06 CET" "site-check: build run in Europe/Berlin"
-has "ok    Pages run 51036315994 (workflow_run) deployed after the build" "site-check: finds the Pages run"
+has "ok    Pages run 51036315994 (workflow_run) deployed since the build started" "site-check: finds the Pages run"
 has "ok    combined: 6 pi-forge entries, all v0.3.0 with passwordless_sudo" "site-check: combined manifest"
 has "ok    old-url: 6 pi-forge entries" "site-check: old manifest URL"
 has "other entry Raspberry Pi OS Lite (64-bit)" "site-check: shows the official Lite entry"
@@ -323,11 +323,16 @@ has "ok    home page links every image of v0.3.0" "site-check: home page"
 read_only_calls site-check
 
 new_github
-jq '[.[] | select(.event != "workflow_run" or .createdAt < "2026-12-22T10:39:00Z")]' "$fixtures/api/runs-pages.json" >"$G/api/run-list-pages.yml.json"
+# Only Pages runs from before the build, one of them a successful workflow_run
+# deploy of an earlier image run: it must not count.
+jq '[.[] | select(.event != "workflow_run" or .createdAt < "2026-12-22T10:39:00Z")] +
+	[{"databaseId":1,"event":"workflow_run","status":"completed","conclusion":"success","createdAt":"2026-12-22T10:00:00Z","url":"https://example.invalid/1"}]' \
+	"$fixtures/api/runs-pages.json" >"$G/api/run-list-pages.yml.json"
 sed -i 's|/v0.3.0/pi-forge-emeet|/v0.2.1/pi-forge-emeet|' "$G/site/pi-forge-combined.rpi-imager-manifest" "$G/site/index.html"
 run site-check v0.3.0
 expect_rc 1 "site-check: not deployed yet"
-has "FAIL  no successful workflow_run Pages run after the build" "site-check: no Pages run"
+has "FAIL  no successful workflow_run Pages run since the build started" "site-check: no Pages run"
+lacks "Pages run 1 (workflow_run)" "site-check: ignores a deploy from before the build"
 has "FAIL  combined: no entry for v0.3.0/pi-forge-emeet.img.xz" "site-check: stale combined manifest"
 has "pi-forge EMEET v0.3.0 https://github.com/NNTin/pi-forge/releases/download/v0.2.1/pi-forge-emeet.img.xz" "site-check: names the stale entry"
 lacks "FAIL  old-url" "site-check: old URL checked separately"
@@ -338,6 +343,41 @@ printf '[]\n' >"$G/api/run-list-images.yml.json"
 run site-check v0.3.0
 expect_rc 1 "site-check: no build run"
 has "FAIL  no image workflow run for the tag push of v0.3.0" "site-check: reports the missing build"
+
+new_github
+# The Pages run starts within seconds of the build finishing, before the
+# build's last update (pull request review of v0.3.0's 3 s margin).
+jq '.[0].updatedAt = "2026-12-22T10:39:30Z"' "$fixtures/api/runs-images.json" >"$G/api/run-list-images.yml.json"
+run site-check v0.3.0
+expect_rc 0 "site-check: Pages run starts before the build's last update"
+has "ok    Pages run 51036315994 (workflow_run) deployed since the build started" "site-check: still finds that Pages run"
+
+# ------------------------------------------------------------ documented commands
+# Steps 8 and 9 of SKILL.md, as written, with TAG, COMMIT, <skill> and /tmp
+# replaced: the saved output must be found again and the diff must be empty.
+
+skill_md=$here/../SKILL.md
+step8=$(sed -n '/^### 8\./,/^### 9\./p' "$skill_md" | grep -F 'verify-release TAG COMMIT' | head -1)
+step9=$(sed -n '/^### 9\./,/^### 10\./p' "$skill_md" | grep -E '^(<skill>/scripts/verify-release|diff) ')
+docs_tmp=$tmp_root/docs
+mkdir -p "$docs_tmp"
+before=$(grep -o '/tmp/[^ ]*' <<<"$step8")
+if [[ -n "$before" ]] && grep -qF -- "diff $before " <<<"$step9"; then
+	ok "SKILL.md: step 9 diffs against the file step 8 saves ($before)"
+else
+	out="$step8"$'\n'"$step9"
+	fail "SKILL.md: step 9 does not diff against step 8's file"
+fi
+new_github
+cmds=$(printf '%s\n%s\n' "$step8" "$step9" | sed -e "s|<skill>|$here/..|g" -e "s|/tmp/|$docs_tmp/|g" -e "s|TAG|v0.3.0|g" -e "s|COMMIT|$RELEASE_COMMIT|g")
+out=$(cd "$REPO_DIR" && bash -e -c "$cmds" 2>&1)
+rc=$?
+expect_rc 0 "SKILL.md: steps 8 and 9 run as documented, diff empty"
+if [[ -s "$docs_tmp/pi-forge-v0.3.0-verify-before.txt" ]]; then
+	ok "SKILL.md: step 8 leaves the saved output at its fixed path"
+else
+	fail "SKILL.md: no saved output"
+fi
 
 # ------------------------------------------------------------ fakes refuse writes
 
