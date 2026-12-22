@@ -63,6 +63,9 @@ def main():
             args.directory / "pi-forge-ao.img.xz",
             "pi-forge AO", "Raspberry Pi OS Lite with NNTin AO", all_tags,
         )]
+        emeet = args.directory / "pi-forge-emeet.img.xz"
+        if emeet.is_file():
+            images.append((emeet, "pi-forge EMEET", "Raspberry Pi OS Lite with emeet-pixyd", all_tags))
         icon = "https://downloads.raspberrypi.com/raspios_armhf/Raspberry_Pi_OS_(32-bit).png"
         init_format = "cloudinit-rpi"
         manifest_name = "pi-forge.rpi-imager-manifest"

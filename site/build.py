@@ -32,6 +32,17 @@ OFFICIAL_LIST_URL = (
 )
 OFFICIAL_HOST = "downloads.raspberrypi.com"
 OFFICIAL_ENTRY = "Raspberry Pi OS Lite (64-bit)"
+# Releases up to v0.2.x have no such image, so the page only explains it when
+# the release does.
+EMEET_IMAGE = "pi-forge-emeet.img.xz"
+EMEET_NOTE = (
+    '<p class="fineprint">'
+    "The pi-forge EMEET image (Raspberry Pi OS with emeet-pixyd) serves its "
+    "camera page on the Pi only. Forward it with "
+    "<code>ssh -L 8090:127.0.0.1:8090 user@pi</code> and open "
+    "<code>http://localhost:8090</code>."
+    "</p>"
+)
 
 
 def select_release(pages):
@@ -333,6 +344,7 @@ def build_site(release, manifest_paths, sums_path, official_list, output):
         "status": "Prerelease" if release["prerelease"] else "Release",
         "release_url": release["html_url"],
         "images_html": image_links,
+        "emeet_html": EMEET_NOTE if EMEET_IMAGE in images else "",
         "sums_url": assets[CHECKSUMS]["browser_download_url"],
     }
 
@@ -341,7 +353,7 @@ def build_site(release, manifest_paths, sums_path, official_list, output):
     for key, value in values.items():
         page = page.replace(
             "{{" + key + "}}",
-            value if key == "images_html"
+            value if key in ("images_html", "emeet_html")
             else html.escape(value, quote=True)
         )
 
