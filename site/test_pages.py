@@ -15,6 +15,7 @@ import urllib.parse
 
 import build
 import test_build
+import test_features
 
 ORIGIN = "https://nntin.xyz"
 BASE = "/pi-forge/"
@@ -28,19 +29,7 @@ USE_CUSTOM_WARNING = (
     "Do not use Use custom for a downloaded .img.xz: "
     "that skips the settings screens."
 )
-# The images of a release, per source manifest.
-ALL_IMAGES = {
-    "pi-forge.rpi-imager-manifest": (
-        "pi-forge-ao.img.xz",
-        "pi-forge-emeet.img.xz",
-    ),
-    "pi-forge-nixos.rpi-imager-manifest": (
-        "pi-forge-nixos-ao-rpi3.img.xz",
-        "pi-forge-nixos-ao-rpi4.img.xz",
-        "pi-forge-nixos-emeet-rpi3.img.xz",
-        "pi-forge-nixos-emeet-rpi4.img.xz",
-    ),
-}
+ALL_IMAGES = test_build.ALL_IMAGES
 LITE = ("Plain OS", ["Raspberry Pi OS Lite (64-bit)"])
 AO = ("AO host", [
     "Raspberry Pi OS + AO, Raspberry Pi 3 and 4",
@@ -64,6 +53,13 @@ GROUPS = {
 }
 # Elements without an end tag.
 VOID = {"br", "hr", "img", "input", "link", "meta", "source"}
+# The elements of a table that hold text.
+CELLS = {"caption", "th", "td"}
+LEGEND = {
+    "✓": "Included by default",
+    "○": "Optional, chosen in Raspberry Pi Imager",
+    "–": "Not available",
+}
 
 
 class Page(HTMLParser):
@@ -73,9 +69,15 @@ class Page(HTMLParser):
         self.stack = []
         self.elements = []
         self.text = []
-        # Visible text without image names, which do not count as words.
+        # Visible text without image names and the feature table, which do
+        # not count as words.
         self.prose = []
         self.groups = []
+        # The text of each second-level heading.
+        self.headings = []
+        # The caption, header and data cells of the feature table, in order,
+        # each with its attributes, its text and the texts of its spans.
+        self.cells = []
         self.css = []
         self.feed(source)
         self.close()
@@ -83,10 +85,16 @@ class Page(HTMLParser):
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
         self.elements.append((tag, attrs))
+        if tag == "h2":
+            self.headings.append("")
         if tag == "h3":
             self.groups.append(["", []])
         if "image-name" in (attrs.get("class") or ""):
             self.groups[-1][1].append("")
+        if tag in CELLS:
+            self.cells.append({"tag": tag, **attrs, "text": "", "spans": []})
+        if tag == "span" and self.stack and self.stack[-1][0] in CELLS:
+            self.cells[-1]["spans"].append({**attrs, "text": ""})
         if tag not in VOID:
             self.stack.append((tag, attrs))
 
@@ -102,10 +110,17 @@ class Page(HTMLParser):
             return
 
         self.text.append(data)
-        if any("image-name" in (a.get("class") or "") for _, a in self.stack):
+        if "table" in tags:
+            if CELLS & set(tags):
+                self.cells[-1]["text"] += data
+                if tags[-1] == "span":
+                    self.cells[-1]["spans"][-1]["text"] += data
+        elif any("image-name" in (a.get("class") or "") for _, a in self.stack):
             self.groups[-1][1][-1] += data
         else:
             self.prose.append(data)
+            if "h2" in tags:
+                self.headings[-1] += data
             if "h3" in tags:
                 self.groups[-1][0] += data
 
@@ -122,20 +137,14 @@ class Page(HTMLParser):
         return " ".join("".join(self.text).split())
 
 
-def build_pages(root, images=None):
-    """Build the website of a fixture release; by default one like v0.2.1."""
-    fixture = test_build.WebsiteBuildTest()
-    if images:
-        fixture.MANIFEST_IMAGES = images
-        fixture.IMAGE_FORMATS = {
-            name: "cloudinit" if "nixos" in name else "cloudinit-rpi"
-            for names in images.values()
-            for name in names
-        }
-    fixture.setUp()
+def build_pages(root, images=None, features=None):
+    """Build the website of a fixture release; by default one like v0.2.1.
+    `features` is the feature table at its tag, if it has one."""
+    fixture = test_build.release_fixture(images)
     try:
         if not images:
             fixture.use_release_with_pi5_images()
+        fixture.features = features
         data = fixture.build(root / "data")
     finally:
         fixture.doCleanups()
@@ -179,11 +188,15 @@ class BuiltPagesTest(unittest.TestCase):
             "no emeet": without("emeet"),
             "no ao": without("-ao"),
         }
+        # Only the newest of them has a feature table at its tag.
+        cls.features = test_features.load_features()
         cls.sites = {}
         cls.pages = {}
         for name, images in releases.items():
             root = cls.root / str(len(cls.sites))
-            cls.sites[name] = build_pages(root, images)
+            cls.sites[name] = build_pages(
+                root, images, cls.features if name == "all" else None
+            )
             cls.pages[name] = {
                 page: Page(
                     (cls.sites[name] / page / "index.html")
@@ -299,6 +312,78 @@ class BuiltPagesTest(unittest.TestCase):
                 self.assertIn(data["checksums_url"], links)
                 self.assertIn(data["release_url"], links)
                 self.assertIn("is a prerelease", page.plain_text())
+
+    def test_shows_the_feature_table_of_the_release(self):
+        page = self.pages["all"][""]
+        columns = self.features["columns"]
+        expected = [
+            {"tag": "caption", "text": "What the v1 images include"},
+            {"tag": "th", "scope": "col", "text": "Feature"},
+            *(
+                {"tag": "th", "scope": "col", "text": column["label"]}
+                for column in columns
+            ),
+        ]
+        for group in self.features["groups"]:
+            expected.append({
+                "tag": "th",
+                "scope": "rowgroup",
+                "colspan": str(len(columns) + 1),
+                "text": group["title"],
+            })
+            for row in group["features"]:
+                expected.append(
+                    {"tag": "th", "scope": "row", "text": row["name"]}
+                )
+                for column in columns:
+                    symbol = row["cells"][column["id"]]
+                    # Screen readers read the meaning, not the symbol.
+                    expected.append({"tag": "td", "spans": [
+                        {"aria-hidden": "true", "text": symbol},
+                        {"class": "visually-hidden", "text": LEGEND[symbol]},
+                    ]})
+
+        cells = [
+            {
+                key: value for key, value in cell.items()
+                if key != "id" and (key != "spans" or cell["tag"] == "td")
+                and (key != "text" or cell["tag"] != "td")
+            }
+            for cell in page.cells
+        ]
+        self.assertEqual(cells, expected)
+
+        text = page.plain_text()
+        self.assertIn("Features", page.headings)
+        for symbol, meaning in LEGEND.items():
+            self.assertIn(f"{symbol} {meaning}", text)
+
+    def test_the_feature_table_scrolls_inside_its_own_region(self):
+        page = self.pages["all"][""]
+        regions = [a for _, a in page.elements if a.get("role") == "region"]
+        self.assertEqual(len(regions), 1)
+        # Named by the caption, and reachable to scroll with the keyboard.
+        self.assertEqual(regions[0]["tabindex"], "0")
+        self.assertEqual(
+            [cell["id"] for cell in page.cells if cell["tag"] == "caption"],
+            [regions[0]["aria-labelledby"]],
+        )
+        css = self.css("all", page)
+        self.assertRegex(css, r"\.features\{[^}]*overflow-x:\s*auto")
+        hidden = re.search(r"\.visually-hidden\{([^}]*)\}", css)[1]
+        self.assertNotRegex(hidden, r"display:\s*none|visibility:\s*hidden")
+
+    def test_shows_no_feature_table_without_one_at_the_tag(self):
+        for release, pages in self.pages.items():
+            if release == "all":
+                continue
+            with self.subTest(release=release):
+                page = pages[""]
+                tags = {tag for tag, _ in page.elements}
+                self.assertFalse(tags & {"table", *CELLS})
+                self.assertNotIn("Features", page.headings)
+                for meaning in LEGEND.values():
+                    self.assertNotIn(meaning, page.plain_text())
 
     def test_publishes_nothing_for_pi5_or_unmodified_images(self):
         for path in self.sites["v0.2.1"].rglob("*"):

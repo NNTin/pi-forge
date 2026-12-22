@@ -74,6 +74,13 @@ python3 site/build.py site/generated
 (cd site && npm run build)
 ```
 
+The home page's feature table is `site/features.json`: one row per shipped
+feature, one cell per board and operating system (`✓` included by default, `○`
+optional, chosen in Raspberry Pi Imager, `–` not available). The website reads
+it from the tag of the release it shows, not from `main`, so a change shows
+with the next release, and a release whose tag has no such file shows no
+table. Update it in the pull request that changes an image's features.
+
 The result is in `public/` and is served under `/pi-forge/`. One test measures
 the pages at 320 px width in Chrome or Chromium (set `CHROME` if it is not on
 `PATH`); without a browser it is skipped, except in CI, where it fails.

@@ -47,6 +47,35 @@ def official_list(*entries):
 
 DELETE = object()
 
+# Every image of a current release, per source manifest.
+ALL_IMAGES = {
+    "pi-forge.rpi-imager-manifest": (
+        "pi-forge-ao.img.xz",
+        "pi-forge-emeet.img.xz",
+    ),
+    "pi-forge-nixos.rpi-imager-manifest": (
+        "pi-forge-nixos-ao-rpi3.img.xz",
+        "pi-forge-nixos-ao-rpi4.img.xz",
+        "pi-forge-nixos-emeet-rpi3.img.xz",
+        "pi-forge-nixos-emeet-rpi4.img.xz",
+    ),
+}
+
+
+def release_fixture(images=None):
+    """Set up the fixture of a release with `images`, by default those of
+    WebsiteBuildTest, outside its tests. The caller runs its doCleanups()."""
+    fixture = WebsiteBuildTest()
+    if images:
+        fixture.MANIFEST_IMAGES = images
+        fixture.IMAGE_FORMATS = {
+            name: "cloudinit" if "nixos" in name else "cloudinit-rpi"
+            for names in images.values()
+            for name in names
+        }
+    fixture.setUp()
+    return fixture
+
 
 class WebsiteBuildTest(unittest.TestCase):
     IMAGE_FORMATS = {
@@ -100,6 +129,8 @@ class WebsiteBuildTest(unittest.TestCase):
         self.manifest_paths = {}
         self.devices = []
         self.official_list = official_list(official_entry())
+        # The feature table at the release's tag; None before it existed.
+        self.features = None
         # A release after v0.3.0; use_legacy_release() makes it v0.3.0.
         self.legacy = False
         self.assets["AO_REVISION"] = self.asset("AO_REVISION", b"0" * 40 + b"\n")
@@ -143,6 +174,8 @@ class WebsiteBuildTest(unittest.TestCase):
         )
 
         self.assets[filename] = self.asset(filename, data, url)
+        # A NixOS image is for one board, a Raspberry Pi OS image for both.
+        board = re.search(r"-rpi([34])\.", filename)
 
         self.entries[manifest_name].append({
             "name": filename.removesuffix(".img.xz"),
@@ -152,6 +185,9 @@ class WebsiteBuildTest(unittest.TestCase):
             "extract_size": 1024,
             "extract_sha256": "a" * 64,
             "image_download_sha256": hashlib.sha256(data).hexdigest(),
+            "devices": (
+                [f"pi{board[1]}-64bit"] if board else ["pi3-64bit", "pi4-64bit"]
+            ),
             **metadata,
         })
 
@@ -186,6 +222,7 @@ class WebsiteBuildTest(unittest.TestCase):
             self.manifest_paths,
             self.sums_path,
             self.official_list,
+            self.features,
             output,
         )
 

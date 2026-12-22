@@ -39,6 +39,14 @@ ASSET_NAME = r"[A-Za-z0-9][A-Za-z0-9._-]*"
 # no image_download_sha256. Every later release has plain names, lists every
 # asset and gives each image's download hash.
 LAST_LEGACY_RELEASE = (0, 3, 0)
+# The feature table of the website (pi-forge#28). It describes the images of
+# one release, so it is read from that release's tag.
+FEATURES_PATH = "site/features.json"
+# A cell: included by default, optional in Raspberry Pi Imager, not available.
+FEATURE_CELLS = ("✓", "○", "–")
+# The group of features that every image has. Every other group belongs to
+# one website group (see website_group) and names its image for each column.
+BASE_VARIANT = "base"
 
 
 def is_legacy_release(tag):
@@ -255,6 +263,89 @@ def website_group(name):
 
     return match[1]
 
+def verify_features(features, published):
+    """Check the feature table against the images the website offers.
+
+    `published` maps each offered image to its website group and the devices
+    its manifest entry lists.
+    """
+    columns = features["columns"]
+    ids = [column["id"] for column in columns]
+    if not ids or len(set(ids)) != len(ids):
+        raise ValueError("Feature table columns are missing or repeated")
+
+    for column in columns:
+        if column["device"] not in SUPPORTED_DEVICES or not column["label"]:
+            raise ValueError(
+                f"Feature table column has no supported device or no label: "
+                f"{column['id']}"
+            )
+
+    variants = [group["variant"] for group in features["groups"]]
+    if len(set(variants)) != len(variants):
+        raise ValueError("Feature table repeats a group")
+
+    named = set()
+
+    for group in features["groups"]:
+        variant = group["variant"]
+        if not group["title"] or not group["features"]:
+            raise ValueError(
+                f"Feature table group has no title or no features: {variant}"
+            )
+
+        for feature in group["features"]:
+            cells = feature["cells"]
+            if not feature["name"] or set(cells) - set(ids):
+                raise ValueError(
+                    f"Feature table row has no name or an unknown column: "
+                    f"{feature['name']}"
+                )
+            for column in ids:
+                if cells.get(column) not in FEATURE_CELLS:
+                    raise ValueError(
+                        f"Feature table cell is missing or invalid: "
+                        f"{feature['name']}, {column}"
+                    )
+
+        if variant == BASE_VARIANT:
+            if "images" in group:
+                raise ValueError(
+                    "Feature table names images in the group of every image"
+                )
+            continue
+
+        if set(group["images"]) != set(ids):
+            raise ValueError(
+                f"Feature table group needs one image per column: {variant}"
+            )
+
+        for column in columns:
+            name = group["images"][column["id"]]
+            if name not in published:
+                raise ValueError(
+                    f"Feature table names an image the release does not "
+                    f"publish: {name}"
+                )
+
+            image_variant, devices = published[name]
+            if image_variant != variant or column["device"] not in devices:
+                raise ValueError(
+                    f"Feature table has the wrong image for {variant}, "
+                    f"{column['id']}: {name}"
+                )
+
+            named.add(name)
+
+    for name, (variant, _) in sorted(published.items()):
+        if variant not in variants:
+            raise ValueError(
+                f"Feature table has no group for a published variant: "
+                f"{variant}"
+            )
+        if name not in named:
+            raise ValueError(f"Feature table lacks a published image: {name}")
+
 def add_version(entry, version):
     if version in entry["name"].split():
         return entry
@@ -274,6 +365,38 @@ def offer_passwordless_sudo(entry):
 def download_official_list():
     with urllib.request.urlopen(OFFICIAL_LIST_URL, timeout=30) as response:
         return json.load(response)
+
+def download_features(repository, tag):
+    """Return the feature table as the release's tag has it, never as the
+    default branch has it. A release from before the table existed has no
+    such file: return None, and the website shows no table."""
+    result = subprocess.run(
+        [
+            "gh", "api",
+            "-H", "Accept: application/vnd.github.raw+json",
+            f"repos/{repository}/contents/{FEATURES_PATH}"
+            f"?ref=refs/tags/{urllib.parse.quote(tag, safe='')}",
+        ],
+        capture_output=True,
+        text=True,
+    )
+
+    if result.returncode == 0:
+        return json.loads(result.stdout)
+
+    # On an HTTP error, gh prints the response on stdout. A tag that does not
+    # exist also gives 404, with another message; that is an error.
+    try:
+        error = json.loads(result.stdout)
+    except ValueError:
+        error = {}
+
+    if (error.get("status"), error.get("message")) == ("404", "Not Found"):
+        return None
+
+    raise RuntimeError(
+        f"Cannot read {FEATURES_PATH} at {tag}: {result.stderr.strip()}"
+    )
 
 def find_entry(entries, name):
     for entry in entries:
@@ -315,7 +438,9 @@ def official_lite_entry(official_list):
 
     return {**entry, "devices": devices}
 
-def build_site(release, manifest_paths, sums_path, official_list, output):
+def build_site(
+    release, manifest_paths, sums_path, official_list, features, output
+):
     images, assets = verify_release(
         release, manifest_paths, sums_path
     )
@@ -371,27 +496,37 @@ def build_site(release, manifest_paths, sums_path, official_list, output):
         for entry in combined_manifest["os_list"]
         if entry["url"] not in unmodified
     ]
-    published = {entry["url"] for entry in entries}
+    devices = {entry["url"]: entry.get("devices", []) for entry in entries}
     combined_manifest["os_list"] = [*entries, lite_entry]
 
     # What the Astro pages show: only images that this release really offers.
+    offered = [
+        {
+            "id": name,
+            "group": website_group(name),
+            "url": asset["browser_download_url"],
+        }
+        for name, asset in sorted(images.items())
+        if asset["browser_download_url"] in devices
+    ]
+
+    if features is not None:
+        verify_features(features, {
+            image["id"]: (image["group"], devices[image["url"]])
+            for image in offered
+        })
+
     website = {
         "version": release["tag_name"],
         "prerelease": release["prerelease"],
         "release_url": release["html_url"],
         "checksums_url": assets[CHECKSUMS]["browser_download_url"],
         "images": [
-            *(
-                {
-                    "id": name,
-                    "group": website_group(name),
-                    "url": asset["browser_download_url"],
-                }
-                for name, asset in sorted(images.items())
-                if asset["browser_download_url"] in published
-            ),
+            *offered,
             {"id": "raspios-lite", "group": "plain", "url": lite_entry["url"]},
         ],
+        # None for a release whose tag has no feature table.
+        "features": features,
     }
 
     # Publish the combined manifest at the stable URL and its alias.
@@ -462,6 +597,7 @@ def main():
             manifest_paths,
             root / CHECKSUMS,
             download_official_list(),
+            download_features(repository, release["tag_name"]),
             args.output,
         )
 

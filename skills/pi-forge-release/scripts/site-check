@@ -10,7 +10,10 @@
 #   - the live combined manifest and the old manifest URL list every pi-forge
 #     image of TAG (names with TAG, URLs under releases/download/TAG/,
 #     passwordless_sudo) and nothing from an older release;
-#   - the home page links to every image of TAG.
+#   - the home page links to every image of TAG;
+#   - the home page shows the feature table that TAG has in site/features.json
+#     (pi-forge#28), row for row, or no table if TAG has no such file. This
+#     reads TAG from the local checkout.
 # The official Raspberry Pi OS Lite entry is shown for information: it is
 # fetched from upstream at every site build and changes on its own schedule.
 # Exit status: 0 all checks passed, 1 a check failed, 2 usage or lookup error.
@@ -19,6 +22,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 . "$here/common.sh"
 
 [[ $# -eq 1 ]] || die "usage: site-check TAG"
+in_repo
 tag=$1
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -124,6 +128,25 @@ if curl -fsSL --retry 2 -o "$tmp/home.html" "$SITE/"; then
 		pass "home page links every image of $tag"
 	else
 		fail "home page lacks $tag links for: ${missing[*]}"
+	fi
+
+	# Each feature is one row with a header cell.
+	shown=$({ grep -o '<th scope="row"' "$tmp/home.html" || true; } | wc -l)
+	if ! git rev-parse -q --verify "refs/tags/$tag^{commit}" >/dev/null; then
+		fail "tag $tag is not in this checkout, so its feature table is unknown (git fetch --tags origin)"
+	elif ! file_at "refs/tags/$tag" "$FEATURES" >"$tmp/features.json" 2>/dev/null; then
+		if [[ $shown -eq 0 ]]; then
+			pass "home page shows no feature table: $tag has no $FEATURES"
+		else
+			fail "home page shows a feature table, but $tag has no $FEATURES"
+		fi
+	else
+		rows=$(jq '[.groups[].features[]] | length' "$tmp/features.json")
+		if [[ $shown -eq $rows ]]; then
+			pass "home page shows the feature table of $tag ($rows features)"
+		else
+			fail "home page shows $shown feature(s), $FEATURES of $tag has $rows"
+		fi
 	fi
 else
 	fail "cannot read $SITE/"

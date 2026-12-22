@@ -27,6 +27,9 @@ FLAKE=nixos/flake.nix
 # NOTES_DIR/common.md, composed by NOTES_SCRIPT.
 NOTES_DIR=releases
 NOTES_SCRIPT=image/release-notes.py
+# The website's feature table (pi-forge#28). site/build.py reads it from the
+# release's tag; a tag without it gets no table.
+FEATURES=site/features.json
 
 # The assets of a release since v0.3.0. If a release adds or removes assets on
 # purpose, change this list in the same pull request.

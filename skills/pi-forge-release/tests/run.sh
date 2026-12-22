@@ -530,6 +530,7 @@ has "ok    combined: 6 pi-forge entries, all v0.3.0 with passwordless_sudo" "sit
 has "ok    old-url: 6 pi-forge entries" "site-check: old manifest URL"
 has "other entry Raspberry Pi OS Lite (64-bit)" "site-check: shows the official Lite entry"
 has "ok    home page links every image of v0.3.0" "site-check: home page"
+has "ok    home page shows no feature table: v0.3.0 has no site/features.json" "site-check: no feature table before pi-forge#28"
 lacks "skipped workflow_run" "site-check: no skipped runs since the build, no note"
 read_only_calls site-check
 
@@ -608,6 +609,43 @@ jq '.[0].updatedAt = "2026-12-22T10:39:30Z"' "$fixtures/api/runs-images.json" >"
 run site-check v0.3.0
 expect_rc 0 "site-check: Pages run starts before the build's last update"
 has "ok    Pages run 51036315994 (workflow_run) deployed since the build started" "site-check: still finds that Pages run"
+
+# The feature table (pi-forge#28): the home page shows what the tag has in
+# site/features.json. The test repository's v0.3.0 has no such file; a copy
+# of the repository tags a commit with this checkout's file.
+new_github
+printf '<table><tr><th scope="row">A feature</th></tr></table>\n' >>"$G/site/index.html"
+run site-check v0.3.0
+expect_rc 1 "site-check: a feature table the tag does not have"
+has "FAIL  home page shows a feature table, but v0.3.0 has no site/features.json" "site-check: reports the stray table"
+
+main_repo=$REPO_DIR
+REPO_DIR=$tmp_root/with-features
+git clone -q "$main_repo" "$REPO_DIR"
+mkdir -p "$REPO_DIR/site"
+cp "$root/site/features.json" "$REPO_DIR/site/"
+git -C "$REPO_DIR" add -A
+git -C "$REPO_DIR" commit -q -m "feat: feature table (#28)"
+git -C "$REPO_DIR" tag -f -a v0.3.0 -m "pi-forge v0.3.0" >/dev/null
+features=$(jq '[.groups[].features[]] | length' "$root/site/features.json")
+
+new_github
+run site-check v0.3.0
+expect_rc 1 "site-check: home page without the tag's feature table"
+has "FAIL  home page shows 0 feature(s), site/features.json of v0.3.0 has $features" "site-check: reports the missing table"
+
+for ((i = 0; i < features; i++)); do
+	printf '<tr><th scope="row">Feature %d</th><td>-</td></tr>\n' "$i"
+done >>"$G/site/index.html"
+run site-check v0.3.0
+expect_rc 0 "site-check: home page with the tag's feature table"
+has "ok    home page shows the feature table of v0.3.0 ($features features)" "site-check: counts the features"
+
+git -C "$REPO_DIR" tag -d v0.3.0 >/dev/null
+run site-check v0.3.0
+expect_rc 1 "site-check: tag not in the checkout"
+has "FAIL  tag v0.3.0 is not in this checkout, so its feature table is unknown (git fetch --tags origin)" "site-check: suggests fetching the tag"
+REPO_DIR=$main_repo
 
 # ------------------------------------------------------------ documented commands
 # Step 9 and the correction of published notes in SKILL.md, as written, with
