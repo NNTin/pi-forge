@@ -4,6 +4,7 @@
 # One shared SSH tunnel per camera, reused by every worktree and agent on this
 # machine: 127.0.0.1:<free port> here -> 127.0.0.1:8090 on the Pi. Tunnels stay
 # until closed. ALIAS is an entry written by the setup script (pixy-<host>).
+# shellcheck source-path=SCRIPTDIR source=common.sh
 . "$(dirname "$0")/common.sh"
 
 usage() {

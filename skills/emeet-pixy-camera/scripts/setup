@@ -4,6 +4,7 @@
 # Add a camera entry "pixy-HOST" to ~/.ssh/config that uses this machine's
 # dedicated key. Replaces an entry this skill wrote earlier; refuses to touch
 # any other entry with the same alias.
+# shellcheck source-path=SCRIPTDIR source=common.sh
 . "$(dirname "$0")/common.sh"
 
 [ $# -eq 1 ] || { say "usage: ${0##*/} USER@HOST[:PORT]" >&2; exit 2; }
