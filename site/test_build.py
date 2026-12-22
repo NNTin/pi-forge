@@ -551,6 +551,29 @@ class WebsiteBuildTest(unittest.TestCase):
         self.assertNotIn("pi-forge-emeet.img.xz", page)
         self.assertNotIn("8090", page)
 
+    def test_offers_the_nixos_ao_images_and_names_their_reserved_user(self):
+        names = [f"pi-forge-nixos-ao-{board}.img.xz" for board in ("rpi3", "rpi4")]
+        for name in names:
+            self.add_image("pi-forge-nixos.rpi-imager-manifest", name, "cloudinit")
+        self.write_fixture()
+        self.release["assets"] = list(self.assets.values())
+
+        combined, page = self.published(self.build())
+
+        urls = [entry["url"] for entry in combined["os_list"]]
+        for name in names:
+            self.assertIn(self.url(name), urls)
+            self.assertIn(self.url(name), page)
+        self.assertIn("<code>ao</code> service account", page)
+
+    def test_says_nothing_about_nixos_ao_without_its_images(self):
+        # Releases from before the images existed.
+        combined, page = self.published(self.build())
+
+        self.assertNotIn("nixos-ao", json.dumps(combined))
+        self.assertNotIn("nixos-ao", page)
+        self.assertNotIn("NixOS AO", page)
+
     def test_accepts_images_distributed_across_multiple_manifests(self):
         images, _ = build.verify_release(
             self.release,

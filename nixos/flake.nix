@@ -6,6 +6,12 @@
     nixos-raspberrypi.url = "github:nvmd/nixos-raspberrypi/main";
     # The daemon and its NixOS module, pinned to a release tag.
     emeet-pixyd.url = "github:LarsArtmann/emeet-pixyd/v0.7.0";
+    # The NNTin AO ARM64 host bundle. The directory here is only a placeholder:
+    # the images workflow overrides it with the bundle it builds.
+    ao-host = {
+      url = "path:./ao-host";
+      flake = false;
+    };
   };
 
   # Prebuilt vendor kernels: without this cache every image rebuilds the kernel.
@@ -30,9 +36,11 @@
         rpi3 = "raspberry-pi-3";
         rpi4 = "raspberry-pi-4";
       };
-      # base: NixOS only. emeet: NixOS with emeet-pixyd as a headless appliance.
+      # base: NixOS only. ao: NixOS with the NNTin AO host. emeet: NixOS with
+      # emeet-pixyd as a headless appliance.
       variants = [
         "base"
+        "ao"
         "emeet"
       ];
 
@@ -52,6 +60,7 @@
             ./modules/base.nix
           ]
           ++ lib.optional (board == "rpi3") ./modules/rpi3-hdmi.nix
+          ++ lib.optional (variant == "ao") ./modules/ao.nix
           ++ lib.optional (variant == "emeet") ./modules/emeet-pixyd.nix;
         };
 
@@ -84,6 +93,28 @@
           emeet-pixyd-user = pkgs.testers.runNixOSTest (
             import ./tests/emeet-pixyd-user.nix { inherit emeet-pixyd; }
           );
+          ao-service = import ./tests/ao-service.nix {
+            inherit lib pkgs;
+            configurations = lib.genAttrs [ "rpi3-ao" "rpi4-ao" ] (
+              name: self.nixosConfigurations.${name}.config
+            );
+          };
+          ao-service-vm = pkgs.testers.runNixOSTest (import ./tests/ao-service-vm.nix { });
+          # Building an ao image without the bundle must say what is missing.
+          ao-host-placeholder =
+            pkgs.runCommand "pi-forge-ao-host-placeholder"
+              {
+                failed = pkgs.testers.testBuildFailure (
+                  import ./packages/ao-host.nix {
+                    inherit pkgs;
+                    ao-host = ./ao-host;
+                  }
+                );
+              }
+              ''
+                grep -F 'pi-forge: no AO host bundle' "$failed/testBuildFailure.log"
+                touch $out
+              '';
         };
     };
 }

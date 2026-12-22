@@ -22,7 +22,6 @@ permissions:
 jobs:
   ao:
     name: Build NNTin AO ARM64 bundle
-    if: github.event_name != 'workflow_dispatch' || inputs.image_family != 'nixos'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
@@ -81,6 +80,7 @@ jobs:
 
   images:
     name: Build and verify Raspberry Pi OS images
+    if: github.event_name != 'workflow_dispatch' || inputs.image_family != 'nixos'
     needs: ao
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 180
@@ -177,11 +177,11 @@ jobs:
             experimental-features = nix-command flakes
             accept-flake-config = true
 
-      - name: Evaluate all four image configurations
+      - name: Evaluate all six image configurations
         working-directory: nixos
         run: |
           set -euo pipefail
-          for image in rpi3-base rpi3-emeet rpi4-base rpi4-emeet; do
+          for image in rpi3-base rpi3-ao rpi3-emeet rpi4-base rpi4-ao rpi4-emeet; do
             nix eval --raw ".#images.${image}.drvPath" >/dev/null
             echo "evaluated ${image}"
           done
@@ -194,6 +194,17 @@ jobs:
         working-directory: nixos
         run: nix build --print-build-logs --no-link .#checks.x86_64-linux.emeet-pixyd-user
 
+      - name: Check the AO service settings and the missing-bundle message
+        working-directory: nixos
+        run: >-
+          nix build --print-build-logs --no-link
+          .#checks.x86_64-linux.ao-service
+          .#checks.x86_64-linux.ao-host-placeholder
+
+      - name: Check in a NixOS VM that the AO service starts
+        working-directory: nixos
+        run: nix build --print-build-logs --no-link .#checks.x86_64-linux.ao-service-vm
+
   nixos-plan:
     name: Select NixOS images
     if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.image_family != 'raspberry-pi-os')
@@ -204,12 +215,12 @@ jobs:
       - id: select
         run: |
           set -euo pipefail
-          images=(rpi3-emeet rpi4-emeet)
+          images=(rpi3-ao rpi3-emeet rpi4-ao rpi4-emeet)
           echo "matrix=$(printf '%s\n' "${images[@]}" | jq -R . | jq -sc '{image: unique}')" >> "$GITHUB_OUTPUT"
 
   nixos-image:
     name: Build ${{ matrix.image }}
-    needs: [nixos-check, nixos-plan]
+    needs: [ao, nixos-check, nixos-plan]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 240
     strategy:
@@ -229,9 +240,24 @@ jobs:
             experimental-features = nix-command flakes
             accept-flake-config = true
 
+      - uses: actions/download-artifact@v8
+        if: endsWith(matrix.image, '-ao')
+        with:
+          name: ao-host
+          path: ao-artifact
+
       - name: Build the SD image
         working-directory: nixos
-        run: nix build --print-build-logs --out-link result ".#images.${{ matrix.image }}"
+        run: |
+          set -euo pipefail
+          override=()
+          if [[ "${{ matrix.image }}" == *-ao ]]; then
+            mkdir "$RUNNER_TEMP/ao-host"
+            cp ../ao-artifact/ao/frontend/dist-host/ao-host-linux-arm64.tar.gz \
+              ../ao-artifact/ao-revision "$RUNNER_TEMP/ao-host/"
+            override=(--override-input ao-host "path:$RUNNER_TEMP/ao-host")
+          fi
+          nix build --print-build-logs --out-link result ".#images.${{ matrix.image }}" "${override[@]}"
 
       - name: Compress, verify and checksum
         run: |
@@ -297,10 +323,12 @@ jobs:
               grep -q "  pi-forge-${variant}.img.xz\$" SHA256SUMS
             done
             for board in rpi3 rpi4; do
-              test -s "pi-forge-nixos-emeet-${board}.img.xz"
-              sha256sum -c "${board}-emeet.sha256"
-              cat "${board}-emeet.sha256" >> SHA256SUMS
-              rm "${board}-emeet.sha256"
+              for variant in ao emeet; do
+                test -s "pi-forge-nixos-${variant}-${board}.img.xz"
+                sha256sum -c "${board}-${variant}.sha256"
+                cat "${board}-${variant}.sha256" >> SHA256SUMS
+                rm "${board}-${variant}.sha256"
+              done
             done
           )
           python3 image/create-imager-manifest.py --nixos release "$GITHUB_REPOSITORY" "$TAG"
@@ -318,6 +346,7 @@ jobs:
           - Raspberry Pi OS Lite 64-bit with emeet-pixyd (pi-forge EMEET). Its
             camera page listens on the Pi only:
             ssh -L 8090:127.0.0.1:8090 user@pi
+          - NixOS with NNTin AO for Raspberry Pi 3 Model B v1.2 and Pi 4.
           - NixOS EMEET PIXY images for Raspberry Pi 3 Model B v1.2 and Pi 4.
 
           For plain Raspberry Pi OS Lite, use Raspberry Pi's official image.

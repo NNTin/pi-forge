@@ -46,10 +46,15 @@ def main():
     ]
     all_tags = [tag for _, _, tag in boards.values()]
     if args.nixos:
+        variants = {
+            "ao": ("AO", "64-bit NixOS with NNTin AO"),
+            "emeet": ("EMEET", "64-bit NixOS with emeet-pixyd"),
+        }
         images = [
-            (image, f"pi-forge NixOS EMEET ({device})", "64-bit NixOS with emeet-pixyd", [tag])
+            (image, f"pi-forge NixOS {label} ({device})", description, [tag])
+            for variant, (label, description) in variants.items()
             for board, (device, _, tag) in boards.items()
-            if (image := args.directory / f"pi-forge-nixos-emeet-{board}.img.xz").is_file()
+            if (image := args.directory / f"pi-forge-nixos-{variant}-{board}.img.xz").is_file()
         ]
         if not images:
             parser.error("no NixOS board images found in the directory")
