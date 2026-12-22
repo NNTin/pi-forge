@@ -147,8 +147,9 @@ jobs:
             cp "$image" release/
           done
           python3 image/create-imager-manifest.py release "$GITHUB_REPOSITORY" "$MANIFEST_TAG"
-          (cd release && sha256sum pi-forge-ao.img.xz pi-forge-emeet.img.xz pi-forge.rpi-imager-manifest > SHA256SUMS)
           cp ao-artifact/ao-revision release/AO_REVISION
+          python3 image/release-checksums.py write release SHA256SUMS pi-forge-ao.img.xz pi-forge-emeet.img.xz pi-forge.rpi-imager-manifest AO_REVISION
+          python3 image/release-checksums.py check release SHA256SUMS
 
       - uses: actions/upload-artifact@v7
         with:
@@ -271,7 +272,8 @@ jobs:
           xz -T0 -6 -c "$raw" > "release/pi-forge-nixos-${variant}-${board}.img.xz"
           test "$(stat -c %s "release/pi-forge-nixos-${variant}-${board}.img.xz")" -lt 2147483648
           sudo bash nixos/verify-image.sh "release/pi-forge-nixos-${variant}-${board}.img.xz" "$variant"
-          (cd release && sha256sum ./*.img.xz > "${board}-${variant}.sha256")
+          python3 image/release-checksums.py write release "${board}-${variant}.sha256" "pi-forge-nixos-${variant}-${board}.img.xz"
+          python3 image/release-checksums.py check release "${board}-${variant}.sha256"
           ls -l release
 
       - uses: actions/upload-artifact@v7
@@ -315,24 +317,15 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          (
-            cd release
-            sha256sum -c SHA256SUMS
-            for variant in ao emeet; do
-              test -s "pi-forge-${variant}.img.xz"
-              grep -q "  pi-forge-${variant}.img.xz\$" SHA256SUMS
-            done
-            for board in rpi3 rpi4; do
-              for variant in ao emeet; do
-                test -s "pi-forge-nixos-${variant}-${board}.img.xz"
-                sha256sum -c "${board}-${variant}.sha256"
-                cat "${board}-${variant}.sha256" >> SHA256SUMS
-                rm "${board}-${variant}.sha256"
-              done
-            done
-          )
+          # Every downloaded file must match the line its build job wrote
+          # before the NixOS manifest describes it; the last check also
+          # requires exactly these release assets.
+          python3 image/release-checksums.py merge release SHA256SUMS rpi3-ao.sha256 rpi3-emeet.sha256 rpi4-ao.sha256 rpi4-emeet.sha256
+          python3 image/release-checksums.py check release SHA256SUMS
           python3 image/create-imager-manifest.py --nixos release "$GITHUB_REPOSITORY" "$TAG"
-          (cd release && sha256sum pi-forge-nixos.rpi-imager-manifest >> SHA256SUMS && sha256sum -c SHA256SUMS)
+          python3 image/release-checksums.py write --append release SHA256SUMS pi-forge-nixos.rpi-imager-manifest
+          python3 image/release-checksums.py check release SHA256SUMS AO_REVISION pi-forge-ao.img.xz pi-forge-emeet.img.xz pi-forge-nixos-ao-rpi3.img.xz pi-forge-nixos-ao-rpi4.img.xz pi-forge-nixos-emeet-rpi3.img.xz pi-forge-nixos-emeet-rpi4.img.xz pi-forge-nixos.rpi-imager-manifest pi-forge.rpi-imager-manifest
+          (cd release && sha256sum -c SHA256SUMS)
 
       - name: Publish verified assets
         env:

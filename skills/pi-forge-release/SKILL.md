@@ -154,10 +154,14 @@ and shell variables do not carry over between commands.
 
 It checks, without downloading the ~7.5 GB of images, that the release is a
 published prerelease named `pi-forge TAG`, that the tag points at `COMMIT`, the
-asset set (10 assets), every `SHA256SUMS` line against the asset's API digest,
-`AO_REVISION` against its API digest and the NNTin/ao pin, and that both
-manifests point at `releases/download/TAG/`, offer `passwordless_sudo` and give
-each image's download size. Any `FAIL`: stop and report.
+asset set (10 assets), that `SHA256SUMS` lists every other asset as
+`<sha256>  <name>` with the asset's API digest, `AO_REVISION` against the
+NNTin/ao pin, and that both manifests point at `releases/download/TAG/`, offer
+`passwordless_sudo` and give each image's download size and
+`image_download_sha256` equal to its API digest. Releases up to v0.3.0 are
+checked in their older format (see [SHA256SUMS and download
+hashes](#current-behaviour-worth-knowing)); the output says which format it
+used. Any `FAIL`: stop and report.
 
 ### 9. Replace the release notes
 
@@ -297,22 +301,25 @@ What the maintainer needs to know, from
   `pages.yml` refreshes it, independently of pi-forge releases, so a different
   Lite version on the site is not a release problem (v0.3.0 showed trixie
   2026-12-22). `site-check` only prints it.
-- **`SHA256SUMS` mixes `name` and `./name`**
-  ([pi-forge#26](https://github.com/NNTin/pi-forge/issues/26)): Raspberry Pi
-  OS lines say `name`, NixOS lines `./name`. `sha256sum -c` accepts both, but
-  strip `./` before matching names (a plain `join` reported 4 false mismatches
-  for v0.3.0). `verify-release` does.
-- **`AO_REVISION` is not in `SHA256SUMS`**
-  ([pi-forge#26](https://github.com/NNTin/pi-forge/issues/26)); check it
-  against its API digest. `verify-release` does, and reports a note.
+- **SHA256SUMS and download hashes changed after v0.3.0**
+  ([pi-forge#26](https://github.com/NNTin/pi-forge/issues/26)).
+  `image/release-checksums.py` writes every `SHA256SUMS` line as
+  `<sha256>  <name>`, `AO_REVISION` included, and the manifests give each
+  image's `image_download_sha256`: the hash of the `.img.xz` as downloaded,
+  so equal to the asset's API digest. Releases up to v0.3.0
+  (`LAST_LEGACY_RELEASE` in `scripts/common.sh`, `site/build.py` likewise)
+  have the older format: NixOS lines say `./name` (a plain `join` against the
+  API digests reported 4 false mismatches for v0.3.0), `AO_REVISION` is not in
+  `SHA256SUMS` and the manifests have no download hash. `verify-release`
+  checks each release in its own format and prints notes for what v0.3.0
+  lacks; a later release without any of the three fails.
+  Imager 2.1.0 itself does not read `image_download_sha256` (it verifies the
+  written image with `extract_sha256`); its `create_local_json.py
+  --verify-checksums` compares local downloads with it.
 - **Verify the images against the API digests instead of downloading them.**
   `gh api repos/NNTin/pi-forge/releases/tags/TAG` gives every asset a
   `digest` (`sha256:...`); comparing those with `SHA256SUMS` avoids
   downloading about 7.5 GB.
-- **The manifests have no download hash**
-  ([pi-forge#26](https://github.com/NNTin/pi-forge/issues/26)), only
-  `extract_size`, `extract_sha256` (of the decompressed image) and
-  `image_download_size`. Without downloading, a check can only compare sizes.
 - **`gh ... --jq` takes a single expression.** Pipes inside it are fine, but
   it accepts no jq options (`--arg`, `-s`, `-r`; strings are already printed
   raw) and no second expression. For more, pipe the JSON into `jq`
