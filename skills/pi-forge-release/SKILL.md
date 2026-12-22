@@ -186,12 +186,20 @@ changes.
 <skill>/scripts/site-check TAG
 ```
 
-It shows the build run and the Pages runs since, and checks that the live
+It shows the build run and the Pages runs since, and checks the Pages run that
+deploys the release: the first `workflow_run` or `release` run since the build
+started that was not skipped (see
+[which trigger deploys](#current-behaviour-worth-knowing)). It counts skipped
+`workflow_run` runs in a note; they come from pull request or
+`workflow_dispatch` image runs and are normal. It then checks that the live
 combined manifest (`https://nntin.xyz/pi-forge/imager/pi-forge-combined.rpi-imager-manifest`),
 the old manifest URL (`.../imager/pi-forge.rpi-imager-manifest`) and the home
-page show every image of `TAG`. Pages starts when the image run completes and
-takes a few minutes; if it reports no Pages run or an old version, wait and run
-it again. If the Pages run failed, stop and report.
+page show every image of `TAG`.
+
+Pages starts when the image run completes and takes a few minutes. If it
+reports no Pages run, a run that is still queued or in progress, or an old
+version, wait and run it again. If the Pages run did not deploy (failure or
+cancelled), stop and report.
 
 ### 11. Report
 
@@ -268,20 +276,27 @@ What the maintainer needs to know, from
 
 ## Current behaviour worth knowing
 
-- **Pages deploys a release through `workflow_run`, not `release: published`**
-  ([pi-forge#25](https://github.com/NNTin/pi-forge/issues/25)). The release is
-  created with `GITHUB_TOKEN`, and events caused by `GITHUB_TOKEN` start no
-  other workflows, so the deploy comes from the `workflow_run` trigger when the
-  image run for the tag push succeeds. Image runs for pull requests or
-  `workflow_dispatch` produce **skipped** Pages runs; that is normal. A release
-  published by hand with a personal token would fire `release: published`
-  instead. Editing the notes starts no Pages run, and none is needed: the site
-  does not use the notes.
+- **Which trigger deploys a release**
+  ([pi-forge#25](https://github.com/NNTin/pi-forge/issues/25)). The Pages
+  workflow (`.github/workflows/pages.yml`) has both, and it depends on who
+  publishes:
+  - A tag release, published by the image workflow with `GITHUB_TOKEN`,
+    deploys through `workflow_run`, when the image run for the tag push
+    succeeds. Events caused by `GITHUB_TOKEN` start no other workflows, so
+    `release: published` does not fire. v0.3.0 deployed this way.
+  - A release published by hand with a personal token fires
+    `release: published`, which deploys it. The trigger stays for that case.
+
+  Image runs for pull requests or `workflow_dispatch` produce **skipped**
+  `workflow_run` Pages runs; that is normal. Every Pages run, whatever started
+  it, builds the newest published release. Editing the notes starts no Pages
+  run, and none is needed: the site does not use the notes.
 - **The official Raspberry Pi OS Lite entry changes on its own schedule**
   ([pi-forge#25](https://github.com/NNTin/pi-forge/issues/25)). The site fetches
-  it from Raspberry Pi at every build and a weekly cron refreshes it, so a
-  different Lite version on the site is not a release problem (v0.3.0 showed
-  trixie 2026-12-22). `site-check` only prints it.
+  it from Raspberry Pi at every build (`site/build.py`) and a weekly cron in
+  `pages.yml` refreshes it, independently of pi-forge releases, so a different
+  Lite version on the site is not a release problem (v0.3.0 showed trixie
+  2026-12-22). `site-check` only prints it.
 - **`SHA256SUMS` mixes `name` and `./name`**
   ([pi-forge#26](https://github.com/NNTin/pi-forge/issues/26)): Raspberry Pi
   OS lines say `name`, NixOS lines `./name`. `sha256sum -c` accepts both, but
@@ -322,7 +337,8 @@ failed, 2 a usage or lookup error.
   output to diff before and after the notes edit. The expected asset list is
   `EXPECTED_ASSETS` in `scripts/common.sh`; a pull request that adds or removes
   release assets changes it too.
-- `site-check TAG`: Pages runs, live manifests and the home page.
+- `site-check TAG`: the Pages run that deployed `TAG`, live manifests and the
+  home page.
 
 ## Tests
 
