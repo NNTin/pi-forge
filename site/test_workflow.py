@@ -1,9 +1,10 @@
-"""Third-party code in the Pages workflow gets no publishing rights."""
+"""The Pages workflow: publishing rights and the triggers that deploy releases."""
 from pathlib import Path
 import re
 import unittest
 
 WORKFLOW = Path(__file__).resolve().parent.parent / ".github/workflows/pages.yml"
+IMAGES = WORKFLOW.parent / "images.yml"
 # Token scopes that can publish the website.
 PUBLISH = {"pages", "id-token"}
 
@@ -108,6 +109,34 @@ class PagesWorkflowTest(unittest.TestCase):
     def test_the_build_job_can_write_nothing(self):
         self.assertIn("build", self.jobs)
         self.assertEqual(self.writable["build"], set())
+
+
+class ReleaseDeployTest(unittest.TestCase):
+    """Both ways of publishing a release deploy the website (pi-forge#25)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.on = parse_yaml(WORKFLOW.read_text(encoding="utf-8"))["on"]
+
+    def test_a_release_published_by_hand_deploys(self):
+        self.assertEqual(self.on["release"], {"types": "[published]"})
+
+    def test_a_release_published_by_the_image_workflow_deploys(self):
+        # Its GITHUB_TOKEN starts no release event: the image run's completion
+        # starts the deploy.
+        name = re.search(
+            r"^name: (.+)$", IMAGES.read_text(encoding="utf-8"), re.M
+        )[1]
+        self.assertEqual(
+            self.on["workflow_run"],
+            {"workflows": f"[{name}]", "types": "[completed]"},
+        )
+
+    def test_the_official_lite_entry_is_refreshed_weekly(self):
+        self.assertEqual(len(self.on["schedule"]), 1)
+        self.assertRegex(
+            self.on["schedule"][0]["cron"], r"^\S+ \S+ \* \* \d$"
+        )
 
 
 if __name__ == "__main__":

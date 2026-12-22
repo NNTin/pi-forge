@@ -2,9 +2,11 @@
 # site-check TAG
 # After a release, checks read-only that the website deployed it:
 #   - the image workflow run for TAG and the Pages runs started since then,
-#     with times in Europe/Berlin. Pages deploys a tag release through its
-#     workflow_run trigger, not release: published (pi-forge#25); workflow_run
-#     runs for pull request or manual image builds are skipped, which is normal;
+#     with times in Europe/Berlin, and that the Pages run that deploys the
+#     release succeeded. A release published by the image workflow deploys
+#     through workflow_run, one published by hand through release: published
+#     (pi-forge#25). workflow_run runs for pull request or manual image builds
+#     are skipped, which is normal, and are counted;
 #   - the live combined manifest and the old manifest URL list every pi-forge
 #     image of TAG (names with TAG, URLs under releases/download/TAG/,
 #     passwordless_sudo) and nothing from an older release;
@@ -51,16 +53,27 @@ if [[ -n "$since" ]]; then
 	# Compare with the build's start, not its last update: the build's
 	# updatedAt can be later than the moment its completion started Pages.
 	# The API cannot tie a workflow_run run to the run that triggered it (its
-	# head_sha is main's head at that moment), so take the first successful
-	# workflow_run run since the build started. Pull request and manual image
-	# runs produce skipped Pages runs, which do not count.
-	deploy=$(jq -r --arg s "$since" '[.[] | select(.event == "workflow_run" and .createdAt >= $s and .conclusion == "success")] | sort_by(.createdAt) | first | .databaseId // empty' <<<"$pages")
-	if [[ -n "$deploy" ]]; then
-		pass "Pages run $deploy (workflow_run) deployed since the build started"
+	# head_sha is main's head at that moment), so the deploy is the first
+	# workflow_run or release run since the build started that was not
+	# skipped. Pull request and manual image runs produce skipped Pages runs,
+	# which do not count.
+	recent=$(jq -c --arg s "$since" '[.[] | select(.createdAt >= $s)] | sort_by(.createdAt)' <<<"$pages")
+	deploy=$(jq -r '[.[] | select((.event == "workflow_run" or .event == "release") and .conclusion != "skipped")] |
+		first // empty | [.databaseId, .event, .status, (.conclusion // "")] | @tsv' <<<"$recent")
+	if [[ -z "$deploy" ]]; then
+		fail "no workflow_run or release Pages run since the build started (yet?)"
 	else
-		fail "no successful workflow_run Pages run since the build started (yet?)"
+		IFS=$'\t' read -r id ev st co <<<"$deploy"
+		case $st/$co in
+		completed/success) pass "Pages run $id ($ev) deployed since the build started" ;;
+		completed/*) fail "Pages run $id ($ev) did not deploy: $co" ;;
+		*) fail "Pages run $id ($ev) is $st; wait and run site-check again" ;;
+		esac
 	fi
-	note "skipped workflow_run Pages runs belong to pull request or manual image builds and are normal (pi-forge#25)"
+	skipped=$(jq '[.[] | select(.event == "workflow_run" and .conclusion == "skipped")] | length' <<<"$recent")
+	if [[ $skipped -gt 0 ]]; then
+		note "$skipped skipped workflow_run Pages run(s) since the build started: pull request or manual image builds, which is normal (pi-forge#25)"
+	fi
 	printf '\n'
 fi
 

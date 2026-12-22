@@ -78,6 +78,16 @@ The result is in `public/` and is served under `/pi-forge/`. One test measures
 the pages at 320 px width in Chrome or Chromium (set `CHROME` if it is not on
 `PATH`); without a browser it is skipped, except in CI, where it fails.
 
+The **Deploy website** workflow (`.github/workflows/pages.yml`) builds and
+deploys the site on pushes to `main`, by hand and weekly. A release deploys
+when its image workflow run for the tag push succeeds (`workflow_run`); the
+workflow publishes with `GITHUB_TOKEN`, which starts no `release` event. A
+release published by hand with a personal token deploys through
+`release: published`. Pages runs for pull request or manual image runs are
+skipped. The Raspberry Pi OS Lite entry is Raspberry Pi's official one, fetched
+at every build, so it changes on Raspberry Pi's schedule, not with pi-forge
+releases; the weekly run keeps it current.
+
 ## Building and releases
 
 Push a `v*` tag to run the **Build Raspberry Pi images** workflow

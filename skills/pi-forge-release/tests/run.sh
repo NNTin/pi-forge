@@ -320,6 +320,7 @@ has "ok    combined: 6 pi-forge entries, all v0.3.0 with passwordless_sudo" "sit
 has "ok    old-url: 6 pi-forge entries" "site-check: old manifest URL"
 has "other entry Raspberry Pi OS Lite (64-bit)" "site-check: shows the official Lite entry"
 has "ok    home page links every image of v0.3.0" "site-check: home page"
+lacks "skipped workflow_run" "site-check: no skipped runs since the build, no note"
 read_only_calls site-check
 
 new_github
@@ -331,12 +332,58 @@ jq '[.[] | select(.event != "workflow_run" or .createdAt < "2026-12-22T10:39:00Z
 sed -i 's|/v0.3.0/pi-forge-emeet|/v0.2.1/pi-forge-emeet|' "$G/site/pi-forge-combined.rpi-imager-manifest" "$G/site/index.html"
 run site-check v0.3.0
 expect_rc 1 "site-check: not deployed yet"
-has "FAIL  no successful workflow_run Pages run since the build started" "site-check: no Pages run"
+has "FAIL  no workflow_run or release Pages run since the build started" "site-check: no Pages run"
 lacks "Pages run 1 (workflow_run)" "site-check: ignores a deploy from before the build"
 has "FAIL  combined: no entry for v0.3.0/pi-forge-emeet.img.xz" "site-check: stale combined manifest"
 has "pi-forge EMEET v0.3.0 https://github.com/NNTin/pi-forge/releases/download/v0.2.1/pi-forge-emeet.img.xz" "site-check: names the stale entry"
 lacks "FAIL  old-url" "site-check: old URL checked separately"
 has "FAIL  home page lacks v0.3.0 links for: pi-forge-emeet.img.xz" "site-check: stale home page"
+
+# pages_since_build JQ: replaces the Pages runs since the build (the v0.3.0
+# deploy) with the array JQ builds; the runs from before it stay.
+pages_since_build() {
+	jq --argjson new "$(jq -n "$1")" '[.[] | select(.createdAt < "2026-12-22T10:06:57Z")] + $new' \
+		"$fixtures/api/runs-pages.json" >"$G/api/run-list-pages.yml.json"
+}
+pages_run() { # ID EVENT STATUS CONCLUSION CREATED_AT
+	printf '{"databaseId":%s,"event":"%s","status":"%s","conclusion":"%s","createdAt":"%s","url":"https://example.invalid/%s"}' "$1" "$2" "$3" "$4" "$5" "$1"
+}
+
+new_github
+# A release published by hand: the image run's Pages run is skipped and the
+# release event deploys.
+pages_since_build "[$(pages_run 11 workflow_run completed skipped 2026-12-22T10:39:08Z), $(pages_run 12 release completed success 2026-12-22T10:45:00Z)]"
+run site-check v0.3.0
+expect_rc 0 "site-check: release published by hand"
+has "ok    Pages run 12 (release) deployed since the build started" "site-check: finds the release Pages run"
+has "note  1 skipped workflow_run Pages run(s) since the build started" "site-check: counts the skipped run"
+
+new_github
+# Skipped runs from pull request image builds before the deploy do not count.
+pages_since_build "[$(pages_run 21 workflow_run completed skipped 2026-12-22T10:20:00Z), $(pages_run 22 workflow_run completed skipped 2026-12-22T10:30:00Z), $(pages_run 23 workflow_run completed success 2026-12-22T10:39:08Z)]"
+run site-check v0.3.0
+expect_rc 0 "site-check: skipped runs before the deploy"
+has "ok    Pages run 23 (workflow_run) deployed since the build started" "site-check: skips the skipped runs"
+has "note  2 skipped workflow_run Pages run(s) since the build started: pull request or manual image builds, which is normal (pi-forge#25)" "site-check: says skipped runs are normal"
+
+new_github
+pages_since_build "[$(pages_run 31 workflow_run completed failure 2026-12-22T10:39:08Z)]"
+run site-check v0.3.0
+expect_rc 1 "site-check: Pages run failed"
+has "FAIL  Pages run 31 (workflow_run) did not deploy: failure" "site-check: reports the failed run"
+
+new_github
+pages_since_build "[$(pages_run 41 workflow_run in_progress '' 2026-12-22T10:39:08Z)]"
+run site-check v0.3.0
+expect_rc 1 "site-check: Pages run still running"
+has "FAIL  Pages run 41 (workflow_run) is in_progress; wait and run site-check again" "site-check: says to wait"
+
+new_github
+pages_since_build "[$(pages_run 51 workflow_run completed skipped 2026-12-22T10:39:08Z)]"
+run site-check v0.3.0
+expect_rc 1 "site-check: only a skipped Pages run"
+has "FAIL  no workflow_run or release Pages run since the build started" "site-check: a skipped run does not deploy"
+has "note  1 skipped workflow_run Pages run(s)" "site-check: still counts it"
 
 new_github
 printf '[]\n' >"$G/api/run-list-images.yml.json"

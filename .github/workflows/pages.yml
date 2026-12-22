@@ -1,16 +1,25 @@
 name: Deploy website
 
+# Every run builds the site from the newest published release and the official
+# Raspberry Pi OS Lite entry as Raspberry Pi lists it at that moment.
 on:
   push:
     branches:
       - main
+  # Deploys a release published by hand with a personal token. The image
+  # workflow publishes with GITHUB_TOKEN, whose events start no workflows, so
+  # its tag releases deploy through workflow_run instead (pi-forge#25).
   release:
     types: [published]
+  # Deploys after a successful image run for a tag push, which publishes the
+  # release. Runs for pull requests and workflow_dispatch are skipped (see
+  # `build`); such skipped Pages runs are normal.
   workflow_run:
     workflows: [Build Raspberry Pi images]
     types: [completed]
   workflow_dispatch:
-  # Weekly, so the official Raspberry Pi OS Lite entry stays current.
+  # Weekly, so the official Raspberry Pi OS Lite entry stays current. It
+  # changes on Raspberry Pi's schedule, independently of pi-forge releases.
   schedule:
     - cron: '23 4 * * 1'
 
@@ -31,8 +40,8 @@ concurrency:
 jobs:
   # Runs third-party npm packages, so it has no publishing rights.
   build:
-    # Image builds matter only for tags: releases created with GITHUB_TOKEN do
-    # not start the release event.
+    # Image builds matter only for tags: only a tag push publishes a release,
+    # and releases created with GITHUB_TOKEN do not start the release event.
     if: >-
       github.event_name != 'workflow_run' ||
       (github.event.workflow_run.conclusion == 'success' &&
