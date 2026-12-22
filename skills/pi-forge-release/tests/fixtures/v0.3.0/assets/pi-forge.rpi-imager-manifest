@@ -1,0 +1,58 @@
+{
+  "imager": {
+    "devices": [
+      {
+        "name": "Raspberry Pi 3 Model B",
+        "description": "Model B v1.2",
+        "tags": [
+          "pi3-64bit"
+        ]
+      },
+      {
+        "name": "Raspberry Pi 4",
+        "description": "Model B",
+        "tags": [
+          "pi4-64bit"
+        ]
+      }
+    ]
+  },
+  "os_list": [
+    {
+      "name": "pi-forge AO v0.3.0",
+      "description": "Raspberry Pi OS Lite with NNTin AO",
+      "icon": "https://downloads.raspberrypi.com/raspios_armhf/Raspberry_Pi_OS_(32-bit).png",
+      "url": "https://github.com/NNTin/pi-forge/releases/download/v0.3.0/pi-forge-ao.img.xz",
+      "extract_size": 3489660928,
+      "extract_sha256": "00df4d301841c9a46dd693f1949bd958bab8c4cf86e7eb94b9c85b94a75af193",
+      "image_download_size": 695931884,
+      "release_date": "2026-12-22",
+      "init_format": "cloudinit-rpi",
+      "devices": [
+        "pi3-64bit",
+        "pi4-64bit"
+      ],
+      "capabilities": [
+        "passwordless_sudo"
+      ]
+    },
+    {
+      "name": "pi-forge EMEET v0.3.0",
+      "description": "Raspberry Pi OS Lite with emeet-pixyd",
+      "icon": "https://downloads.raspberrypi.com/raspios_armhf/Raspberry_Pi_OS_(32-bit).png",
+      "url": "https://github.com/NNTin/pi-forge/releases/download/v0.3.0/pi-forge-emeet.img.xz",
+      "extract_size": 3959422976,
+      "extract_sha256": "33237fb7458c1b35f34187af902a3c7afd175cf8342f37131d9d6d4af8c64c39",
+      "image_download_size": 784958260,
+      "release_date": "2026-12-22",
+      "init_format": "cloudinit-rpi",
+      "devices": [
+        "pi3-64bit",
+        "pi4-64bit"
+      ],
+      "capabilities": [
+        "passwordless_sudo"
+      ]
+    }
+  ]
+}

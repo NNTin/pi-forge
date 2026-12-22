@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Fake curl for the pi-forge-release tests: serves $PI_FORGE_SITE/... from
+# $FAKE_CURL_DIR (the site root as index.html, other paths by their last
+# component) and logs every call to $FAKE_GH_LOG. No network.
+set -u
+printf 'curl %s\n' "$*" >>"${FAKE_GH_LOG:-/dev/null}"
+: "${FAKE_CURL_DIR:?}" "${PI_FORGE_SITE:?}"
+out='' url=''
+while [[ $# -gt 0 ]]; do
+	case $1 in
+	-o) out=$2; shift 2 ;;
+	--retry) shift 2 ;;
+	-*) shift ;;
+	*) url=$1; shift ;;
+	esac
+done
+case $url in
+"$PI_FORGE_SITE"/) name=index.html ;;
+"$PI_FORGE_SITE"/*) name=${url##*/} ;;
+*) echo "fake curl: unexpected URL $url" >&2; exit 99 ;;
+esac
+[[ -f "$FAKE_CURL_DIR/$name" ]] || { echo "curl: (22) 404 $url" >&2; exit 22; }
+if [[ -n "$out" ]]; then cp "$FAKE_CURL_DIR/$name" "$out"; else cat "$FAKE_CURL_DIR/$name"; fi

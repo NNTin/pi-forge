@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+# verify-release TAG [COMMIT]
+# Verifies a published release read-only, without downloading the images. It
+# downloads only SHA256SUMS, AO_REVISION and the two Imager manifests (a few
+# KB) and checks:
+#   - the release is published, a prerelease, named "pi-forge TAG";
+#   - TAG points at COMMIT on GitHub (if COMMIT is given);
+#   - the asset set is exactly the expected one;
+#   - every SHA256SUMS line matches the asset's API digest, with "./" stripped
+#     from names (pi-forge#26), and lists every asset except AO_REVISION and
+#     SHA256SUMS itself;
+#   - the downloaded files match their API digests (this is how AO_REVISION
+#     is checked, since it is not in SHA256SUMS, pi-forge#26);
+#   - AO_REVISION equals the NNTin/ao pin in images.yml at the tagged commit
+#     (read from the local checkout);
+#   - every manifest entry points at releases/download/TAG/, names TAG, offers
+#     passwordless_sudo and has image_download_size equal to the asset size
+#     (the manifests carry no download hash, pi-forge#26), and every image is
+#     listed exactly once.
+# The output is deterministic: save it before editing the notes and diff it
+# with a second run afterwards.
+# Exit status: 0 all checks passed, 1 a check failed, 2 usage or lookup error.
+here=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source-path=SCRIPTDIR source=common.sh
+. "$here/common.sh"
+
+[[ $# -ge 1 && $# -le 2 ]] || die "usage: verify-release TAG [COMMIT]"
+tag=$1
+want_commit=${2:-}
+in_repo
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+gh api "repos/$REPO/releases/tags/$tag" >"$tmp/release.json" || die "no published release $tag in $REPO (drafts are not found by tag)"
+rel=$tmp/release.json
+
+printf 'Release %s of %s\n' "$tag" "$REPO"
+jq -r '"  name: \(.name)\n  draft: \(.draft)  prerelease: \(.prerelease)"' "$rel"
+printf '  published: %s\n\n' "$(berlin "$(jq -r .published_at "$rel")")"
+
+if [[ "$(jq -r .name "$rel")" == "pi-forge $tag" ]]; then
+	pass "named \"pi-forge $tag\""
+else
+	fail "name is not \"pi-forge $tag\""
+fi
+if [[ "$(jq -r .draft "$rel")" == false ]]; then
+	pass "published (not a draft)"
+else
+	fail "it is a draft"
+fi
+if [[ "$(jq -r .prerelease "$rel")" == true ]]; then
+	pass "marked as a prerelease"
+else
+	fail "not marked as a prerelease"
+fi
+
+# The tagged commit, as GitHub resolves it.
+tagged=$(gh api "repos/$REPO/commits/$tag" | jq -r .sha) || die "cannot resolve $tag on GitHub"
+printf '  tagged commit: %s\n' "$tagged"
+if [[ -n "$want_commit" ]]; then
+	want=$(git rev-parse --verify -q "$want_commit^{commit}" || printf '%s' "$want_commit")
+	if [[ "$tagged" == "$want" ]]; then
+		pass "$tag points at $want_commit"
+	else
+		fail "$tag points at $tagged, not $want_commit"
+	fi
+fi
+
+# Assets: name, size and digest, sorted by name.
+jq -r '.assets[] | "\(.name)\t\(.size)\t\(.digest // "")"' "$rel" | LC_ALL=C sort >"$tmp/assets.tsv"
+printf '\nAssets:\n'
+awk -F'\t' '{ printf "  %-36s %12s  %s\n", $1, $2, $3 }' "$tmp/assets.tsv"
+printf '\n'
+cut -f1 "$tmp/assets.tsv" >"$tmp/names"
+printf '%s\n' "${EXPECTED_ASSETS[@]}" | LC_ALL=C sort >"$tmp/expected"
+if cmp -s "$tmp/names" "$tmp/expected"; then
+	pass "the ${#EXPECTED_ASSETS[@]} expected assets, no others"
+else
+	missing=$(LC_ALL=C comm -13 "$tmp/names" "$tmp/expected" | paste -sd' ' -)
+	extra=$(LC_ALL=C comm -23 "$tmp/names" "$tmp/expected" | paste -sd' ' -)
+	fail "asset set differs; missing: ${missing:-none}; unexpected: ${extra:-none}"
+fi
+awk -F'\t' 'length($3) != 71 || $3 !~ /^sha256:[0-9a-f]+$/ { print $1 }' "$tmp/assets.tsv" >"$tmp/nodigest"
+if [[ -s "$tmp/nodigest" ]]; then
+	fail "no API sha256 digest for: $(paste -sd' ' - <"$tmp/nodigest")"
+fi
+
+# digest_of NAME: the asset's API digest, hex only.
+digest_of() { awk -F'\t' -v n="$1" '$1 == n { sub(/^sha256:/, "", $3); print $3 }' "$tmp/assets.tsv"; }
+size_of() { awk -F'\t' -v n="$1" '$1 == n { print $2 }' "$tmp/assets.tsv"; }
+
+# Download the small files and check them against their API digests.
+mkdir "$tmp/dl"
+small=(SHA256SUMS AO_REVISION "${MANIFESTS[@]}")
+for name in "${small[@]}"; do
+	if [[ -z "$(digest_of "$name")" ]]; then
+		continue
+	fi
+	gh release download "$tag" -R "$REPO" -p "$name" -D "$tmp/dl" >/dev/null 2>&1 || {
+		fail "could not download $name"
+		continue
+	}
+	got=$(sha256sum "$tmp/dl/$name" | cut -d' ' -f1)
+	if [[ "$got" == "$(digest_of "$name")" ]]; then
+		pass "$name matches its API digest"
+	else
+		fail "$name does not match its API digest"
+	fi
+done
+
+# SHA256SUMS against the API digests.
+if [[ -f "$tmp/dl/SHA256SUMS" ]]; then
+	declare -A listed=()
+	while read -r hash name rest; do
+		[[ -n "${hash:-}" ]] || continue
+		if [[ -n "${rest:-}" || -z "${name:-}" ]]; then
+			fail "SHA256SUMS: cannot parse line: $hash ${name:-} ${rest:-}"
+			continue
+		fi
+		name=$(strip_dot_slash "$name")
+		if [[ -n "${listed[$name]:-}" ]]; then
+			fail "SHA256SUMS lists $name twice"
+			continue
+		fi
+		listed[$name]=1
+		api=$(digest_of "$name")
+		if [[ -z "$api" ]]; then
+			fail "SHA256SUMS lists $name, which is not an asset"
+		elif [[ "$hash" == "$api" ]]; then
+			pass "SHA256SUMS $name = API digest"
+		else
+			fail "SHA256SUMS $name is $hash, API digest is $api"
+		fi
+	done <"$tmp/dl/SHA256SUMS"
+	while IFS= read -r name; do
+		case $name in SHA256SUMS) continue ;; esac
+		if [[ -z "${listed[$name]:-}" ]]; then
+			if [[ $name == AO_REVISION ]]; then
+				note "AO_REVISION is not in SHA256SUMS (pi-forge#26); checked against its API digest above"
+			else
+				fail "SHA256SUMS does not list $name"
+			fi
+		fi
+	done <"$tmp/names"
+fi
+
+# AO_REVISION against the pin at the tagged commit.
+if [[ -f "$tmp/dl/AO_REVISION" ]]; then
+	rev=$(tr -d '[:space:]' <"$tmp/dl/AO_REVISION")
+	if ! git cat-file -e "$tagged^{commit}" 2>/dev/null; then
+		fail "commit $tagged is not in the local checkout (git fetch origin), cannot read the AO pin"
+	else
+		pin=$(workflow_ref "$tagged" "$AO_REPO")
+		if [[ -n "$pin" && "$rev" == "$pin" ]]; then
+			pass "AO_REVISION $rev equals the NNTin/ao pin"
+		else
+			fail "AO_REVISION is $rev, the NNTin/ao pin at $tag is ${pin:-missing}"
+		fi
+	fi
+fi
+
+# Manifests.
+: >"$tmp/urls"
+for m in "${MANIFESTS[@]}"; do
+	f=$tmp/dl/$m
+	[[ -f "$f" ]] || continue
+	if ! jq -e '.os_list | type == "array" and length > 0' "$f" >/dev/null 2>&1; then
+		fail "$m has no os_list entries"
+		continue
+	fi
+	while IFS=$'\t' read -r name url size sudo; do
+		asset=${url##*/}
+		printf '%s\n' "$asset" >>"$tmp/urls"
+		[[ "$url" == "$DOWNLOAD_PREFIX/$tag/$asset" ]] || { fail "$m: \"$name\" points at $url"; continue; }
+		[[ "$name" == *" $tag" ]] || fail "$m: \"$name\" does not name $tag"
+		[[ "$sudo" == true ]] || fail "$m: \"$name\" lacks the passwordless_sudo capability"
+		asize=$(size_of "$asset")
+		if [[ -z "$asize" ]]; then
+			fail "$m: \"$name\" points at $asset, which is not an asset"
+		elif [[ "$size" != "$asize" ]]; then
+			fail "$m: \"$name\" image_download_size $size, asset size $asize"
+		else
+			pass "$m: \"$name\" -> $tag/$asset, size matches, passwordless_sudo"
+		fi
+	done < <(jq -r '.os_list[] | [.name, .url, (.image_download_size | tostring),
+		((.capabilities // []) | index("passwordless_sudo") != null | tostring)] | @tsv' "$f")
+done
+note "the manifests carry no download hash (pi-forge#26); only sizes are compared"
+grep '\.img\.xz$' "$tmp/names" >"$tmp/images" || true
+LC_ALL=C sort "$tmp/urls" >"$tmp/urls.sorted"
+if cmp -s "$tmp/images" "$tmp/urls.sorted"; then
+	pass "every image is listed once in the manifests"
+else
+	fail "manifest entries and images differ: entries $(paste -sd' ' - <"$tmp/urls.sorted"); images $(paste -sd' ' - <"$tmp/images")"
+fi
+
+finish

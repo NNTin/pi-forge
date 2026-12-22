@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+# site-check TAG
+# After a release, checks read-only that the website deployed it:
+#   - the image workflow run for TAG and the Pages runs started since then,
+#     with times in Europe/Berlin. Pages deploys a tag release through its
+#     workflow_run trigger, not release: published (pi-forge#25); workflow_run
+#     runs for pull request or manual image builds are skipped, which is normal;
+#   - the live combined manifest and the old manifest URL list every pi-forge
+#     image of TAG (names with TAG, URLs under releases/download/TAG/,
+#     passwordless_sudo) and nothing from an older release;
+#   - the home page links to every image of TAG.
+# The official Raspberry Pi OS Lite entry is shown for information: it is
+# fetched from upstream at every site build and changes on its own schedule.
+# Exit status: 0 all checks passed, 1 a check failed, 2 usage or lookup error.
+here=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source-path=SCRIPTDIR source=common.sh
+. "$here/common.sh"
+
+[[ $# -eq 1 ]] || die "usage: site-check TAG"
+tag=$1
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+runs=$(gh run list -R "$REPO" --workflow images.yml --branch "$tag" -L 10 \
+	--json databaseId,event,status,conclusion,createdAt,updatedAt,url) || die "cannot list image workflow runs"
+build=$(jq -c '[.[] | select(.event == "push")] | sort_by(.createdAt) | last // empty' <<<"$runs")
+if [[ -z "$build" ]]; then
+	fail "no image workflow run for the tag push of $tag"
+	since=
+else
+	since=$(jq -r .createdAt <<<"$build")
+	done_at=$(jq -r .updatedAt <<<"$build")
+	printf 'Image build %s: %s %s, started %s, last update %s\n  %s\n\n' \
+		"$(jq -r .databaseId <<<"$build")" "$(jq -r .status <<<"$build")" "$(jq -r '.conclusion // ""' <<<"$build")" \
+		"$(berlin "$since")" "$(berlin "$done_at")" "$(jq -r .url <<<"$build")"
+	if [[ "$(jq -r '.status + "/" + .conclusion' <<<"$build")" == completed/success ]]; then
+		pass "image build succeeded"
+	else
+		fail "image build is not completed/success"
+	fi
+fi
+
+if [[ -n "$since" ]]; then
+	pages=$(gh run list -R "$REPO" --workflow pages.yml -L 30 \
+		--json databaseId,event,status,conclusion,createdAt,url) || die "cannot list Pages runs"
+	printf '\nPages runs since the build started:\n'
+	jq -r --arg s "$since" '.[] | select(.createdAt >= $s) | [.databaseId, .event, .status, (.conclusion // ""), .createdAt, .url] | @tsv' <<<"$pages" |
+		LC_ALL=C sort -t$'\t' -k5 | while IFS=$'\t' read -r id ev st co at url; do
+		printf '  %s  %-12s %-10s %-9s %s  %s\n' "$id" "$ev" "$st" "$co" "$(berlin "$at")" "$url"
+	done
+	deploy=$(jq -r --arg d "$done_at" '[.[] | select(.event == "workflow_run" and .createdAt >= $d and .conclusion == "success")] | sort_by(.createdAt) | first | .databaseId // empty' <<<"$pages")
+	if [[ -n "$deploy" ]]; then
+		pass "Pages run $deploy (workflow_run) deployed after the build"
+	else
+		fail "no successful workflow_run Pages run after the build (yet?)"
+	fi
+	note "skipped workflow_run Pages runs belong to pull request or manual image builds and are normal (pi-forge#25)"
+	printf '\n'
+fi
+
+images=()
+for a in "${EXPECTED_ASSETS[@]}"; do
+	[[ $a == *.img.xz ]] && images+=("$a")
+done
+
+# check_manifest LABEL URL
+check_manifest() {
+	local label=$1 url=$2 f entries a tab=$'\t'
+	f=$tmp/$label.json
+	if ! curl -fsSL --retry 2 -o "$f" "$url" || ! jq -e '.os_list | type == "array"' "$f" >/dev/null 2>&1; then
+		fail "$label: cannot read $url"
+		return
+	fi
+	entries=$(jq -r '.os_list[] | select(.name | startswith("pi-forge")) |
+		[.name, .url, ((.capabilities // []) | index("passwordless_sudo") != null | tostring)] | @tsv' "$f")
+	for a in "${images[@]}"; do
+		if grep -qF -- "$tab$DOWNLOAD_PREFIX/$tag/$a$tab" <<<"$entries"; then
+			:
+		else
+			fail "$label: no entry for $tag/$a"
+		fi
+	done
+	local bad
+	bad=$(awk -F'\t' -v t="$tag" -v p="$DOWNLOAD_PREFIX/$tag/" \
+		'index($2, p) != 1 || substr($1, length($1) - length(t)) != " " t || $3 != "true" { print "    " $1 " " $2 " sudo=" $3 }' <<<"$entries")
+	if [[ -n "$bad" ]]; then
+		fail "$label: pi-forge entries not for $tag or without passwordless_sudo:"
+		printf '%s\n' "$bad"
+	else
+		pass "$label: $(grep -c . <<<"$entries") pi-forge entries, all $tag with passwordless_sudo"
+	fi
+	jq -r --arg l "$label" '.os_list[] | select(.name | startswith("pi-forge") | not) | "note  \($l): other entry \(.name): \(.url)"' "$f"
+}
+
+check_manifest combined "$SITE/imager/pi-forge-combined.rpi-imager-manifest"
+check_manifest old-url "$SITE/imager/pi-forge.rpi-imager-manifest"
+note "the official Raspberry Pi OS Lite entry is fetched from upstream and changes on its own schedule (pi-forge#25)"
+
+if curl -fsSL --retry 2 -o "$tmp/home.html" "$SITE/"; then
+	missing=()
+	for a in "${images[@]}"; do
+		grep -qF -- "$DOWNLOAD_PREFIX/$tag/$a" "$tmp/home.html" || missing+=("$a")
+	done
+	if [[ ${#missing[@]} -eq 0 ]]; then
+		pass "home page links every image of $tag"
+	else
+		fail "home page lacks $tag links for: ${missing[*]}"
+	fi
+else
+	fail "cannot read $SITE/"
+fi
+
+finish

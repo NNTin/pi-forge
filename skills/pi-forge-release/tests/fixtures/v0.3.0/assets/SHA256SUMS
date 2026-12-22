@@ -1,0 +1,8 @@
+c3c5dd626c3c0a770702f0394b47c6714c3a0a15edae42e2ad5b86fc331e8498  pi-forge-ao.img.xz
+b9140d1f443af983e29c740c8809946fffef4c8e2bff62e1b2fa19f3577b807b  pi-forge-emeet.img.xz
+d8529a3fd35b1d287bd29fa0f97c7aba3ec92e156d3392648f398e6ee200686f  pi-forge.rpi-imager-manifest
+ffa6c179b7dcca10a3f75d504e9b551e91817fb20d9e50ce36ae6b6f261a82cf  ./pi-forge-nixos-ao-rpi3.img.xz
+165ea1950663e713491e03dba807ba7fddaf514cf001396d849751586ceea44c  ./pi-forge-nixos-emeet-rpi3.img.xz
+8663bae326a1c08420dc192d7399063d3b5b31d8691f1fdeda2c0832705a6bea  ./pi-forge-nixos-ao-rpi4.img.xz
+ea6dfbb045bc08191209a3dfeaf66f45b55ecee39360fe8d0a2ab20a526cd228  ./pi-forge-nixos-emeet-rpi4.img.xz
+2be08bad2d90906ceec20db6e807a6f5edf83f24a6aff774aee684ce07b785a8  pi-forge-nixos.rpi-imager-manifest

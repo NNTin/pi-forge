@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# changes PREV_TAG [COMMIT]
+# Lists the first-parent commits (squash-merged PRs) in PREV_TAG..COMMIT of the
+# local checkout, oldest first, with the PR link taken from "(#N)" in the
+# subject and the paths each one changed. COMMIT defaults to origin/main.
+# Local git only; no network. Run `git fetch --tags origin` first.
+#
+# The hint is from paths only: "image" if a path is one that can change what
+# users flash or what Imager shows for pi-forge entries, else "misc". It is a
+# starting point; classify each change from its PR.
+# Exit status: 0 at least one image hint, 3 no image hint, 2 usage error.
+here=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source-path=SCRIPTDIR source=common.sh
+. "$here/common.sh"
+
+[[ $# -ge 1 && $# -le 2 ]] || die "usage: changes PREV_TAG [COMMIT]"
+prev=$1
+commit=${2:-origin/main}
+in_repo
+git rev-parse --verify -q "$prev^{commit}" >/dev/null || die "$prev is not in the local checkout (git fetch --tags origin)"
+git rev-parse --verify -q "$commit^{commit}" >/dev/null || die "$commit is not in the local checkout (git fetch origin)"
+
+# Paths that can change a release asset: image contents, builds, pins and the
+# Imager manifests.
+image_path() {
+	case $1 in
+	image/* | nixos/* | "$WORKFLOW") return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+total=0
+images=0
+while IFS=$'\t' read -r sha subject; do
+	[[ -n "$sha" ]] || continue
+	total=$((total + 1))
+	pr=$(sed -n 's/.*(#\([0-9][0-9]*\))[[:space:]]*$/\1/p' <<<"$subject")
+	paths=$(git diff --name-only "$sha^1" "$sha")
+	hint=misc
+	while IFS= read -r p; do
+		[[ -n "$p" ]] && image_path "$p" && hint=image && break
+	done <<<"$paths"
+	[[ $hint == image ]] && images=$((images + 1))
+	printf '%s  %s  [hint: %s]\n' "${sha:0:7}" "$subject" "$hint"
+	if [[ -n "$pr" ]]; then
+		printf '  https://github.com/%s/pull/%s\n' "$REPO" "$pr"
+	else
+		printf '  (no PR number in the subject)\n'
+	fi
+	printf '    %s\n' "${paths//$'\n'/$'\n'    }"
+done < <(git log --first-parent --reverse --format='%H%x09%s' "$prev..$commit")
+
+printf '\n%d change(s) since %s, %d with image paths.\n' "$total" "$prev" "$images"
+if [[ $images -eq 0 ]]; then
+	printf 'No change touches image paths: check the PRs, then report that no release is warranted.\n'
+	exit 3
+fi

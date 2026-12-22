@@ -1,0 +1,19 @@
+{
+  "status": "ahead",
+  "ahead_by": 1,
+  "behind_by": 0,
+  "base_commit": {
+    "sha": "1746bc5f95e11ccb17cfc4fc1bb9b6c57bd5d832"
+  },
+  "commits": [
+    {
+      "sha": "d0840767a9c52bdb46552341c6acfc6665e6530a",
+      "commit": {
+        "message": "feat(nntin): run the AO host without a persistent volume\n\npersistence.enabled: false gives the pod an emptyDir home, and hostId keeps\nthe identity the apps saved across pods. The image now starts with an empty\nhome: ~/.claude was missing and an emptyDir's mode blocked Codex's accounts.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>",
+        "committer": {
+          "date": "2026-12-21T21:31:59Z"
+        }
+      }
+    }
+  ]
+}
