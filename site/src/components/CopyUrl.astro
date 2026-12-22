@@ -1,0 +1,29 @@
+---
+const { url, label, copied, selected } = Astro.props;
+---
+<div class="copy">
+  <code>{url}</code>
+  <button type="button" data-copied={copied} data-selected={selected} hidden>{label}</button>
+  <span role="status"></span>
+</div>
+
+<script>
+  // Without JavaScript the button stays hidden and the URL can be selected.
+  for (const box of document.querySelectorAll('.copy')) {
+    const url = box.querySelector('code')!;
+    const button = box.querySelector('button')!;
+    const status = box.querySelector('[role="status"]')!;
+
+    button.hidden = false;
+    button.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(url.textContent!);
+        status.textContent = button.dataset.copied!;
+      } catch {
+        // No clipboard access, for example over plain HTTP.
+        getSelection()!.selectAllChildren(url);
+        status.textContent = button.dataset.selected!;
+      }
+    });
+  }
+</script>

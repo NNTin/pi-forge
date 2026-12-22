@@ -1,0 +1,25 @@
+---
+import release from 'virtual:release';
+
+// `names` maps image ids to readable names, in the order to list them.
+const { group, title, names } = Astro.props;
+const images = release.images.filter((image) => image.group === group);
+const unnamed = images.filter((image) => !(image.id in names));
+
+if (unnamed.length) {
+  throw new Error(`No name for image: ${unnamed.map((image) => image.id).join(', ')}`);
+}
+
+const shown = Object.keys(names).flatMap((id) => images.filter((image) => image.id === id));
+---
+{shown.length > 0 && (
+  <section>
+    <h3>{title}</h3>
+    <ul class="images">
+      {shown.map((image) => (
+        <li><a class="image-name" href={image.url}>{names[image.id]}</a></li>
+      ))}
+    </ul>
+    <slot />
+  </section>
+)}
