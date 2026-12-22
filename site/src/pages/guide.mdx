@@ -26,7 +26,9 @@ import When from '../components/When.astro';
 3. Select your Pi model, then an image from the list. Do not use **Use custom**
    for a downloaded `.img.xz`: that skips the settings screens.
 4. Set a unique hostname, a username, a password and your Wi-Fi network.
-   The Pi 3 Model B needs 2.4 GHz Wi-Fi.
+   The Pi 3 Model B needs 2.4 GHz Wi-Fi. With Imager 2.0.11 and later, sudo
+   asks for this password unless you tick **Enable passwordless sudo**. Without
+   a password, sudo works only with that option.
 5. Enable SSH with your public key.
 6. Write the card, eject it safely and boot the Pi.
 

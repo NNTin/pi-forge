@@ -47,6 +47,13 @@ each supported model.
    in Imager's customization screens before writing. Pi 3 Model B requires
    2.4 GHz Wi-Fi. Protect the card and any customized configuration.
 
+With Imager 2.0.11 and later, sudo asks for the login user's password unless
+you tick **Enable passwordless sudo** on the user screen. The pi-forge entries
+offer that option; Raspberry Pi's own Lite entry decides for itself. If you
+leave the password empty and sign in with an SSH key only, the account has no
+password, so sudo works only with that option ticked. This follows from
+Imager's source and has not been tested on a flashed Pi.
+
 The [pi-forge website](https://nntin.xyz/pi-forge/) updates the manifest to the
 newest published pi-forge release, including prereleases, and refreshes the
 official Raspberry Pi OS Lite entry weekly. Imager downloads the selected image
@@ -164,10 +171,11 @@ nix build './nixos#images.rpi4-ao' --override-input ao-host path:/path/to/bundle
    Repository → Use custom file** and choose the generated
    `pi-forge-nixos.rpi-imager-manifest`. Select the board and its image from
    the OS list to get the customization screens.
-4. Set the hostname, username, local password and Wi-Fi network. For SSH,
-   select public-key authentication and provide your public key. Do not use the
-   username `ao` on the AO image or `pixy` on the EMEET image: they are the
-   service accounts.
+4. Set the hostname, username, local password and Wi-Fi network. Tick
+   **Enable passwordless sudo** if you want sudo without a password; otherwise
+   sudo asks for this password. For SSH, select public-key authentication and
+   provide your public key. Do not use the username `ao` on the AO image or
+   `pixy` on the EMEET image: they are the service accounts.
 
 On first boot, NixOS applies the hostname and user settings, imports the
 Wi-Fi connection into NetworkManager and generates the device's SSH host keys.

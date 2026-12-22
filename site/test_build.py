@@ -331,6 +331,28 @@ class WebsiteBuildTest(unittest.TestCase):
             },
         )
 
+    def test_offers_passwordless_sudo_for_pi_forge_entries_only(self):
+        # Releases before the capability was added have none; a later one
+        # may declare it already, next to other capabilities.
+        nixos = self.entries["pi-forge-nixos.rpi-imager-manifest"]
+        nixos[1]["capabilities"] = ["rpi_connect"]
+        nixos[3]["capabilities"] = ["passwordless_sudo"]
+        self.write_fixture()
+        self.release["assets"] = list(self.assets.values())
+
+        combined, _ = self.published(self.build())
+
+        self.assertEqual(
+            [entry.get("capabilities") for entry in combined["os_list"]],
+            [
+                ["passwordless_sudo"],
+                ["rpi_connect", "passwordless_sudo"],
+                ["passwordless_sudo"],
+                # Raspberry Pi's own entry is published as it is.
+                official_entry()["capabilities"],
+            ],
+        )
+
     def test_publishes_the_same_combined_manifest_under_both_names(self):
         output = self.build()
 

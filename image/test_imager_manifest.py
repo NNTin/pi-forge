@@ -32,6 +32,7 @@ class ManifestTest(unittest.TestCase):
             data = b"ao image"
             filename = "pi-forge-ao.img.xz"
             self.assertEqual(entry["init_format"], "cloudinit-rpi")
+            self.assertEqual(entry["capabilities"], ["passwordless_sudo"])
             self.assertEqual(entry["extract_size"], len(data))
             self.assertEqual(entry["extract_sha256"], hashlib.sha256(data).hexdigest())
             self.assertEqual(entry["image_download_size"], (root / filename).stat().st_size)
@@ -63,6 +64,7 @@ class ManifestTest(unittest.TestCase):
             for entry, (filename, data) in zip(manifest["os_list"], images.items()):
                 self.assertEqual(entry["url"], f"https://github.com/NNTin/pi-forge/releases/download/v0.3.0/{filename}")
                 self.assertEqual(entry["init_format"], "cloudinit-rpi")
+                self.assertEqual(entry["capabilities"], ["passwordless_sudo"])
                 self.assertEqual(entry["extract_size"], len(data))
                 self.assertEqual(entry["extract_sha256"], hashlib.sha256(data).hexdigest())
                 self.assertEqual(entry["image_download_size"], (root / filename).stat().st_size)
@@ -114,6 +116,7 @@ class ManifestTest(unittest.TestCase):
                     )
                     self.assertEqual(entry["url"], url)
                     self.assertEqual(entry["init_format"], "cloudinit")
+                    self.assertEqual(entry["capabilities"], ["passwordless_sudo"])
                     self.assertEqual(entry["devices"], [tag])
                     self.assertEqual(entry["extract_size"], len(data))
                     self.assertEqual(entry["extract_sha256"], hashlib.sha256(data).hexdigest())
@@ -154,6 +157,11 @@ class ManifestTest(unittest.TestCase):
                         ("rpi4", "Raspberry Pi 4", "pi4-64bit"),
                     )
                 ],
+            )
+            # Imager offers "Enable passwordless sudo" only for entries that declare it.
+            self.assertEqual(
+                [entry["capabilities"] for entry in manifest["os_list"]],
+                [["passwordless_sudo"]] * 4,
             )
             self.assertEqual(
                 [device["tags"] for device in manifest["imager"]["devices"]],

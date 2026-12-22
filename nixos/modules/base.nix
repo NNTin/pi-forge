@@ -120,8 +120,12 @@ in
         # such an entry, there is no login account to provision.
         users = lib.mkForce [ ];
         disable_root = true;
-        # Imager sets only name, password and keys on this default user and
-        # inherits its groups and sudo rule, as on Raspberry Pi OS.
+        # Imager's user: entry extends this default user and keeps its groups.
+        # Imager 2.0.11 and later also write `sudo: null` unless "Enable
+        # passwordless sudo" is ticked, which drops the NOPASSWD rule below:
+        # the user is then in wheel and sudo asks for the Imager password.
+        # With a password, Imager sets lock_passwd: false and passwd; with only
+        # an SSH key, the account stays locked and has no password for sudo.
         system_info = lib.mkForce {
           distro = "nixos";
           network.renderers = [ "networkd" ];
