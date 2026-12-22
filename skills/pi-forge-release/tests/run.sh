@@ -574,7 +574,7 @@ pages_since_build "[$(pages_run 21 workflow_run completed skipped 2026-12-22T10:
 run site-check v0.3.0
 expect_rc 0 "site-check: skipped runs before the deploy"
 has "ok    Pages run 23 (workflow_run) deployed since the build started" "site-check: skips the skipped runs"
-has "note  2 skipped workflow_run Pages run(s) since the build started: pull request or manual image builds, which is normal (pi-forge#25)" "site-check: says skipped runs are normal"
+has "note  2 skipped workflow_run Pages run(s) since the build started: pull request, manual or nightly image builds, which is normal (pi-forge#25)" "site-check: says skipped runs are normal"
 
 new_github
 pages_since_build "[$(pages_run 31 workflow_run completed failure 2026-12-22T10:39:08Z)]"

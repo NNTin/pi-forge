@@ -132,6 +132,25 @@ class ReleaseDeployTest(unittest.TestCase):
             {"workflows": f"[{name}]", "types": "[completed]"},
         )
 
+    def test_only_a_tag_push_image_run_deploys(self):
+        # The nightly image runs (schedule or workflow_dispatch, pi-forge#41)
+        # publish with GITHUB_TOKEN, which starts no release event, and their
+        # workflow_run is skipped: only push runs deploy, and the image
+        # workflow runs on push for v* tags only.
+        workflow = parse_yaml(WORKFLOW.read_text(encoding="utf-8"))
+        condition = (
+            "github.event_name != 'workflow_run' || "
+            "(github.event.workflow_run.conclusion == 'success' && "
+            "github.event.workflow_run.event == 'push')"
+        )
+        self.assertEqual(workflow["jobs"]["build"]["if"], condition)
+        self.assertIn(condition, workflow["concurrency"]["group"])
+        self.assertEqual(workflow["jobs"]["deploy"]["needs"], "build")
+        images = parse_yaml(IMAGES.read_text(encoding="utf-8"))["on"]
+        self.assertEqual(images["push"], {"tags": ["v*"]})
+        self.assertIn("schedule", images)
+        self.assertNotIn("release", images)
+
     def test_the_official_lite_entry_is_refreshed_weekly(self):
         self.assertEqual(len(self.on["schedule"]), 1)
         self.assertRegex(

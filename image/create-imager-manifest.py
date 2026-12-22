@@ -47,11 +47,12 @@ def main():
     if not (args.nixos and args.repository is None and args.tag is None):
         if not re.fullmatch(r"[\w.-]+/[\w.-]+", args.repository or ""):
             parser.error("repository must be OWNER/REPO")
-        version = r"v[0-9A-Za-z][0-9A-Za-z._-]*"
+        # A version tag, or the rolling nightly prerelease (pi-forge#41).
+        version = r"v[0-9A-Za-z][0-9A-Za-z._-]*|nightly"
         if args.nixos:
             version += r"|nixos-test-[0-9]+"
         if not re.fullmatch(version, args.tag or ""):
-            parser.error("tag must be a version tag")
+            parser.error("tag must be a version tag or nightly")
 
     boards = {
         "rpi3": ("Raspberry Pi 3 Model B", "Model B v1.2", "pi3-64bit"),

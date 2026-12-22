@@ -1,7 +1,8 @@
 """Release notes: the script, the files in releases/ and the workflow steps.
 
-The release job only runs for tag pushes, so these tests run the workflow's
-own notes and publish steps, read from images.yml, with a fake gh.
+The release job only runs for tag pushes and nightly runs, so these tests run
+the workflow's own notes and publish steps, read from images.yml, with a fake
+gh. The nightly steps are tested in test_nightly.py.
 """
 import os
 from pathlib import Path
@@ -305,23 +306,30 @@ class WorkflowNotesTest(unittest.TestCase):
 
     def test_every_build_waits_for_the_notes_check(self):
         gate = job_block("release-notes")
-        self.assertNotRegex(gate, r"\n    if:", "the check runs for every event")
+        # The check runs for every event; only a nightly run that has
+        # nothing to build skips it, and with it every build (pi-forge#41).
+        self.assertIn("\n    needs: source\n    if: needs.source.outputs.build == 'true'\n", gate)
+        self.assertEqual(gate.count("\n    if:"), 1)
         self.assertIn("runs-on: ubuntu-24.04\n", gate)
         self.assertIn(
-            "TAG: ${{ github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name || '' }}",
+            "TAG: ${{ needs.source.outputs.kind == 'tag' && needs.source.outputs.tag || '' }}",
             gate,
         )
-        # The jobs without needs of their own start the builds.
+        # The jobs without other needs of their own start the builds.
         for job in ("ao", "nixos-check", "nixos-plan"):
             with self.subTest(job=job):
                 self.assertIn("\n    needs: release-notes\n", job_block(job))
-        self.assertIn("\n    needs: [release-notes, images, nixos-image]\n", job_block("release"))
-        # No job, now or added later, starts before the check.
+        self.assertIn("\n    needs: [source, release-notes, images, nixos-image]\n", job_block("release"))
+        # No job, now or added later, starts before the check, except the
+        # one that decides what the run builds, which builds nothing.
         jobs = re.findall(r"^  ([\w-]+):$", WORKFLOW.read_text(encoding="utf-8").split("\njobs:\n", 1)[1], re.M)
         self.assertIn("release-notes", jobs)
-        for job in set(jobs) - {"release-notes"}:
+        self.assertNotRegex(job_block("source"), r"\n    needs: |uses: actions/checkout")
+        for job in set(jobs) - {"source", "release-notes"}:
             with self.subTest(job=job):
-                self.assertRegex(job_block(job), r"\n    needs: ")
+                needs = re.search(r"\n    needs: (.+)", job_block(job))
+                self.assertTrue(needs, "no needs")
+                self.assertNotEqual(needs[1], "source")
 
     def test_a_tag_with_valid_notes_passes(self):
         result = self.run_step("release-notes", "Check the release notes", TAG="v1.2.3")
@@ -407,7 +415,8 @@ class WorkflowNotesTest(unittest.TestCase):
     def test_the_body_comes_only_from_the_composed_file(self):
         release = job_block("release")
         self.assertNotIn("<<", release, "no heredoc in the release job")
-        self.assertEqual(release.count("--notes-file release-notes.md"), 2)
+        # Twice for a tag (create and publish), once for the nightly.
+        self.assertEqual(release.count("--notes-file release-notes.md"), 3)
         self.assertNotRegex(release, r"--notes(?!-file)|--generate-notes")
 
 

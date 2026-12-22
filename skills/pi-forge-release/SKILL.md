@@ -14,6 +14,13 @@ pushed, followed by `releases/common.md`
 ([pi-forge#27](https://github.com/NNTin/pi-forge/issues/27)). The website then
 publishes the combined Imager manifest.
 
+The same workflow also keeps a rolling prerelease with the tag `nightly`,
+built daily from the default branch's head
+([pi-forge#41](https://github.com/NNTin/pi-forge/issues/41)). It is not a
+release in the sense of this skill: it has no notes file, no version and no
+website, and this procedure never makes, checks or touches it (see
+[the nightly](#the-nightly-prerelease)).
+
 The worked example is
 [v0.3.0](https://github.com/NNTin/pi-forge/releases/tag/v0.3.0)
 ([build run](https://github.com/NNTin/pi-forge/actions/runs/51029924039),
@@ -48,9 +55,13 @@ timestamps use `TZ=Europe/Berlin date -d <UTC time>`).
   composed from `releases/TAG.md` at the tagged commit; a tag without that file
   fails before any image is built and gets no release. The notes are not edited
   after publishing, except to [correct them](#correcting-the-published-notes).
-- **Never** delete or move a tag or release, never re-run a job, and never
-  change the workflows as part of a release. On any failure, stop and report
-  (see [Failures](#failures-and-recovery)).
+- **Never** delete or move a `v*` tag or release, never re-run a job, and
+  never change the workflows as part of a release. On any failure, stop and
+  report (see [Failures](#failures-and-recovery)).
+- **`nightly` is the only tag that automation replaces.** The image workflow
+  deletes and recreates the `nightly` release and tag on every nightly build.
+  Do not create, move or delete it by hand either, and never use it as a
+  release: it is not `vX.Y.Z`, and the scripts are for `vX.Y.Z` releases only.
 
 ## Stop and ask: exactly two things
 
@@ -365,8 +376,8 @@ run deployed it, the maintainer can start the Pages workflow by hand
   - A release published by hand with a personal token fires
     `release: published`, which deploys it. The trigger stays for that case.
 
-  Image runs for pull requests or `workflow_dispatch` produce **skipped**
-  `workflow_run` Pages runs; that is normal. Every Pages run, whatever started
+  Image runs for pull requests, `workflow_dispatch` or the nightly schedule
+  produce **skipped** `workflow_run` Pages runs; that is normal. Every Pages run, whatever started
   it, builds the newest published release. Merging the notes pull request
   starts one (a push to `main`) that still shows the previous release; that is
   normal and publishes nothing new. Correcting the notes starts no Pages run,
@@ -404,8 +415,38 @@ run deployed it, the maintainer can start the Pages workflow by hand
 - **Drafts are not found by tag.** `gh api .../releases/tags/TAG` returns 404
   for a draft; `gh release view TAG` and the release list show it.
 
-When the workflow's behaviour changes (as in #25, #26 and #27), update this
-skill and its scripts in the same pull request.
+- **The nightly prerelease** (see [below](#the-nightly-prerelease)) is newer
+  than every release. `gh release list` shows it; the GitHub "Latest" badge,
+  the website and the scripts never pick it.
+
+When the workflow's behaviour changes (as in #25, #26, #27 and #41), update
+this skill and its scripts in the same pull request.
+
+## The nightly prerelease
+
+A scheduled run of the image workflow (daily) or a `workflow_dispatch` with
+`nightly` ticked builds every image of the default branch's head, the
+default branch being looked up at run time. Only a run on the default branch
+publishes. When every image has built and been verified, the `release` job
+uploads the assets to a draft (`nightly-draft-RUN_ID`), then deletes the
+previous `nightly` release and tag and publishes the draft as the `nightly`
+prerelease of that commit, titled `pi-forge nightly`, never Latest. A failed
+run publishes nothing and leaves the previous nightly as it is; a draft it
+left is removed by the next run. A run for the commit the published nightly
+already has builds nothing and succeeds. Nightly runs of a branch queue one
+behind another.
+
+Its body is composed by `image/release-notes.py nightly`, without a notes
+file: the source commit and build date, that the build is untested and
+unversioned, the commits since the newest published `v*` release, then
+`releases/common.md`. Its assets are those of a release (`EXPECTED_ASSETS`),
+with manifest URLs under `releases/download/nightly/`.
+
+For a release, ignore it: `preflight` and `changes` read only `vX.Y.Z` tags,
+and the website builds the newest `v*` release. `verify-release` and
+`site-check` are for `vX.Y.Z` releases; do not run them on `nightly` (it has
+no notes file to compare and the website does not show it). A nightly that
+failed or looks wrong is reported to the maintainer, not repaired by hand.
 
 ## Scripts
 

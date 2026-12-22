@@ -333,6 +333,22 @@ class WebsiteBuildTest(unittest.TestCase):
         ):
             build.select_release([[draft]])
 
+    def test_a_newer_nightly_prerelease_is_never_selected(self):
+        # The rolling nightly (pi-forge#41) is a published prerelease, newer
+        # than every v* release and replaced every day.
+        nightly = dict(
+            self.release,
+            id=5,
+            tag_name="nightly",
+            name="pi-forge nightly",
+            prerelease=True,
+            published_at="2027-06-01T00:00:00Z",
+        )
+        self.assertEqual(build.select_release([[nightly, self.release]]), self.release)
+        self.assertEqual(build.select_release([[self.release], [nightly]]), self.release)
+        with self.assertRaisesRegex(ValueError, "No published release"):
+            build.select_release([[nightly]])
+
     def test_build_uses_verified_release_and_stable_manifest_paths(self):
         output = self.build()
 
