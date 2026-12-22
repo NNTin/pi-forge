@@ -1,0 +1,29 @@
+#!/bin/sh
+# A stand-in for ssh in the tests: no network, no Pi.
+#   ssh -G ALIAS   -> the real ssh -G (local only) on the test HOME's config.
+#   ssh -f ... -L 127.0.0.1:PORT:... -- ALIAS
+#                  -> a background process named "ssh <same arguments>" that
+#                     listens on 127.0.0.1:PORT, like a forwarding ssh -f.
+# FAKE_SSH_FAIL=auth makes it fail like a rejected key.
+set -eu
+
+for a in "$@"; do
+	if [ "$a" = -G ]; then
+		exec "${REAL_SSH:-/usr/bin/ssh}" -F "$HOME/.ssh/config" "$@"
+	fi
+done
+
+if [ "${FAKE_SSH_FAIL:-}" = auth ]; then
+	echo "pi@camera: Permission denied (publickey)." >&2
+	exit 255
+fi
+
+port=
+prev=
+for a in "$@"; do
+	[ "$prev" = -L ] && port=$(printf '%s' "$a" | cut -d: -f2)
+	prev=$a
+done
+[ -n "$port" ] || { echo "fake ssh: no -L" >&2; exit 2; }
+[ -n "${FAKE_SSH_LOG:-}" ] && printf '%s\n' "$*" >>"$FAKE_SSH_LOG"
+exec perl "$(dirname "$0")/../fake-tunnel.pl" "$port" "$@"

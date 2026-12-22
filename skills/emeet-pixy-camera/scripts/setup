@@ -1,0 +1,224 @@
+#!/bin/sh
+# setup USER@HOST[:PORT]
+#
+# Add a camera entry "pixy-HOST" to ~/.ssh/config that uses this machine's
+# dedicated key. Replaces an entry this skill wrote earlier; refuses to touch
+# any other entry with the same alias.
+. "$(dirname "$0")/common.sh"
+
+[ $# -eq 1 ] || { say "usage: ${0##*/} USER@HOST[:PORT]" >&2; exit 2; }
+target=$1
+
+case "$target" in
+*@*) ;;
+*) die "expected USER@HOST[:PORT], got: $target" ;;
+esac
+user=${target%%@*}
+rest=${target#*@}
+case "$rest" in
+*\[* | *:*:*) die "IPv6 addresses are not supported; use the Pi's host name" ;;
+*:*) host=${rest%%:*} port=${rest#*:} ;;
+*) host=$rest port=22 ;;
+esac
+
+is_name "$user" || die "not a valid user name: $user"
+is_name "$host" || die "not a valid host name: $host"
+case "$port" in
+'' | *[!0-9]*) die "not a valid port: $port" ;;
+esac
+[ "$port" -ge 1 ] && [ "$port" -le 65535 ] || die "not a valid port: $port"
+port=$((port + 0))
+[ "$user" != pixy ] ||
+	die "pixy is the locked service account of the EMEET images and cannot log in; use the login user chosen in Imager"
+
+alias="pixy-$host"
+
+prune
+ensure_key
+ensure_ssh_dir
+lock_acquire config 60 || die "timed out waiting for another run editing $SSH_CONFIG"
+trap 'lock_release config; rm -f "$SSH_CONFIG.$SKILL_NAME.$$"' EXIT
+trap 'exit 1' INT TERM HUP
+
+# ---- Every file ssh reads for this user: the config and its Includes. ----
+
+# The arguments of the Include lines in FILE, one per line.
+include_args() {
+	awk '
+		{ sub(/^[ \t]+/, "") }
+		/^#/ || $0 == "" { next }
+		{
+			line = $0
+			if (!match(line, /^[Ii][Nn][Cc][Ll][Uu][Dd][Ee]([ \t]*=[ \t]*|[ \t]+)/)) next
+			line = substr(line, RLENGTH + 1)
+			while (line != "") {
+				if (substr(line, 1, 1) == "\"") {
+					line = substr(line, 2); i = index(line, "\"")
+					if (i == 0) { tok = line; line = "" } else { tok = substr(line, 1, i - 1); line = substr(line, i + 1) }
+				} else {
+					match(line, /^[^ \t]+/); tok = substr(line, 1, RLENGTH); line = substr(line, RLENGTH + 1)
+				}
+				if (tok != "") print tok
+				sub(/^[ \t]+/, "", line)
+			}
+		}
+	' "$1"
+}
+
+config_files() {
+	_seen=$(mktemp)
+	_queue="$SSH_CONFIG"
+	_depth=0
+	while [ -n "$_queue" ] && [ "$_depth" -lt 16 ]; do
+		_next=
+		_old_ifs=$IFS
+		IFS='
+'
+		for _f in $_queue; do
+			[ -f "$_f" ] || continue
+			grep -qxF -- "$_f" "$_seen" && continue
+			printf '%s\n' "$_f" >>"$_seen"
+			printf '%s\n' "$_f"
+			for _pat in $(include_args "$_f"); do
+				# A literal leading "~/" in the Include argument.
+				# shellcheck disable=SC2088
+				case "$_pat" in
+				"~/"*) _pat="$HOME/${_pat#\~/}" ;;
+				/*) ;;
+				*) _pat="$HOME/.ssh/$_pat" ;;
+				esac
+				# Glob expansion of the Include pattern, as ssh does.
+				for _m in $_pat; do
+					[ -f "$_m" ] && _next="$_next$_m
+"
+				done
+			done
+		done
+		IFS=$_old_ifs
+		_queue=$_next
+		_depth=$((_depth + 1))
+	done
+	rm -f "$_seen"
+}
+
+# Host lines in FILE naming ALIAS (one of possibly several patterns, compared
+# case-insensitively like ssh). Prints "marked" for a line inside a complete
+# block (begin and end marker) of this skill for ALIAS in ~/.ssh/config,
+# otherwise "unmarked FILE:LINE" and the entry.
+host_matches() { # FILE ISMAIN
+	awk -v alias="$alias" -v b="$MARK_BEGIN" -v e="$MARK_END" -v ismain="$2" -v file="$1" '
+		# An entry ends at the next Host, Match or marker line, or at the end.
+		function endentry() {
+			if (entry == "") return
+			if (cand) pend = pend entry; else printf "%s", entry
+			entry = ""; cand = 0; collecting = 0
+		}
+		# A begin marker without its end marker: what it held is not ours.
+		function unconfirmed() { printf "%s", pend; pend = "" }
+		ismain && index($0, b " ") == 1 {
+			endentry(); unconfirmed()
+			split(substr($0, length(b) + 2), f, " "); open = f[1]; next
+		}
+		ismain && index($0, e " ") == 1 {
+			endentry()
+			split(substr($0, length(e) + 2), f, " ")
+			if (pend != "") { if (open == alias && f[1] == alias) print "marked"; else unconfirmed() }
+			pend = ""; open = ""; next
+		}
+		{
+			line = $0; sub(/^[ \t]+/, "", line)
+			kw = tolower(line); sub(/[ \t=].*/, "", kw)
+			if (kw == "host" || kw == "match") {
+				endentry()
+				if (kw == "host") {
+					pats = substr(line, 5); sub(/^[ \t]*=?[ \t]*/, "", pats); gsub(/"/, "", pats)
+					n = split(pats, p, /[ \t]+/)
+					for (i = 1; i <= n; i++) if (tolower(p[i]) == tolower(alias)) {
+						collecting = 1; cand = (ismain && open == alias)
+						entry = "unmarked " file ":" NR "\n"
+						break
+					}
+				}
+			}
+			if (collecting) entry = entry "    " $0 "\n"
+		}
+		END { endentry(); unconfirmed() }
+	' "$1"
+}
+
+matches=$(
+	config_files | while read -r f; do
+		if [ "$f" = "$SSH_CONFIG" ]; then host_matches "$f" 1; else host_matches "$f" 0; fi
+	done
+)
+
+if printf '%s\n' "$matches" | grep -q '^unmarked '; then
+	say "An entry for $alias already exists and was not written by this skill; it is left unchanged:" >&2
+	printf '%s\n' "$matches" | grep -v '^marked$' | sed 's/^unmarked /  /' >&2
+	die "remove or rename that entry yourself, then run setup again"
+fi
+
+block="$MARK_BEGIN $alias (written by the $SKILL_NAME agent skill; its setup script replaces this entry)
+Host $alias
+  HostName $host
+  User $user
+  Port $port
+  IdentityFile $KEY_CONFIG
+  IdentitiesOnly yes
+  StrictHostKeyChecking accept-new
+$MARK_END $alias"
+
+tmp="$SSH_CONFIG.$SKILL_NAME.$$"
+if is_marked_alias "$alias"; then
+	awk -v alias="$alias" -v b="$MARK_BEGIN" -v e="$MARK_END" -v block="$block" '
+		index($0, b " ") == 1 { split(substr($0, length(b) + 2), f, " "); if (f[1] == alias) { skip = 1; if (!done) print block; done = 1; next } }
+		skip && index($0, e " ") == 1 { split(substr($0, length(e) + 2), f, " "); if (f[1] == alias) { skip = 0; next } }
+		!skip { print }
+	' "$SSH_CONFIG" >"$tmp"
+	# Write through the existing file: keeps its mode, owner and any symlink.
+	cat "$tmp" >"$SSH_CONFIG"
+	rm -f "$tmp"
+	action=Replaced
+else
+	if [ ! -e "$SSH_CONFIG" ]; then
+		: >"$SSH_CONFIG"
+		chmod 600 "$SSH_CONFIG"
+	fi
+	# End a last line without a newline, then leave one blank line.
+	sep=
+	if [ -s "$SSH_CONFIG" ]; then
+		sep='\n'
+		[ "$(tail -c 1 "$SSH_CONFIG" | od -An -c | tr -d ' ')" = '\n' ] || sep='\n\n'
+	fi
+	# shellcheck disable=SC2059 # sep holds only the escape \n
+	printf "$sep%s\n" "$block" >>"$SSH_CONFIG"
+	action=Added
+fi
+
+say "$action the camera entry $alias in $SSH_CONFIG:"
+say ""
+printf '%s\n' "$block" | sed 's/^/    /'
+say ""
+
+# ssh uses the first value it finds; an earlier entry (such as "Host *") wins.
+if resolved=$(ssh -G "$alias" 2>&1); then
+	for kv in "user $user" "hostname $host" "port $port"; do
+		k=${kv%% *}
+		got=$(printf '%s\n' "$resolved" | sed -n "s/^$k //p" | head -n 1)
+		want=${kv#* }
+		# ssh -G prints host names in lower case.
+		if [ "$k" = hostname ]; then
+			got=$(printf '%s' "$got" | tr '[:upper:]' '[:lower:]')
+			want=$(printf '%s' "$want" | tr '[:upper:]' '[:lower:]')
+		fi
+		[ "$got" = "$want" ] ||
+			say "Warning: ssh resolves $k for $alias to \"$got\", not \"$want\": an earlier entry in your ssh configuration takes precedence."
+	done
+else
+	say "Warning: ssh -G $alias failed: $resolved"
+fi
+
+say "Reminder: this machine's public key must be authorized for $user on the Pi before $alias works:"
+cat "$KEY.pub"
+if [ "$port" = 22 ]; then kh=$host; else kh="[$host]:$port"; fi
+say "If the Pi was reflashed and has new host keys, remove the old one first: ssh-keygen -R '$kh'"

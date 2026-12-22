@@ -1,0 +1,33 @@
+#!/bin/sh
+# ssh-info: list the camera entries this skill wrote to ~/.ssh/config, with the
+# values ssh resolves for them (ssh -G) and the URL of any open tunnel.
+. "$(dirname "$0")/common.sh"
+
+[ $# -eq 0 ] || { say "usage: ${0##*/}" >&2; exit 2; }
+prune
+
+aliases=$(marked_aliases)
+if [ -z "$aliases" ]; then
+	say "No camera entries in $SSH_CONFIG. Add one with: setup USER@HOST[:PORT]"
+	exit 0
+fi
+
+printf '%s\n' "$aliases" | while read -r alias; do
+	say "$alias"
+	if ! resolved=$(ssh -G "$alias" 2>&1); then
+		say "  ssh -G failed: $resolved"
+		continue
+	fi
+	for k in user hostname port; do
+		say "  $k: $(printf '%s\n' "$resolved" | sed -n "s/^$k //p" | head -n 1)"
+	done
+	printf '%s\n' "$resolved" | sed -n 's/^identityfile //p' | while read -r f; do
+		# ssh -G may print a literal leading "~/".
+		# shellcheck disable=SC2088
+		case "$f" in "~/"*) f="$HOME/${f#\~/}" ;; esac
+		if [ -f "$f" ]; then state=exists; else state=missing; fi
+		say "  identity file: $f ($state)"
+	done
+	url=$(tunnel_url "$alias")
+	say "  tunnel: ${url:-none}"
+done
