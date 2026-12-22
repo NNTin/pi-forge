@@ -107,7 +107,7 @@ new file mode 100644
 index 0000000..68bf064
 --- /dev/null
 +++ b/stream_stall_test.go
-@@ -0,0 +1,116 @@
+@@ -0,0 +1,118 @@
 +//go:build linux
 +
 +package main
@@ -202,7 +202,9 @@ index 0000000..68bf064
 +		t.Fatalf("half-close: %v", closeErr)
 +	}
 +
-+	giveUp := time.Now().Add(streamWriteTimeout + 15*time.Second)
++	// A literal duration, so that this test also compiles against a release
++	// that fixes the stall in another way.
++	giveUp := time.Now().Add(45 * time.Second)
 +
 +	for _, s := range streams {
 +		for len(s.daemon.streamSema) != 0 {
