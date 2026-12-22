@@ -1,0 +1,72 @@
+{
+  "columns": [
+    {"id": "pi3-nixos", "device": "pi3-64bit", "label": "Pi 3 · NixOS"},
+    {"id": "pi3-raspios", "device": "pi3-64bit", "label": "Pi 3 · Raspberry Pi OS"},
+    {"id": "pi4-nixos", "device": "pi4-64bit", "label": "Pi 4 · NixOS"},
+    {"id": "pi4-raspios", "device": "pi4-64bit", "label": "Pi 4 · Raspberry Pi OS"}
+  ],
+  "groups": [
+    {
+      "variant": "base",
+      "title": "Base",
+      "features": [
+        {
+          "name": "SSH with a public key",
+          "cells": {"pi3-nixos": "✓", "pi3-raspios": "○", "pi4-nixos": "✓", "pi4-raspios": "○"}
+        },
+        {
+          "name": "SSH with a password",
+          "cells": {"pi3-nixos": "–", "pi3-raspios": "○", "pi4-nixos": "–", "pi4-raspios": "○"}
+        },
+        {
+          "name": "Passwordless sudo",
+          "cells": {"pi3-nixos": "○", "pi3-raspios": "○", "pi4-nixos": "○", "pi4-raspios": "○"}
+        },
+        {
+          "name": "<hostname>.local (mDNS)",
+          "cells": {"pi3-nixos": "✓", "pi3-raspios": "✓", "pi4-nixos": "✓", "pi4-raspios": "✓"}
+        },
+        {
+          "name": "LAN-only firewall",
+          "cells": {"pi3-nixos": "✓", "pi3-raspios": "–", "pi4-nixos": "✓", "pi4-raspios": "–"}
+        }
+      ]
+    },
+    {
+      "variant": "ao",
+      "title": "AO host",
+      "images": {
+        "pi3-nixos": "pi-forge-nixos-ao-rpi3.img.xz",
+        "pi3-raspios": "pi-forge-ao.img.xz",
+        "pi4-nixos": "pi-forge-nixos-ao-rpi4.img.xz",
+        "pi4-raspios": "pi-forge-ao.img.xz"
+      },
+      "features": [
+        {
+          "name": "NNTin AO daemon",
+          "cells": {"pi3-nixos": "✓", "pi3-raspios": "✓", "pi4-nixos": "✓", "pi4-raspios": "✓"}
+        }
+      ]
+    },
+    {
+      "variant": "emeet",
+      "title": "EMEET camera",
+      "images": {
+        "pi3-nixos": "pi-forge-nixos-emeet-rpi3.img.xz",
+        "pi3-raspios": "pi-forge-emeet.img.xz",
+        "pi4-nixos": "pi-forge-nixos-emeet-rpi4.img.xz",
+        "pi4-raspios": "pi-forge-emeet.img.xz"
+      },
+      "features": [
+        {
+          "name": "emeet-pixyd",
+          "cells": {"pi3-nixos": "✓", "pi3-raspios": "✓", "pi4-nixos": "✓", "pi4-raspios": "✓"}
+        },
+        {
+          "name": "Camera web page from the LAN (HTTPS, self-signed)",
+          "cells": {"pi3-nixos": "✓", "pi3-raspios": "–", "pi4-nixos": "✓", "pi4-raspios": "–"}
+        }
+      ]
+    }
+  ]
+}

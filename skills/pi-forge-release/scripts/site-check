@@ -10,7 +10,13 @@
 #   - the live combined manifest and the old manifest URL list every pi-forge
 #     image of TAG (names with TAG, URLs under releases/download/TAG/,
 #     passwordless_sudo) and nothing from an older release;
-#   - the home page links to every image of TAG.
+#   - the home page links to every image of TAG;
+#   - the home page shows the feature table that TAG has in site/features.json
+#     (pi-forge#28), row for row: each feature with its group and the symbol
+#     of each cell, in the file's order. No table if TAG has no such file.
+#     This reads TAG from the local checkout. Column headings, the legend and
+#     the hidden texts for screen readers are page text, not in the file, and
+#     are tested with the site (site/test_pages.py), not here.
 # The official Raspberry Pi OS Lite entry is shown for information: it is
 # fetched from upstream at every site build and changes on its own schedule.
 # Exit status: 0 all checks passed, 1 a check failed, 2 usage or lookup error.
@@ -19,9 +25,68 @@ here=$(cd "$(dirname "$0")" && pwd)
 . "$here/common.sh"
 
 [[ $# -eq 1 ]] || die "usage: site-check TAG"
+in_repo
 tag=$1
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+
+# shown_features FILE: the rows of the feature table in the page FILE, as
+# site/src/components/Features.astro renders them: a header cell per group
+# (scope="rowgroup") and per feature (scope="row"), and in each data cell the
+# symbol in an aria-hidden span. Prints one JSON array per feature: group,
+# feature, then its cells.
+shown_features() {
+	python3 - "$1" <<-'EOF'
+	from html.parser import HTMLParser
+	import json
+	import sys
+
+
+	class Table(HTMLParser):
+	    def __init__(self):
+	        super().__init__()
+	        self.group = ""
+	        self.rows = []
+	        self.in_cell = False
+	        self.target = None
+
+	    def handle_starttag(self, tag, attrs):
+	        attrs = dict(attrs)
+	        self.target = None
+	        if tag == "th" and attrs.get("scope") == "rowgroup":
+	            self.group = ""
+	            self.target = "group"
+	        elif tag == "th" and attrs.get("scope") == "row":
+	            self.rows.append([self.group, ""])
+	            self.target = "name"
+	        elif tag == "td" and self.rows:
+	            self.rows[-1].append("")
+	            self.in_cell = True
+	        elif tag == "span" and attrs.get("aria-hidden") == "true" and self.in_cell:
+	            self.target = "cell"
+
+	    def handle_endtag(self, tag):
+	        self.target = None
+	        if tag == "td":
+	            self.in_cell = False
+
+	    def handle_data(self, data):
+	        if self.target == "group":
+	            self.group += data
+	        elif self.target == "name":
+	            self.rows[-1][1] += data
+	        elif self.target == "cell":
+	            self.rows[-1][-1] += data
+
+
+	table = Table()
+	with open(sys.argv[1], encoding="utf-8") as page:
+	    table.feed(page.read())
+	table.close()
+	for row in table.rows:
+	    print(json.dumps(row, ensure_ascii=False, separators=(",", ":")))
+	EOF
+}
 
 runs=$(gh run list -R "$REPO" --workflow images.yml --branch "$tag" -L 10 \
 	--json databaseId,event,status,conclusion,createdAt,updatedAt,url) || die "cannot list image workflow runs"
@@ -124,6 +189,28 @@ if curl -fsSL --retry 2 -o "$tmp/home.html" "$SITE/"; then
 		pass "home page links every image of $tag"
 	else
 		fail "home page lacks $tag links for: ${missing[*]}"
+	fi
+
+	# The rows of the table as the page renders them and as the tag's file
+	# has them: one line each, a JSON array of group, feature and cells.
+	if ! shown=$(shown_features "$tmp/home.html"); then
+		fail "cannot read the feature table of the home page"
+	elif ! git rev-parse -q --verify "refs/tags/$tag^{commit}" >/dev/null; then
+		fail "tag $tag is not in this checkout, so its feature table is unknown (git fetch --tags origin)"
+	elif ! file_at "refs/tags/$tag" "$FEATURES" >"$tmp/features.json" 2>/dev/null; then
+		if [[ -z "$shown" ]]; then
+			pass "home page shows no feature table: $tag has no $FEATURES"
+		else
+			fail "home page shows a feature table, but $tag has no $FEATURES"
+		fi
+	elif ! expected=$(jq -c '.columns as $columns | .groups[] | .title as $group | .features[] |
+		. as $row | [$group, $row.name] + [$columns[] | $row.cells[.id]]' "$tmp/features.json" 2>/dev/null); then
+		fail "cannot read $FEATURES of $tag: not the feature table's JSON"
+	elif [[ "$shown" == "$expected" ]]; then
+		pass "home page shows the feature table of $tag ($(grep -c . <<<"$expected") features)"
+	else
+		fail "home page's feature table is not $FEATURES of $tag (< home page, > $tag):"
+		diff <(printf '%s\n' "$shown") <(printf '%s\n' "$expected") | grep '^[<>]' | sed 's/^/    /' || true
 	fi
 else
 	fail "cannot read $SITE/"

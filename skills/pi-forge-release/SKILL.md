@@ -12,7 +12,9 @@ Imager manifests, `SHA256SUMS` and `AO_REVISION`. Its body is composed from
 `releases/TAG.md` at the tagged commit, which is merged before the tag is
 pushed, followed by `releases/common.md`
 ([pi-forge#27](https://github.com/NNTin/pi-forge/issues/27)). The website then
-publishes the combined Imager manifest.
+publishes the combined Imager manifest and shows the feature table that the
+tagged commit has in `site/features.json`
+([pi-forge#28](https://github.com/NNTin/pi-forge/issues/28)).
 
 The same workflow also keeps a rolling prerelease with the tag `nightly`,
 built daily from the default branch's head
@@ -55,6 +57,12 @@ timestamps use `TZ=Europe/Berlin date -d <UTC time>`).
   composed from `releases/TAG.md` at the tagged commit; a tag without that file
   fails before any image is built and gets no release. The notes are not edited
   after publishing, except to [correct them](#correcting-the-published-notes).
+- **The feature table is merged before the tag, too.** The website reads
+  `site/features.json` from the release's tag, never from `main`, so the file
+  must describe the images of the release at the commit that is tagged.
+  Whenever a release changes an image's features, the file is updated first, in
+  a pull request of its own (step 2). A tag cannot get it afterwards: a wrong
+  table stays on the website until the next release.
 - **Never** delete or move a `v*` tag or release, never re-run a job, and
   never change the workflows as part of a release. On any failure, stop and
   report (see [Failures](#failures-and-recovery)).
@@ -117,6 +125,32 @@ change. Note which PRs removed assets or images.
 Exit status 3 means no change touched image paths. If, after reading the PRs,
 no change qualifies, stop and report that no release is warranted, with the
 list.
+
+**Then check the feature table.** Compare `site/features.json` at
+`origin/main` with every image change since `PREV_TAG`. The file holds the
+table's columns (board and operating system), one group of rows per variant
+(`base` for every image, then one per website group, with the image of each
+column) and one cell per row and column: `✓` included by default, `○`
+optional, chosen in Raspberry Pi Imager, `–` not available. It needs a change
+when a release:
+
+- adds a feature to an image or removes one: add or remove its row. Rows are
+  only for features that an image ships;
+- changes where or how a feature is available (for example from Imager's
+  choice to always on, or to another operating system): change its cells;
+- adds, removes or renames an image, a variant or a board: change the
+  `images` of its group, or add or remove the group or the column.
+
+Verify every cell you change against the code at `origin/main`, and for
+Raspberry Pi OS against pi-gen at the pinned revision; do not copy it from a
+pull request's description. The table makes no claim about hardware testing.
+If the file needs a change, it is a change of its own: open a pull request
+that changes it, with the source of each changed cell, run
+`python3 -m unittest discover -s site -p 'test_*.py'`, and stop; start again
+from step 1 once it is merged. It goes under **Misc** in the notes. The notes
+pull request (step 5) cannot carry it, because it changes only
+`releases/TAG.md`. If the file is right, say so with your classification in
+step 4.
 
 ### 3. Compare the pins with upstream
 
@@ -238,7 +272,11 @@ started that was not skipped (see
 `workflow_dispatch` image runs and are normal. It then checks that the live
 combined manifest (`https://nntin.xyz/pi-forge/imager/pi-forge-combined.rpi-imager-manifest`),
 the old manifest URL (`.../imager/pi-forge.rpi-imager-manifest`) and the home
-page show every image of `TAG`.
+page show every image of `TAG`, and that the home page shows the feature
+table of `site/features.json` at `TAG` in the local checkout, row for row:
+each feature with its group and the symbol of each cell (no table if `TAG` has
+no such file, as for releases up to v0.3.0). A difference is listed row by
+row.
 
 Pages starts when the image run completes and takes a few minutes. If it
 reports no Pages run, a run that is still queued or in progress, or an old
@@ -382,6 +420,15 @@ run deployed it, the maintainer can start the Pages workflow by hand
   starts one (a push to `main`) that still shows the previous release; that is
   normal and publishes nothing new. Correcting the notes starts no Pages run,
   and none is needed: the site does not use the notes.
+- **The feature table comes from the tag**
+  ([pi-forge#28](https://github.com/NNTin/pi-forge/issues/28)).
+  `site/build.py` reads `site/features.json` at the tag of the release it
+  shows and fails the build if the file does not fit that release: a cell that
+  is missing or not `✓`, `○` or `–`, a published variant without a group, or
+  an image that the release does not publish. A tag without the file gets no
+  table; v0.3.0 has none, so the table first appears with the release after
+  it. A change to the file on `main` shows on the website only with the next
+  release.
 - **The official Raspberry Pi OS Lite entry changes on its own schedule**
   ([pi-forge#25](https://github.com/NNTin/pi-forge/issues/25)). The site fetches
   it from Raspberry Pi at every build (`site/build.py`) and a weekly cron in
@@ -465,7 +512,7 @@ failed, 2 a usage or lookup error.
   `EXPECTED_ASSETS` in `scripts/common.sh`; a pull request that adds or removes
   release assets changes it too.
 - `site-check TAG`: the Pages run that deployed `TAG`, live manifests and the
-  home page.
+  home page with its feature table.
 
 ## Tests
 

@@ -530,6 +530,7 @@ has "ok    combined: 6 pi-forge entries, all v0.3.0 with passwordless_sudo" "sit
 has "ok    old-url: 6 pi-forge entries" "site-check: old manifest URL"
 has "other entry Raspberry Pi OS Lite (64-bit)" "site-check: shows the official Lite entry"
 has "ok    home page links every image of v0.3.0" "site-check: home page"
+has "ok    home page shows no feature table: v0.3.0 has no site/features.json" "site-check: no feature table before pi-forge#28"
 lacks "skipped workflow_run" "site-check: no skipped runs since the build, no note"
 read_only_calls site-check
 
@@ -608,6 +609,84 @@ jq '.[0].updatedAt = "2026-12-22T10:39:30Z"' "$fixtures/api/runs-images.json" >"
 run site-check v0.3.0
 expect_rc 0 "site-check: Pages run starts before the build's last update"
 has "ok    Pages run 51036315994 (workflow_run) deployed since the build started" "site-check: still finds that Pages run"
+
+# The feature table (pi-forge#28): the home page shows what the tag has in
+# site/features.json. The test repository's v0.3.0 has no such file; a copy
+# of the repository tags a commit with this checkout's file.
+new_github
+printf '<table><tr><th scope="row">A feature</th></tr></table>\n' >>"$G/site/index.html"
+run site-check v0.3.0
+expect_rc 1 "site-check: a feature table the tag does not have"
+has "FAIL  home page shows a feature table, but v0.3.0 has no site/features.json" "site-check: reports the stray table"
+
+main_repo=$REPO_DIR
+REPO_DIR=$tmp_root/with-features
+git clone -q "$main_repo" "$REPO_DIR"
+mkdir -p "$REPO_DIR/site"
+cp "$root/site/features.json" "$REPO_DIR/site/"
+git -C "$REPO_DIR" add -A
+git -C "$REPO_DIR" commit -q -m "feat: feature table (#28)"
+git -C "$REPO_DIR" tag -f -a v0.3.0 -m "pi-forge v0.3.0" >/dev/null
+features=$(jq '[.groups[].features[]] | length' "$root/site/features.json")
+# render_features: the table and legend of this checkout's file, in the markup
+# of site/src/components/Features.astro (one line, text escaped).
+render_features() {
+	jq -r '.columns as $columns | "<table><caption>Features</caption><thead><tr><th scope=\"col\">Feature</th>" +
+		([$columns[] | "<th scope=\"col\">\(.label | @html)</th>"] | add) + "</tr></thead>" +
+		([.groups[] | "<tbody><tr><th scope=\"rowgroup\" colspan=\"5\">\(.title | @html)</th></tr>" +
+			([.features[] | . as $row | "<tr><th scope=\"row\">\($row.name | @html)</th>" +
+				([$columns[] | "<td><span aria-hidden=\"true\">\($row.cells[.id])</span><span class=\"visually-hidden\">Meaning</span></td>"] | add) +
+				"</tr>"] | add) + "</tbody>"] | add) +
+		"</table><ul class=\"legend\"><li><span aria-hidden=\"true\">✓</span> Included by default</li></ul>"' \
+		"$root/site/features.json"
+}
+
+new_github
+run site-check v0.3.0
+expect_rc 1 "site-check: home page without the tag's feature table"
+has "FAIL  home page's feature table is not site/features.json of v0.3.0 (< home page, > v0.3.0):" "site-check: reports the missing table"
+has '    > ["Base","SSH with a public key","✓","○","✓","○"]' "site-check: lists the rows the page lacks"
+
+new_github
+render_features >>"$G/site/index.html"
+run site-check v0.3.0
+expect_rc 0 "site-check: home page with the tag's feature table"
+has "ok    home page shows the feature table of v0.3.0 ($features features)" "site-check: compares the features"
+
+# Row for row, not only their number: a cell, a feature's name and its group.
+for change in \
+	's|<th scope="row">LAN-only firewall</th><td><span aria-hidden="true">✓</span>|<th scope="row">LAN-only firewall</th><td><span aria-hidden="true">–</span>|' \
+	's|<th scope="row">Passwordless sudo</th>|<th scope="row">Sudo without a password</th>|' \
+	's|<tbody><tr><th scope="rowgroup" colspan="5">AO host</th></tr>||'; do
+	new_github
+	render_features | sed "$change" >>"$G/site/index.html"
+	run site-check v0.3.0
+	expect_rc 1 "site-check: a table with the tag's number of rows but other content"
+	has "FAIL  home page's feature table is not site/features.json of v0.3.0" "site-check: reports the difference"
+done
+has '    < ["Base","NNTin AO daemon","✓","✓","✓","✓"]' "site-check: shows the row as the page has it"
+has '    > ["AO host","NNTin AO daemon","✓","✓","✓","✓"]' "site-check: shows the row as the tag has it"
+lacks "emeet-pixyd" "site-check: lists only the rows that differ"
+
+# A file at the tag that is not the feature table's JSON.
+for content in 'not JSON' '{"groups": 1}'; do
+	printf '%s\n' "$content" >"$REPO_DIR/site/features.json"
+	git -C "$REPO_DIR" commit -q -a -m "fix: break the feature table"
+	git -C "$REPO_DIR" tag -f -a v0.3.0 -m "pi-forge v0.3.0" >/dev/null
+	new_github
+	render_features >>"$G/site/index.html"
+	run site-check v0.3.0
+	expect_rc 1 "site-check: unreadable site/features.json at the tag"
+	has "FAIL  cannot read site/features.json of v0.3.0: not the feature table's JSON" "site-check: reports the unreadable file"
+	has "1 check(s) failed." "site-check: goes on to its summary"
+	lacks "jq: error" "site-check: no raw jq error"
+done
+
+git -C "$REPO_DIR" tag -d v0.3.0 >/dev/null
+run site-check v0.3.0
+expect_rc 1 "site-check: tag not in the checkout"
+has "FAIL  tag v0.3.0 is not in this checkout, so its feature table is unknown (git fetch --tags origin)" "site-check: suggests fetching the tag"
+REPO_DIR=$main_repo
 
 # ------------------------------------------------------------ documented commands
 # Step 9 and the correction of published notes in SKILL.md, as written, with

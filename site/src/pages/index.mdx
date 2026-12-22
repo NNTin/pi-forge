@@ -5,6 +5,7 @@ description: Raspberry Pi images with NNTin AO or EMEET PIXY camera support.
 ---
 import release from 'virtual:release';
 import CopyUrl from '../components/CopyUrl.astro';
+import Features from '../components/Features.astro';
 import Images from '../components/Images.astro';
 
 # pi-forge
@@ -59,6 +60,17 @@ pi-forge provides Raspberry Pi images with the NNTin AO host or EMEET PIXY camer
 Imager downloads the image for you. For manual downloads, use the links above;
 <a href={release.checksums_url}>SHA-256 checksums</a> cover the pi-forge images.
 Do not use **Use custom** for a downloaded `.img.xz`: that skips the settings screens.
+
+<Features
+  title="Features"
+  caption={`What the ${release.version} images include`}
+  feature="Feature"
+  legend={{
+    '✓': 'Included by default',
+    '○': 'Optional, chosen in Raspberry Pi Imager',
+    '–': 'Not available',
+  }}
+/>
 
 ## Supported models
 

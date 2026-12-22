@@ -1,0 +1,56 @@
+---
+import release from 'virtual:release';
+
+// The feature table of the release, from site/features.json at its tag; a
+// release from before that file shows nothing. `legend` maps each symbol a
+// cell may hold to its meaning, in the order to explain them.
+const { title, caption, feature, legend } = Astro.props;
+const { features } = release;
+const cells = (features?.groups ?? []).flatMap((group) =>
+  group.features.flatMap((row) => Object.values(row.cells)));
+const unexplained = [...new Set(cells)].filter((symbol) => !(symbol in legend));
+
+if (unexplained.length) {
+  throw new Error(`No meaning for cell: ${unexplained.join(', ')}`);
+}
+---
+{features && (
+  <section>
+    <h2>{title}</h2>
+    {/* Scrolls sideways on a narrow screen, by touch or keyboard. */}
+    <div class="features" role="region" aria-labelledby="features-caption" tabindex="0">
+      <table>
+        <caption id="features-caption">{caption}</caption>
+        <thead>
+          <tr>
+            <th scope="col">{feature}</th>
+            {features.columns.map((column) => <th scope="col">{column.label}</th>)}
+          </tr>
+        </thead>
+        {features.groups.map((group) => (
+          <tbody>
+            <tr>
+              <th scope="rowgroup" colspan={features.columns.length + 1}>{group.title}</th>
+            </tr>
+            {group.features.map((row) => (
+              <tr>
+                <th scope="row">{row.name}</th>
+                {features.columns.map((column) => (
+                  <td>
+                    <span aria-hidden="true">{row.cells[column.id]}</span>
+                    <span class="visually-hidden">{legend[row.cells[column.id]]}</span>
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        ))}
+      </table>
+    </div>
+    <ul class="legend">
+      {Object.entries(legend).map(([symbol, meaning]) => (
+        <li><span aria-hidden="true">{symbol}</span> {meaning}</li>
+      ))}
+    </ul>
+  </section>
+)}

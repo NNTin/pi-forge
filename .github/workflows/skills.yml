@@ -2,8 +2,8 @@ name: Test agent skills
 
 # Every pull request and every push to main, without a path filter: the skill
 # tests also read files outside skills/ (image/release-notes.py, releases/,
-# .github/workflows/images.yml, image/emeet-pixyd.pin, nixos/flake.nix), and
-# they take seconds.
+# site/features.json, .github/workflows/images.yml, image/emeet-pixyd.pin,
+# nixos/flake.nix), and they take seconds.
 on:
   pull_request:
   push:

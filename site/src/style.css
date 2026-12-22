@@ -27,3 +27,16 @@ pre { padding: 14px; border: 1px solid #d1ded0; border-radius: 6px; background: 
 .copy [role="status"] { font-size: .9rem; }
 .images { padding: 0; list-style: none; }
 .images li { padding: 10px 14px; border: 1px solid #dbe5d9; border-radius: 6px; background: #fff; }
+/* Read by screen readers only. */
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+/* Positioned, so that the hidden texts scroll with the table. */
+.features { position: relative; overflow-x: auto; margin: 16px 0; border: 1px solid #dbe5d9; border-radius: 6px; background: #fff; }
+.features table { width: 100%; border-collapse: collapse; overflow-wrap: normal; }
+.features caption { padding: 10px 14px; text-align: left; font-weight: 700; }
+.features th, .features td { padding: 8px 12px; border-top: 1px solid #dbe5d9; text-align: center; }
+.features thead th { font-size: .9rem; vertical-align: bottom; }
+.features th:first-child { min-width: 11rem; text-align: left; }
+.features th[scope="row"] { font-weight: 400; }
+.features th[scope="rowgroup"] { background: #eef3ea; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 20px; padding: 0; list-style: none; font-size: .9rem; }
+.legend li { margin: 0; }
