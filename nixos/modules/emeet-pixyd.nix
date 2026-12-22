@@ -51,6 +51,10 @@ in
     systemd.user.services.emeet-pixyd = {
       wantedBy = lib.mkForce [ "default.target" ];
       partOf = lib.mkForce [ ];
+      # User units are global: without this, every other account with a user
+      # manager (such as an SSH login) starts a daemon of its own, which cannot
+      # take the service account's control socket and restarts in a loop.
+      unitConfig.ConditionUser = cfg.user;
     };
 
     # The daemon binds 127.0.0.1 only and has no authentication. nginx makes it
