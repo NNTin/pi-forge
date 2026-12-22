@@ -55,8 +55,8 @@ if [[ -n "$since" ]]; then
 	# The API cannot tie a workflow_run run to the run that triggered it (its
 	# head_sha is main's head at that moment), so the deploy is the first
 	# workflow_run or release run since the build started that was not
-	# skipped. Pull request and manual image runs produce skipped Pages runs,
-	# which do not count.
+	# skipped. Pull request, manual and nightly image runs produce skipped Pages
+	# runs, which do not count.
 	recent=$(jq -c --arg s "$since" '[.[] | select(.createdAt >= $s)] | sort_by(.createdAt)' <<<"$pages")
 	deploy=$(jq -r '[.[] | select((.event == "workflow_run" or .event == "release") and .conclusion != "skipped")] |
 		first // empty | [.databaseId, .event, .status, (.conclusion // "")] | @tsv' <<<"$recent")
@@ -72,7 +72,7 @@ if [[ -n "$since" ]]; then
 	fi
 	skipped=$(jq '[.[] | select(.event == "workflow_run" and .conclusion == "skipped")] | length' <<<"$recent")
 	if [[ $skipped -gt 0 ]]; then
-		note "$skipped skipped workflow_run Pages run(s) since the build started: pull request or manual image builds, which is normal (pi-forge#25)"
+		note "$skipped skipped workflow_run Pages run(s) since the build started: pull request, manual or nightly image builds, which is normal (pi-forge#25)"
 	fi
 	printf '\n'
 fi

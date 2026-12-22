@@ -171,6 +171,52 @@ class ManifestTest(unittest.TestCase):
                 [["pi3-64bit"], ["pi4-64bit"]],
             )
 
+    def test_nightly_manifests_download_from_the_nightly_release(self):
+        # The rolling prerelease (pi-forge#41) has the tag nightly.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            names = [
+                "pi-forge-ao.img.xz", "pi-forge-emeet.img.xz",
+                "pi-forge-nixos-ao-rpi3.img.xz", "pi-forge-nixos-emeet-rpi4.img.xz",
+            ]
+            for filename in names:
+                (root / filename).write_bytes(lzma.compress(filename.encode()))
+            for option, manifest_name, count in (
+                ([], "pi-forge.rpi-imager-manifest", 2),
+                (["--nixos"], "pi-forge-nixos.rpi-imager-manifest", 2),
+            ):
+                with self.subTest(manifest=manifest_name):
+                    subprocess.run(
+                        [sys.executable, str(SCRIPT), *option, directory, "NNTin/pi-forge", "nightly"],
+                        check=True,
+                    )
+                    entries = json.loads((root / manifest_name).read_text())["os_list"]
+                    self.assertEqual(len(entries), count)
+                    for entry in entries:
+                        filename = entry["url"].rsplit("/", 1)[1]
+                        self.assertEqual(
+                            entry["url"],
+                            f"https://github.com/NNTin/pi-forge/releases/download/nightly/{filename}",
+                        )
+                        self.assertTrue(entry["name"].endswith(" nightly"), entry["name"])
+                        self.assertEqual(
+                            entry["image_download_sha256"],
+                            hashlib.sha256((root / filename).read_bytes()).hexdigest(),
+                        )
+
+    def test_other_tags_are_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "pi-forge-ao.img.xz").write_bytes(lzma.compress(b"ao"))
+            for tag in ("nightly-2026", "latest", "main"):
+                with self.subTest(tag=tag):
+                    result = subprocess.run(
+                        [sys.executable, str(SCRIPT), directory, "NNTin/pi-forge", tag],
+                        capture_output=True, text=True,
+                    )
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn("tag must be a version tag or nightly", result.stderr)
+                    self.assertFalse((Path(directory) / "pi-forge.rpi-imager-manifest").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,8 +12,10 @@ on:
   release:
     types: [published]
   # Deploys after a successful image run for a tag push, which publishes the
-  # release. Runs for pull requests and workflow_dispatch are skipped (see
-  # `build`); such skipped Pages runs are normal.
+  # release. Runs for pull requests, workflow_dispatch and the schedule are
+  # skipped (see `build`); such skipped Pages runs are normal. The nightly
+  # prerelease (pi-forge#41) comes from those last two, so it never deploys,
+  # and site/build.py only reads v* releases.
   workflow_run:
     workflows: [Build Raspberry Pi images]
     types: [completed]
@@ -40,8 +42,9 @@ concurrency:
 jobs:
   # Runs third-party npm packages, so it has no publishing rights.
   build:
-    # Image builds matter only for tags: only a tag push publishes a release,
-    # and releases created with GITHUB_TOKEN do not start the release event.
+    # Image builds matter only for tags: only a tag push publishes a
+    # versioned release, and releases created with GITHUB_TOKEN, the nightly
+    # included, do not start the release event.
     if: >-
       github.event_name != 'workflow_run' ||
       (github.event.workflow_run.conclusion == 'success' &&

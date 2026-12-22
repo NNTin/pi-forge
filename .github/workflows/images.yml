@@ -5,6 +5,9 @@ on:
   push:
     tags:
       - 'v*'
+  # The rolling nightly prerelease of the default branch's head (pi-forge#41).
+  schedule:
+    - cron: '41 2 * * *'
   workflow_dispatch:
     inputs:
       image_family:
@@ -15,17 +18,111 @@ on:
           - nixos
           - both
         default: raspberry-pi-os
+      nightly:
+        description: >-
+          Build every image as the nightly prerelease, whatever the image
+          family. Only a run on the default branch publishes it.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+# Nightly runs of one branch run one at a time: a new one waits until the
+# running one has finished (and replaces any run already waiting), so two
+# runs never publish the nightly at once and each one sees the nightly its
+# predecessor published. Every other run has a group of its own.
+concurrency:
+  group: >-
+    ${{ (github.event_name == 'schedule' || inputs.nightly)
+    && format('images-nightly-{0}', github.ref)
+    || format('images-{0}', github.run_id) }}
+  cancel-in-progress: false
+
 jobs:
+  # Decides what the run builds and publishes. Every other job waits for it.
+  #   kind     tag: a vX.Y.Z tag push, which publishes the release TAG;
+  #            nightly: a scheduled run or a dispatch with `nightly`, which
+  #            builds every image and, on the default branch only, replaces
+  #            the nightly prerelease;
+  #            test: any other run, which publishes nothing.
+  #   tag      the release tag: vX.Y.Z, nightly, or v0.0.0-test for the
+  #            manifests of a test run.
+  #   commit   the commit every job checks out (github.sha): for a nightly
+  #            run on the default branch, its head when the run started.
+  #   publish  true when the run publishes (`release`).
+  #   build    false when the published nightly is already of this commit:
+  #            the run then ends successfully without building.
+  source:
+    name: Select what this run builds and publishes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      kind: ${{ steps.select.outputs.kind }}
+      tag: ${{ steps.select.outputs.tag }}
+      commit: ${{ steps.select.outputs.commit }}
+      branch: ${{ steps.select.outputs.branch }}
+      date: ${{ steps.select.outputs.date }}
+      publish: ${{ steps.select.outputs.publish }}
+      build: ${{ steps.select.outputs.build }}
+    steps:
+      - name: Select what this run builds and publishes
+        id: select
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT: ${{ github.event_name }}
+          NIGHTLY: ${{ inputs.nightly }}
+          REF: ${{ github.ref }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          kind=test tag=v0.0.0-test branch="" publish=false build=true
+          if [[ $EVENT == push && $REF == refs/tags/v* ]]; then
+            kind=tag tag=${REF#refs/tags/} publish=true
+          elif [[ $EVENT == schedule || ($EVENT == workflow_dispatch && $NIGHTLY == true) ]]; then
+            kind=nightly tag=nightly
+            # The default branch, resolved now rather than named here.
+            branch=$(gh api "repos/$GITHUB_REPOSITORY" --jq .default_branch)
+            if [[ $REF == "refs/heads/$branch" ]]; then
+              publish=true
+              # The commit of the published nightly: its tag's, provided a
+              # published (not draft) release has that tag. Both lists are
+              # empty, not 404, when there is none.
+              published=""
+              release=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+                --jq '.[] | select(.tag_name == "nightly" and (.draft | not)) | .id')
+              if [[ -n $release ]]; then
+                published=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/nightly" \
+                  --jq '.[] | select(.ref == "refs/tags/nightly" and .object.type == "commit") | .object.sha')
+              fi
+              if [[ $published == "$COMMIT" ]]; then
+                build=false
+                echo "::notice::The nightly prerelease is already of $COMMIT; nothing to build."
+              fi
+            else
+              echo "::notice::Only a run on $branch publishes the nightly; this run on $REF builds without publishing."
+            fi
+          fi
+          {
+            echo "kind=$kind"
+            echo "tag=$tag"
+            echo "commit=$COMMIT"
+            echo "branch=$branch"
+            echo "date=$(date -u +%F)"
+            echo "publish=$publish"
+            echo "build=$build"
+          } >>"$GITHUB_OUTPUT"
+          echo "kind=$kind tag=$tag commit=$COMMIT publish=$publish build=$build"
+
   # Every build starts after this job, so a tag without its release notes
   # fails in seconds instead of after the image builds (pi-forge#27). For a
   # tag push it checks releases/<tag>.md at the tagged commit; for every
-  # other run, all notes files.
+  # other run, nightly runs included, all notes files. The nightly has no
+  # notes file (pi-forge#41).
   release-notes:
     name: Check the release notes
+    needs: source
+    if: needs.source.outputs.build == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -34,7 +131,7 @@ jobs:
       - name: Check the release notes
         env:
           # The tag of a push that publishes a release (see `release`).
-          TAG: ${{ github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name || '' }}
+          TAG: ${{ needs.source.outputs.kind == 'tag' && needs.source.outputs.tag || '' }}
         run: |
           set -euo pipefail
           if [[ -n "$TAG" ]]; then
@@ -104,8 +201,8 @@ jobs:
 
   images:
     name: Build and verify Raspberry Pi OS images
-    if: github.event_name != 'workflow_dispatch' || inputs.image_family != 'nixos'
-    needs: ao
+    if: inputs.nightly || github.event_name != 'workflow_dispatch' || inputs.image_family != 'nixos'
+    needs: [source, ao]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 180
     steps:
@@ -159,7 +256,7 @@ jobs:
 
       - name: Verify images and generate checksums
         env:
-          MANIFEST_TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'v0.0.0-test' }}
+          MANIFEST_TAG: ${{ needs.source.outputs.tag }}
         run: |
           set -euo pipefail
           mkdir release
@@ -184,7 +281,7 @@ jobs:
 
   nixos-check:
     name: Test first boot and evaluate every NixOS image
-    if: github.event_name != 'workflow_dispatch' || inputs.image_family != 'raspberry-pi-os'
+    if: inputs.nightly || github.event_name != 'workflow_dispatch' || inputs.image_family != 'raspberry-pi-os'
     needs: release-notes
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -233,7 +330,9 @@ jobs:
 
   nixos-plan:
     name: Select NixOS images
-    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.image_family != 'raspberry-pi-os')
+    if: >-
+      github.event_name == 'push' || github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && (inputs.nightly || inputs.image_family != 'raspberry-pi-os'))
     needs: release-notes
     runs-on: ubuntu-24.04
     outputs:
@@ -309,10 +408,13 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # Publishes the release of a tag push, or replaces the nightly prerelease
+  # on the default branch. It runs only when every build succeeded, so a
+  # failed run publishes nothing and leaves the previous nightly in place.
   release:
     name: Publish Raspberry Pi OS and NixOS prerelease
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [release-notes, images, nixos-image]
+    if: needs.source.outputs.publish == 'true'
+    needs: [source, release-notes, images, nixos-image]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -321,6 +423,11 @@ jobs:
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v7
+        with:
+          # The nightly notes list the commits since the newest vX.Y.Z
+          # release, so its run needs the history and the tags.
+          # A string: the number 0 is falsy and would always give 1.
+          fetch-depth: ${{ needs.source.outputs.kind == 'nightly' && '0' || '1' }}
 
       - name: Free disk space for release assets
         run: |
@@ -340,7 +447,7 @@ jobs:
 
       - name: Verify and assemble release assets
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.source.outputs.tag }}
         run: |
           set -euo pipefail
           # Every downloaded file must match the line its build job wrote
@@ -354,18 +461,20 @@ jobs:
           (cd release && sha256sum -c SHA256SUMS)
 
       - name: Compose the release notes
+        if: needs.source.outputs.kind == 'tag'
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.source.outputs.tag }}
         run: |
           set -euo pipefail
           # releases/<tag>.md followed by releases/common.md (pi-forge#27).
           python3 image/release-notes.py compose releases "$GITHUB_REPOSITORY" "$TAG" "$(git rev-parse HEAD)" release-notes.md
 
       - name: Publish verified assets
+        if: needs.source.outputs.kind == 'tag'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.source.outputs.tag }}
         run: |
           set -euo pipefail
           # A draft left by an earlier attempt is completed; a published
@@ -378,3 +487,60 @@ jobs:
               --title "pi-forge $TAG" --notes-file release-notes.md
           fi
           gh release edit "$TAG" --draft=false --notes-file release-notes.md
+
+      - name: Compose the nightly release notes
+        if: needs.source.outputs.kind == 'nightly'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COMMIT: ${{ needs.source.outputs.commit }}
+          BRANCH: ${{ needs.source.outputs.branch }}
+          DATE: ${{ needs.source.outputs.date }}
+        run: |
+          set -euo pipefail
+          # The newest published v* release, chosen as site/build.py chooses
+          # the release of the website: the latest published_at.
+          since=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select((.draft | not) and .published_at != null and (.tag_name | startswith("v"))) | [.published_at, .tag_name] | @tsv' |
+            sort | tail -n 1 | cut -f 2)
+          since_args=()
+          if [[ -n $since ]]; then
+            git log --format='%H %s' "refs/tags/$since..$COMMIT" >nightly-commits.txt
+            since_args=(--since "$since" --log nightly-commits.txt)
+          fi
+          # No releases/nightly.md: the notes name the commit, the date and
+          # the commits since $since, followed by releases/common.md.
+          python3 image/release-notes.py nightly releases release-notes.md \
+            --repo "$GITHUB_REPOSITORY" --branch "$BRANCH" --commit "$COMMIT" --date "$DATE" "${since_args[@]}"
+
+      - name: Replace the nightly prerelease
+        if: needs.source.outputs.kind == 'nightly'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          COMMIT: ${{ needs.source.outputs.commit }}
+        run: |
+          set -euo pipefail
+          releases="repos/$GITHUB_REPOSITORY/releases"
+          # delete_releases JQ_FILTER: delete every release, drafts included,
+          # whose tag_name the filter selects.
+          delete_releases() {
+            local ids id
+            ids=$(gh api --paginate "$releases?per_page=100" --jq ".[] | select($1) | .id")
+            for id in $ids; do
+              gh api --method DELETE "$releases/$id"
+            done
+          }
+          # Upload every asset to a draft first: until it is complete, the
+          # previous nightly stays as it is. A draft has no tag yet. Drafts
+          # left by an earlier attempt are removed first.
+          draft="nightly-draft-$GITHUB_RUN_ID"
+          delete_releases '.draft and (.tag_name | startswith("nightly-draft-"))'
+          gh release create "$draft" release/* --draft --prerelease --target "$COMMIT" \
+            --title "pi-forge nightly" --notes-file release-notes.md
+          # Then replace the previous nightly: its release, then its tag.
+          delete_releases '.tag_name == "nightly"'
+          if [[ -n $(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/nightly" --jq '.[] | select(.ref == "refs/tags/nightly") | .ref') ]]; then
+            gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/nightly"
+          fi
+          # Publishing creates the tag nightly at $COMMIT. Never Latest.
+          gh release edit "$draft" --tag nightly --target "$COMMIT" --draft=false --prerelease --latest=false

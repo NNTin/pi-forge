@@ -83,8 +83,8 @@ deploys the site on pushes to `main`, by hand and weekly. A release deploys
 when its image workflow run for the tag push succeeds (`workflow_run`); the
 workflow publishes with `GITHUB_TOKEN`, which starts no `release` event. A
 release published by hand with a personal token deploys through
-`release: published`. Pages runs for pull request or manual image runs are
-skipped. The Raspberry Pi OS Lite entry is Raspberry Pi's official one, fetched
+`release: published`. Pages runs for pull request, manual or nightly image
+runs are skipped, and the site never shows the [nightly](#nightly-prerelease). The Raspberry Pi OS Lite entry is Raspberry Pi's official one, fetched
 at every build, so it changes on Raspberry Pi's schedule, not with pi-forge
 releases; the weekly run keeps it current.
 
@@ -105,6 +105,32 @@ in `image/emeet-pixyd.pin`; its version must match `nixos/flake.nix`.
 
 The GitHub release includes exact source revisions. Verify the SHA-256 checksum
 before flashing. Each compressed image must be smaller than 2 GiB.
+
+### Nightly prerelease
+
+The same workflow also publishes a rolling prerelease with the tag `nightly`,
+titled **pi-forge nightly**
+([pi-forge#41](https://github.com/NNTin/pi-forge/issues/41)). It is built every
+day from the head of the repository's default branch (looked up at run time,
+currently `main`), not from a release tag. It contains the same images and assets as a
+tagged release, built by the same jobs from the same pins and AO bundle:
+`SHA256SUMS`, `AO_REVISION` and both Imager manifests, whose download URLs are
+under `releases/download/nightly/`. Its notes name the source commit and the
+build date and list the commits since the newest `v*` release; there is no
+`releases/nightly.md`.
+
+The nightly is untested and unversioned. Only the newest one exists: each new
+nightly deletes the previous release and its tag and publishes them again, but
+only once every image has built and been verified, and after the new assets are
+uploaded. A failed run leaves the previous nightly in place. A run whose commit
+the published nightly already has ends without building. Nightly runs queue one
+behind another, so two never publish at once. The nightly is never marked
+Latest, and neither the website nor the Imager repository offers it; use a `v*`
+release unless you want to try the newest changes.
+
+To start one by hand, run the workflow with **nightly** ticked. Only a run on
+the default branch publishes; on any other branch it builds every image and
+publishes nothing, which tests the build.
 
 ## AO usage
 

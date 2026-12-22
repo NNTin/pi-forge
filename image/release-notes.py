@@ -30,6 +30,14 @@ commit, and then nothing is added.
       Check common.md and the notes of TAG, released from COMMIT of REPO.
   compose DIR REPO TAG COMMIT OUT
       Check as above and write the release body to OUT.
+  nightly DIR OUT --repo REPO --branch BRANCH --commit COMMIT --date DATE
+          [--since TAG --log LOG]
+      Write the body of the rolling nightly prerelease (pi-forge#41) to OUT.
+      It has no notes file: it names COMMIT, the head of BRANCH, and the
+      build DATE (YYYY-MM-DD), says that the build is untested and
+      unversioned, and lists the commits since TAG, the newest vX.Y.Z
+      release. LOG holds those commits, newest first, one per line as
+      `git log --format='%H %s'` writes them. common.md follows.
 """
 import argparse
 from pathlib import Path
@@ -45,6 +53,10 @@ FENCE = re.compile(r"\s{0,3}(```|~~~)")
 ITEM = re.compile(r"- \S")
 REQUIRED = ("Image changes", "Pinned revisions")
 PINS = "Pinned revisions"
+DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*")
+LOG_LINE = re.compile(r"([0-9a-f]{40}) (.*)")
+NIGHTLY = "nightly"
 RELEASE_COMMIT = re.compile(
     r"- Release commit \[`([0-9a-f]{7,40})`\]"
     r"\(https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/commit/([0-9a-f]{40})\)"
@@ -177,6 +189,72 @@ def compose(directory, repo, tag, commit):
     return notes.rstrip("\n") + "\n\n" + common.rstrip("\n") + "\n"
 
 
+def commit_link(repo, commit):
+    return f"[`{commit[:7]}`](https://github.com/{repo}/commit/{commit})"
+
+
+def read_log(path):
+    """Return the (commit, subject) pairs of a `git log --format='%H %s'` file."""
+    entries = []
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        match = LOG_LINE.fullmatch(line)
+        if not match:
+            raise NotesError(f"{path}:{number}: not '<full commit SHA> <subject>': {line!r}")
+        entries.append((match[1], match[2].strip()))
+    return entries
+
+
+def nightly(directory, repo, branch, commit, date, since=None, log=()):
+    """Return the release body of the nightly prerelease of COMMIT.
+
+    LOG holds the (commit, subject) pairs since SINCE, the newest vX.Y.Z
+    release; without SINCE there is none yet and LOG must be empty.
+    """
+    if not REPO.fullmatch(repo):
+        raise NotesError(f"{repo!r} is not OWNER/REPO")
+    if not BRANCH.fullmatch(branch):
+        raise NotesError(f"{branch!r} is not a branch name")
+    if not COMMIT.fullmatch(commit):
+        raise NotesError(f"{commit!r} is not a full commit SHA")
+    if not DATE.fullmatch(date):
+        raise NotesError(f"{date!r} is not a date YYYY-MM-DD")
+    if since is not None and not TAG.fullmatch(since):
+        raise NotesError(f"{since!r} is not a release tag vX.Y.Z")
+    if since is None and log:
+        raise NotesError("commits are listed only since a vX.Y.Z release")
+    common, reserved = load_common(directory)
+    build = "Nightly build"
+    changes = f"Changes since {since}" if since else "Changes"
+    for name in (build, changes):
+        if name in reserved:
+            raise NotesError(f"the nightly section {name!r} is also a section of {COMMON}")
+    lines = [
+        f"## {build}",
+        "",
+        f"An automatic build of {commit_link(repo, commit)}, the head of `{branch}`, "
+        f"built on {date}. It is untested and unversioned: the workflow checked "
+        f"the images as it does for a release, but no one has tested them, and "
+        f"it is not a pi-forge release. The next nightly build replaces it, "
+        f"assets and tag included. For a versioned release, use the newest "
+        f"vX.Y.Z release.",
+        "",
+        f"## {changes}",
+        "",
+    ]
+    if since is None:
+        lines.append("There is no vX.Y.Z release yet.")
+    else:
+        lines.append(
+            f"Commits after [{since}](https://github.com/{repo}/releases/tag/{since}), "
+            f"newest first ([compare](https://github.com/{repo}/compare/{since}...{commit})):"
+        )
+        lines.append("")
+        lines.extend(f"- {commit_link(repo, sha)} {subject}".rstrip() for sha, subject in log)
+        if not log:
+            lines.append(f"- None: this build is the commit of {since}.")
+    return "\n".join(lines) + "\n\n" + common.rstrip("\n") + "\n"
+
+
 def check_all(directory):
     """Check common.md and every notes file; return the tags checked."""
     _, reserved = load_common(directory)
@@ -203,11 +281,24 @@ def main(argv=None):
     write.add_argument("tag")
     write.add_argument("commit")
     write.add_argument("out", type=Path)
+    rolling = commands.add_parser(NIGHTLY)
+    rolling.add_argument("directory", type=Path)
+    rolling.add_argument("out", type=Path)
+    for option in ("repo", "branch", "commit", "date"):
+        rolling.add_argument(f"--{option}", required=True)
+    rolling.add_argument("--since", help="the newest vX.Y.Z release, if there is one")
+    rolling.add_argument("--log", type=Path, help="the commits since --since, as git log --format='%%H %%s'")
     args = parser.parse_args(argv)
+    if args.command == NIGHTLY and (args.since is None) != (args.log is None):
+        parser.error("nightly takes --since and --log together")
     if args.command == "check" and len(args.release) not in (0, 3):
         parser.error("check takes DIR, or DIR REPO TAG COMMIT")
     try:
-        if args.command == "compose":
+        if args.command == NIGHTLY:
+            log = read_log(args.log) if args.log else ()
+            body = nightly(args.directory, args.repo, args.branch, args.commit, args.date, args.since, log)
+            args.out.write_text(body, encoding="utf-8")
+        elif args.command == "compose":
             args.out.write_text(compose(args.directory, args.repo, args.tag, args.commit), encoding="utf-8")
         elif args.release:
             repo, tag, commit = args.release
