@@ -1,5 +1,8 @@
-# The emeet-pixyd release in the pi-forge EMEET image. The version must equal
-# the one in nixos/flake.nix; take the SHA-256 of the ARM64 archive from that
-# release's checksums.txt.
+# The emeet-pixyd in both EMEET images: upstream's release plus
+# nixos/patches/emeet-pixyd-stream-write-deadline.patch. version must equal the
+# tag in nixos/flake.nix, commit the revision in nixos/flake.lock. Raspberry Pi
+# OS builds it with image/build-emeet-pixyd.sh and this Go version.
 version=v0.7.0
-sha256=df582d5b495326f2caea0870bcd4635587435c4f135c0492d92bad9071e4061d
+commit=c7a5baea3f035e975524121ad4d58af29c51ad7a
+go=1.27.5
+patched_version=v0.7.0+pi-forge.1

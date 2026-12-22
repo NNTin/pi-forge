@@ -68,6 +68,10 @@
     owners = pi.succeed("ps -C emeet-pixyd -o user=").split()
     assert owners == ["pixy"], owners
 
+    # It is pi-forge's patched build.
+    status = pi.succeed("curl -sS -m 10 http://127.0.0.1:8090/api/status")
+    assert "+pi-forge." in status, status
+
     # It is what answers on the port. Without a camera the stream says why.
     pi.succeed(journal("pixy") + " | grep -F 'EMEET PIXY daemon started'")
     response = pi.succeed("curl -sS -i -m 10 http://127.0.0.1:8090/api/stream")

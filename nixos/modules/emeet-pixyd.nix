@@ -18,7 +18,10 @@ in
   config = {
     hardware.emeet-pixy = {
       enable = true;
-      package = emeet-pixyd.packages.${pkgs.stdenv.hostPlatform.system}.emeet-pixyd;
+      package = import ../packages/emeet-pixyd.nix {
+        inherit emeet-pixyd;
+        inherit (pkgs.stdenv.hostPlatform) system;
+      };
       user = "pixy";
       # No call software runs on the Pi, so call detection has nothing to see:
       # the camera is controlled through the API and keeps its mode.

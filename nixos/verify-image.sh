@@ -60,6 +60,12 @@ credential="$(find "$root" -xdev \( -name 'ssh_host_*_key*' -o -name authorized_
 has_pixyd() { compgen -G "$root/nix/store/*-emeet-pixyd-*" >/dev/null; }
 if [[ "$variant" == emeet ]]; then
 	has_pixyd || fail "emeet-pixyd is missing from the emeet image"
+	# shellcheck source=../image/emeet-pixyd.pin
+	. "$script_dir/../image/emeet-pixyd.pin"
+	for path in "$root"/nix/store/*-emeet-pixyd-*; do
+		[[ "$path" == *"-emeet-pixyd-$patched_version" ]] ||
+			fail "not the patched emeet-pixyd $patched_version: ${path#"$root"}"
+	done
 else
 	! has_pixyd || fail "emeet-pixyd is present in the $variant image"
 fi

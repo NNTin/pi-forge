@@ -44,6 +44,7 @@ lacks() { if grep -qF -- "$1" <<<"$out"; then fail "$2: output has: $1"; else ok
 
 REPO_DIR=$tmp_root/repo
 git init -q -b main "$REPO_DIR"
+EMEET_COMMIT=c7a5baea3f035e975524121ad4d58af29c51ad7a
 write_pins() { # AO PIGEN EMEET_PIN_VERSION FLAKE_VERSION
 	mkdir -p "$REPO_DIR/.github/workflows" "$REPO_DIR/image" "$REPO_DIR/nixos"
 	cat >"$REPO_DIR/.github/workflows/images.yml" <<-EOF
@@ -66,7 +67,7 @@ write_pins() { # AO PIGEN EMEET_PIN_VERSION FLAKE_VERSION
 	          ref: $2
 	          path: pi-gen
 	EOF
-	printf '# pin\nversion=%s\nsha256=df582d5b495326f2caea0870bcd4635587435c4f135c0492d92bad9071e4061d\n' "$3" >"$REPO_DIR/image/emeet-pixyd.pin"
+	printf '# pin\nversion=%s\ncommit=%s\npatched_version=%s+pi-forge.1\n' "$3" "$EMEET_COMMIT" "$3" >"$REPO_DIR/image/emeet-pixyd.pin"
 	printf '{\n  inputs = {\n    emeet-pixyd.url = "github:LarsArtmann/emeet-pixyd/%s";\n  };\n}\n' "$4" >"$REPO_DIR/nixos/flake.nix"
 }
 commit_file() { # PATH SUBJECT
@@ -226,6 +227,7 @@ has "NNTin/ao main: ahead, 1 ahead, 0 behind" "pins: NNTin/ao comparison"
 has "d084076 2026-12-21 feat(nntin): run the AO host without a persistent volume" "pins: lists the newer AO commit"
 has "RPi-Distro/pi-gen arm64: identical, 0 ahead, 0 behind" "pins: pi-gen comparison"
 has "ok    image/emeet-pixyd.pin and nixos/flake.nix both use v0.7.0" "pins: emeet pin matches the flake"
+has "emeet-pixyd: v0.7.0 (commit $EMEET_COMMIT), built with a pi-forge patch as v0.7.0+pi-forge.1" "pins: emeet source pin"
 has "latest release: v0.7.0, published 2026-12-14 (the pin)" "pins: emeet latest release"
 read_only_calls pins
 
@@ -234,7 +236,15 @@ jq '.tag_name = "v0.8.0"' "$fixtures/api/emeet-latest.json" >"$G/api/repos_LarsA
 run pins v0.3.0
 expect_rc 0 "pins: newer emeet-pixyd release"
 has "latest release: v0.8.0" "pins: shows the newer release"
-has "A bump changes the version and sha256" "pins: explains a bump"
+has "A bump changes version, commit and patched_version" "pins: explains a bump"
+
+new_github
+printf 'version=v0.7.0\nsha256=df582d5b495326f2caea0870bcd4635587435c4f135c0492d92bad9071e4061d\n' >"$REPO_DIR/image/emeet-pixyd.pin"
+git -C "$REPO_DIR" add -A && git -C "$REPO_DIR" commit -q -m "test: release binary pin"
+run pins HEAD
+expect_rc 0 "pins: older binary pin"
+has "emeet-pixyd: v0.7.0 (sha256 df582d5b" "pins: reads an older binary pin"
+git -C "$REPO_DIR" reset -q --hard "$MAIN"
 
 new_github
 write_pins "$AO_PIN" "$PIGEN_PIN" v0.7.0 v0.6.0

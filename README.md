@@ -99,9 +99,19 @@ configurations, but do not build NixOS SD images or publish. The workflow pins
 pi-gen and the AO source commit. The Raspberry Pi OS build uses the official
 pi-gen ARM64 stages and an ARM64 GitHub-hosted runner.
 The AO bundle contains the fork-built daemon, ACP runtime and tmux. The
-workflow builds it once, for both OS families. The EMEET
-image uses the upstream ARM64 release of emeet-pixyd named, with its SHA-256,
-in `image/emeet-pixyd.pin`; its version must match `nixos/flake.nix`.
+workflow builds it once, for both OS families.
+
+The EMEET images do not run an unmodified upstream release of emeet-pixyd. They
+build the commit pinned in `image/emeet-pixyd.pin` (its version must match
+`nixos/flake.nix`) with
+[`nixos/patches/emeet-pixyd-stream-write-deadline.patch`](nixos/patches/emeet-pixyd-stream-write-deadline.patch),
+and the daemon reports the version with a `+pi-forge.N` suffix. Without the
+patch a viewer that stops reading keeps the only video stream, and every other
+viewer gets a 503 ([#3](https://github.com/NNTin/pi-forge/issues/3)). The patch
+header says when to remove it. The workflow runs the patch's Go regression test
+and fails if the patch no longer applies. emeet-pixyd and the patch are under
+the MIT licence; the Raspberry Pi OS image has upstream's copy in
+`/usr/share/doc/emeet-pixyd/copyright`.
 
 The GitHub release includes exact source revisions. Verify the SHA-256 checksum
 before flashing. Each compressed image must be smaller than 2 GiB.
@@ -133,6 +143,10 @@ only. Enable SSH in Imager, forward the port from your computer and open
 ```sh
 ssh -L 8090:127.0.0.1:8090 user@pi
 ```
+
+The video stream has one viewer at a time, so a second tab gets a 503. A viewer
+that stops reading loses the stream after about 30 seconds; reload its page
+then. In a test, links down to 40 KiB/s, well below the stream's rate, kept it.
 
 On the Pi, `sudo journalctl _SYSTEMD_USER_UNIT=emeet-pixyd.service` shows the
 logs. To use the command line client, point it at the service's socket:

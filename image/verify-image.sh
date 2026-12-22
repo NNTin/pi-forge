@@ -59,7 +59,7 @@ check_emeet() {
 	local path tool group members password home shell reported
 	local binary="$root/usr/bin/emeet-pixyd"
 	local unit=/etc/systemd/user/emeet-pixyd.service
-	local version
+	local patched_version
 	# shellcheck source=emeet-pixyd.pin
 	. "$script_dir/emeet-pixyd.pin"
 
@@ -130,7 +130,8 @@ check_emeet() {
 	echo "ok: systemd-analyze verify --user accepts $unit"
 
 	reported="$(in_image /usr/bin/emeet-pixyd --version)" || fail "emeet-pixyd does not start"
-	[[ "$reported" == "emeet-pixyd $version" ]] || fail "expected emeet-pixyd $version, got: $reported"
+	[[ "$reported" == "emeet-pixyd $patched_version" ]] ||
+		fail "expected emeet-pixyd $patched_version, got: $reported"
 	echo "ok: started in the image: $reported"
 }
 

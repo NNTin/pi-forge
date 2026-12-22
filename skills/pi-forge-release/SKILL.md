@@ -54,7 +54,8 @@ both in one message when you can.
    - pi-gen: `ref:` under `repository: RPi-Distro/pi-gen`, against its `arm64`
      branch;
    - emeet-pixyd: `version` in `image/emeet-pixyd.pin`, which must equal the
-     version in `nixos/flake.nix`, against the latest emeet-pixyd release.
+     version in `nixos/flake.nix`, against the latest emeet-pixyd release. Both
+     EMEET images build that commit with the pi-forge patch in `nixos/patches`.
 
    For v0.3.0, AO `1746bc5` was kept although NNTin/ao `main` was one commit
    ahead. A bump is a change to the images: it goes through its own pull
@@ -226,7 +227,7 @@ nothing to list. Every item links its PR.
 - Release commit [`SHORT`](https://github.com/NNTin/pi-forge/commit/FULL_SHA)
 - NNTin/ao [`SHORT`](https://github.com/NNTin/ao/commit/FULL_SHA)
 - pi-gen [`SHORT`](https://github.com/RPi-Distro/pi-gen/commit/FULL_SHA)
-- emeet-pixyd [`vX.Y.Z`](https://github.com/LarsArtmann/emeet-pixyd/releases/tag/vX.Y.Z)
+- emeet-pixyd [`vX.Y.Z`](https://github.com/LarsArtmann/emeet-pixyd/releases/tag/vX.Y.Z), built as `vX.Y.Z+pi-forge.N` with the [pi-forge patch](https://github.com/NNTin/pi-forge/tree/FULL_SHA/nixos/patches)
 
 ## Misc (no image impact)
 

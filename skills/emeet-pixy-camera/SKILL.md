@@ -6,7 +6,8 @@ description: Connect this Linux development machine over SSH to Raspberry Pis ru
 # EMEET PIXY camera on a pi-forge Pi
 
 The pi-forge EMEET images run [emeet-pixyd](https://github.com/LarsArtmann/emeet-pixyd)
-v0.7.0 as the locked service account `pixy`. The daemon listens on the Pi's
+v0.7.0, with a pi-forge patch in images newer than v0.3.0 (`version` then ends in
+`+pi-forge.N`), as the locked service account `pixy`. The daemon listens on the Pi's
 `127.0.0.1:8090` only and has no authentication. This skill reaches it from this
 machine over SSH with a key of its own.
 
@@ -95,7 +96,8 @@ With `URL` from `tunnel open`:
   `auto`, `audio`, `gesture`, `version`, `degraded` and `reasons`) and
   `curl -s URL/api/health`.
 - Images: `URL/api/snapshot` (one JPEG), `URL/api/stream` (MJPEG stream). The
-  stream answers 503 when no camera is attached.
+  stream answers 503 when no camera is attached, and `stream already in use`
+  while another viewer has it: there is one at a time, so close yours.
 - Actions (POST, no body): `/api/track`, `/api/idle`, `/api/privacy`,
   `/api/toggle-privacy`, `/api/center`, `/api/sync`, `/api/probe`,
   `/api/gesture` and `/api/auto` (toggles), `/api/audio/{nc|live|org}`,

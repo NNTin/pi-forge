@@ -78,10 +78,39 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  emeet-pixyd:
+    name: Test and build the patched emeet-pixyd
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Read the pinned Go version
+        id: pin
+        run: |
+          set -euo pipefail
+          . image/emeet-pixyd.pin
+          echo "go=${go}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ steps.pin.outputs.go }}
+          cache: false
+
+      - name: Apply the patch, run the regression and stream tests, build
+        run: bash image/build-emeet-pixyd.sh emeet-pixyd-out
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: emeet-pixyd
+          path: emeet-pixyd-out/*
+          if-no-files-found: error
+          retention-days: 7
+
   images:
     name: Build and verify Raspberry Pi OS images
     if: github.event_name != 'workflow_dispatch' || inputs.image_family != 'nixos'
-    needs: ao
+    needs: [ao, emeet-pixyd]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 180
     steps:
@@ -102,13 +131,10 @@ jobs:
           name: ao-host
           path: ao-artifact
 
-      - name: Download the pinned emeet-pixyd release
-        run: |
-          set -euo pipefail
-          . image/emeet-pixyd.pin
-          curl -fsSL --retry 3 -o emeet-pixyd.tar.gz \
-            "https://github.com/LarsArtmann/emeet-pixyd/releases/download/${version}/emeet-pixyd_linux_arm64.tar.gz"
-          echo "${sha256}  emeet-pixyd.tar.gz" | sha256sum -c -
+      - uses: actions/download-artifact@v8
+        with:
+          name: emeet-pixyd
+          path: emeet-pixyd-out
 
       - name: Prepare image stages
         run: |
@@ -125,7 +151,7 @@ jobs:
           chmod +x pi-gen/stage-ao/prerun.sh pi-gen/stage-ao/00-ao/01-run.sh
           cp -a image/stage-emeet pi-gen/stage-emeet
           mkdir -p pi-gen/stage-emeet/00-emeet/files
-          tar -xzf emeet-pixyd.tar.gz -C pi-gen/stage-emeet/00-emeet/files emeet-pixyd LICENSE
+          cp emeet-pixyd-out/emeet-pixyd emeet-pixyd-out/LICENSE pi-gen/stage-emeet/00-emeet/files/
           cp image/emeet-pixyd.service image/70-emeet-pixy.rules pi-gen/stage-emeet/00-emeet/files/
           chmod +x pi-gen/stage-emeet/prerun.sh pi-gen/stage-emeet/00-emeet/01-run.sh
 
@@ -343,8 +369,9 @@ jobs:
           set -euo pipefail
           cat > release-notes.md <<'EOF'
           - Raspberry Pi OS Lite 64-bit with NNTin AO.
-          - Raspberry Pi OS Lite 64-bit with emeet-pixyd (pi-forge EMEET). Its
-            camera page listens on the Pi only:
+          - Raspberry Pi OS Lite 64-bit with emeet-pixyd (pi-forge EMEET). Both
+            EMEET images carry a pi-forge patch to emeet-pixyd, see the README.
+            The camera page listens on the Pi only:
             ssh -L 8090:127.0.0.1:8090 user@pi
           - NixOS with NNTin AO for Raspberry Pi 3 Model B v1.2 and Pi 4.
           - NixOS EMEET PIXY images for Raspberry Pi 3 Model B v1.2 and Pi 4.

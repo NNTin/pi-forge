@@ -1,0 +1,226 @@
+pi-forge patch for LarsArtmann/emeet-pixyd (MIT licence, Copyright its authors)
+
+Upstream commit: c7a5baea3f035e975524121ad4d58af29c51ad7a (v0.7.0)
+
+Why: a viewer of /api/stream that stays connected but stops reading (a frozen
+SSH tunnel, a half-closed connection) blocks handleStream in Write for as long
+as the connection lasts. The handler holds the only stream slot, so every later
+request gets 503 stream.in_use until the daemon restarts. The server has no
+WriteTimeout, and the logging middleware's httputil.ResponseRecorder has no
+Unwrap method, so http.ResponseController cannot reach the connection without
+unwrapping it here. See https://github.com/NNTin/pi-forge/issues/3
+
+Remove when: the emeet-pixyd version pinned by pi-forge releases a stalled
+viewer by itself, that is, when stream_stall_test.go passes without the
+stream.go change.
+
+diff --git a/stream.go b/stream.go
+index 7f69886..4242e6c 100644
+--- a/stream.go
++++ b/stream.go
+@@ -16,6 +16,7 @@ import (
+ 	"time"
+ 
+ 	errorfamily "github.com/larsartmann/go-error-family"
++	"github.com/larsartmann/httputil"
+ )
+ 
+ const (
+@@ -23,6 +24,11 @@ const (
+ 	ffmpegShutdownTimeout = 2 * time.Second
+ 	ffmpegKillGrace       = 5 * time.Second
+ 	streamBufSize         = 64 * 1024
++	// streamWriteTimeout is how long one frame may wait for a viewer before the
++	// stream is given up. A blocked Write resumes only once a good part of the
++	// socket's send buffer (several MB) has drained, so a short timeout would
++	// also drop viewers that are merely on a slow link.
++	streamWriteTimeout = 30 * time.Second
+ )
+ 
+ var errJPEGMaxIterations error = errorfamily.NewTransient(
+@@ -252,6 +258,9 @@ func (s *webServer) setupStream(
+ 
+ 	responseWriter.Header().Set("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+ 	responseWriter.Header().Set("Cache-Control", "no-store")
++	// The write deadline writeFrames leaves on the connection must not reach a
++	// later request on it.
++	responseWriter.Header().Set("Connection", "close")
+ 	responseWriter.WriteHeader(http.StatusOK)
+ 	flusher.Flush()
+ 
+@@ -263,6 +272,26 @@ func (s *webServer) setupStream(
+ 	}
+ }
+ 
++// streamController returns the response controller of the connection behind
++// responseWriter. The logging middleware wraps every response in an
++// httputil.ResponseRecorder, which has no Unwrap method, so a controller built
++// on the recorder answers every deadline with http.ErrNotSupported.
++func streamController(responseWriter io.Writer) *http.ResponseController {
++	writer, ok := responseWriter.(http.ResponseWriter)
++	if !ok {
++		return nil
++	}
++
++	for {
++		recorder, wrapped := writer.(*httputil.ResponseRecorder)
++		if !wrapped {
++			return http.NewResponseController(writer)
++		}
++
++		writer = recorder.ResponseWriter
++	}
++}
++
+ func (s *webServer) writeFrames(
+ 	responseWriter io.Writer,
+ 	br *bufio.Reader,
+@@ -271,6 +300,12 @@ func (s *webServer) writeFrames(
+ ) {
+ 	var buf bytes.Buffer
+ 
++	// The server has no WriteTimeout, and canceling the request context does not
++	// end a Write that is blocked on a viewer that stopped reading. Without a
++	// deadline of its own such a viewer keeps the only stream slot for as long
++	// as its connection stays open.
++	controller := streamController(responseWriter)
++
+ 	for {
+ 		select {
+ 		case <-ctx.Done():
+@@ -292,6 +327,13 @@ func (s *webServer) writeFrames(
+ 		s.daemon.lastFrame.Set(frame)
+ 		recordFrame(ctx)
+ 
++		if controller != nil {
++			deadlineErr := controller.SetWriteDeadline(time.Now().Add(streamWriteTimeout))
++			if deadlineErr != nil {
++				slog.Debug("stream write deadline not set", "err", deadlineErr)
++			}
++		}
++
+ 		_, headerErr := fmt.Fprintf(
+ 			responseWriter,
+ 			"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n",
+diff --git a/stream_stall_test.go b/stream_stall_test.go
+new file mode 100644
+index 0000000..68bf064
+--- /dev/null
++++ b/stream_stall_test.go
+@@ -0,0 +1,116 @@
++//go:build linux
++
++package main
++
++import (
++	"bufio"
++	"io"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/LarsArtmann/emeet-pixyd/internal/pixy"
++)
++
++// endlessFFmpegScript emits JPEG frames for as long as it is read, like a
++// camera, so that a viewer's socket buffers fill up.
++const endlessFFmpegScript = `#!/bin/sh
++while :; do
++	printf '\377\330'
++	head -c 60000 /dev/zero
++	printf '\377\331'
++done
++`
++
++// A viewer that stays connected but stops reading must not keep the only
++// stream slot: neither the disabled server WriteTimeout nor the request context
++// can end a Write that is blocked on it. The handler runs behind the daemon's
++// real middleware stack, whose response recorder hides the connection from
++// http.ResponseController.
++func TestHandleStream_StalledViewerReleasesStream(t *testing.T) { //nolint:paralleltest // t.Setenv PATH
++	binDir := t.TempDir()
++
++	writeErr := os.WriteFile(filepath.Join(binDir, ffmpegBin), []byte(endlessFFmpegScript), 0o700)
++	if writeErr != nil {
++		t.Fatalf("write fake ffmpeg: %v", writeErr)
++	}
++
++	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
++
++	// Both kinds of viewer stall at the same time, each on its own daemon.
++	type stream struct {
++		name   string
++		daemon *Daemon
++		url    string
++		conn   *net.TCPConn
++	}
++
++	var streams []stream
++
++	for _, name := range []string{"connected", "half-closed"} {
++		d := newTestDaemon(t, pixy.DesiredTracking, "/dev/video0", "/dev/hidraw7")
++		server := httptest.NewServer(d.newHTTPServer().Handler)
++		t.Cleanup(server.Close)
++
++		conn, err := net.Dial("tcp", server.Listener.Addr().String())
++		if err != nil {
++			t.Fatalf("%s: dial: %v", name, err)
++		}
++		// Runs before server.Close, which waits for the handler.
++		t.Cleanup(func() { _ = conn.Close() })
++
++		_, err = io.WriteString(conn, "GET /api/stream HTTP/1.1\r\nHost: localhost\r\n\r\n")
++		if err != nil {
++			t.Fatalf("%s: send request: %v", name, err)
++		}
++
++		// From here on the viewer reads nothing.
++		status, err := bufio.NewReader(conn).ReadString('\n')
++		if err != nil || !strings.Contains(status, "200") {
++			t.Fatalf("%s: status = %q, err = %v, want 200", name, status, err)
++		}
++
++		tcpConn, ok := conn.(*net.TCPConn)
++		if !ok {
++			t.Fatalf("%s: not a TCP connection", name)
++		}
++
++		streams = append(streams, stream{name, d, server.URL, tcpConn})
++	}
++
++	// Let the socket buffers fill, so that both handlers are blocked in Write,
++	// then half-close one: that cancels its request context only.
++	time.Sleep(3 * time.Second)
++
++	closeErr := streams[1].conn.CloseWrite()
++	if closeErr != nil {
++		t.Fatalf("half-close: %v", closeErr)
++	}
++
++	giveUp := time.Now().Add(streamWriteTimeout + 15*time.Second)
++
++	for _, s := range streams {
++		for len(s.daemon.streamSema) != 0 {
++			if time.Now().After(giveUp) {
++				t.Errorf("%s viewer that stopped reading still holds the stream slot", s.name)
++
++				break
++			}
++
++			time.Sleep(100 * time.Millisecond)
++		}
++
++		if len(s.daemon.streamSema) != 0 {
++			continue
++		}
++
++		resp := getStream(t, s.url+"/api/stream")
++		assertStatusCode(t, resp, http.StatusOK)
++		_ = resp.Body.Close()
++	}
++}

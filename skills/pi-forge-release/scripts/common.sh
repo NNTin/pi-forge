@@ -85,7 +85,9 @@ workflow_ref() {
 }
 
 emeet_pin_version() { file_at "$1" "$EMEET_PIN" | sed -n 's/^version=//p'; }
-emeet_pin_sha256() { file_at "$1" "$EMEET_PIN" | sed -n 's/^sha256=//p'; }
+# emeet_pin_field REF NAME: any other value of the pin file. Tags up to
+# v0.3.0 pin the upstream binary by sha256, later ones a commit to build.
+emeet_pin_field() { file_at "$1" "$EMEET_PIN" | sed -n "s/^$2=//p"; }
 flake_emeet_version() {
 	file_at "$1" "$FLAKE" | sed -n 's|.*emeet-pixyd\.url *= *"github:LarsArtmann/emeet-pixyd/\([^"]*\)".*|\1|p'
 }
