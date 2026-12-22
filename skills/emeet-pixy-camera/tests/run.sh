@@ -45,7 +45,9 @@ ok() { passes=$((passes + 1)); printf 'ok   %s\n' "$1"; }
 fail() { fails=$((fails + 1)); printf 'FAIL %s\n' "$1"; [ -n "${2:-}" ] && printf '%s\n' "$2" | sed 's/^/     /'; }
 mode() { stat -c %a "$1"; }
 run() { # SCRIPT ARGS... -> $out, $rc
-	out=$("$scripts/$@" 2>&1)
+	_script=$1
+	shift
+	out=$("$scripts/$_script" "$@" 2>&1)
 	rc=$?
 }
 port_of() { sed -n 's/^port=//p' "$STATE/tunnels/$1"; }
@@ -57,7 +59,7 @@ remember_pid() { started_pids="$started_pids $1"; }
 new_home
 run pubkey
 if [ "$rc" = 0 ] && [ -f "$HOME/.ssh/emeet-pixy-camera_ed25519" ]; then ok "pubkey creates the key when missing"; else fail "pubkey creates the key when missing" "$out"; fi
-if [ "$(mode "$HOME/.ssh")" = 700 ] && [ "$(mode "$HOME/.ssh/emeet-pixy-camera_ed25519")" = 600 ]; then ok "~/.ssh is 0700, private key 0600"; else fail "~/.ssh is 0700, private key 0600" "$out"; fi
+if [ "$(mode "$HOME/.ssh")" = 700 ] && [ "$(mode "$HOME/.ssh/emeet-pixy-camera_ed25519")" = 600 ]; then ok ".ssh is 0700, private key 0600"; else fail ".ssh is 0700, private key 0600" "$out"; fi
 pub=$(cat "$HOME/.ssh/emeet-pixy-camera_ed25519.pub")
 if sh -c 'printf "%s\n" "$1" | grep -qxF -- "$2"' _ "$out" "$pub"; then ok "pubkey prints the public key"; else fail "pubkey prints the public key" "$out"; fi
 if sh -c 'printf "%s\n" "$1" | grep -q "^256 SHA256:.*(ED25519)$"' _ "$out"; then ok "pubkey prints the fingerprint"; else fail "pubkey prints the fingerprint" "$out"; fi
@@ -100,7 +102,8 @@ Host pixy-camera1
 if [ "$(cat "$HOME/.ssh/config")" = "$expected" ]; then ok "setup writes the marked block, port 22 by default"; else fail "setup writes the marked block, port 22 by default" "$out"; fi
 if sh -c 'printf "%s" "$1" | grep -q "must be authorized for pi on the Pi"' _ "$out"; then ok "setup reminds to authorize the key"; else fail "setup reminds to authorize the key" "$out"; fi
 if sh -c 'printf "%s" "$1" | grep -qF "ssh-keygen -R '"'"'camera1'"'"'"' _ "$out"; then ok "setup mentions ssh-keygen -R"; else fail "setup mentions ssh-keygen -R" "$out"; fi
-if [ "$(ls -A "$HOME/.ssh" | grep -c config)" = 1 ]; then ok "setup leaves no temporary files"; else fail "setup leaves no temporary files" "$out"; fi
+set -- "$HOME"/.ssh/config*
+if [ "$#" = 1 ]; then ok "setup leaves no temporary files"; else fail "setup leaves no temporary files" "$out"; fi
 
 new_home
 mkdir -m 700 "$HOME/.ssh"

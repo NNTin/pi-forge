@@ -8,6 +8,8 @@ umask 077
 SKILL_NAME=emeet-pixy-camera
 KEY="$HOME/.ssh/${SKILL_NAME}_ed25519"
 # Written into ~/.ssh/config exactly like this; ssh expands the tilde itself.
+# Used by setup, which sources this file.
+# shellcheck disable=SC2034,SC2088
 KEY_CONFIG="~/.ssh/${SKILL_NAME}_ed25519"
 SSH_CONFIG="$HOME/.ssh/config"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/$SKILL_NAME"

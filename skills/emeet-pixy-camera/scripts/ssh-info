@@ -22,6 +22,8 @@ printf '%s\n' "$aliases" | while read -r alias; do
 		say "  $k: $(printf '%s\n' "$resolved" | sed -n "s/^$k //p" | head -n 1)"
 	done
 	printf '%s\n' "$resolved" | sed -n 's/^identityfile //p' | while read -r f; do
+		# ssh -G may print a literal leading "~/".
+		# shellcheck disable=SC2088
 		case "$f" in "~/"*) f="$HOME/${f#\~/}" ;; esac
 		if [ -f "$f" ]; then state=exists; else state=missing; fi
 		say "  identity file: $f ($state)"

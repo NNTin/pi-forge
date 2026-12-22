@@ -80,6 +80,8 @@ config_files() {
 			printf '%s\n' "$_f" >>"$_seen"
 			printf '%s\n' "$_f"
 			for _pat in $(include_args "$_f"); do
+				# A literal leading "~/" in the Include argument.
+				# shellcheck disable=SC2088
 				case "$_pat" in
 				"~/"*) _pat="$HOME/${_pat#\~/}" ;;
 				/*) ;;
@@ -182,14 +184,14 @@ else
 		: >"$SSH_CONFIG"
 		chmod 600 "$SSH_CONFIG"
 	fi
-	{
-		if [ -s "$SSH_CONFIG" ]; then
-			# End a last line without a newline, then leave one blank line.
-			[ "$(tail -c 1 "$SSH_CONFIG" | od -An -c | tr -d ' ')" = '\n' ] || echo
-			echo
-		fi
-		printf '%s\n' "$block"
-	} >>"$SSH_CONFIG"
+	# End a last line without a newline, then leave one blank line.
+	sep=
+	if [ -s "$SSH_CONFIG" ]; then
+		sep='\n'
+		[ "$(tail -c 1 "$SSH_CONFIG" | od -An -c | tr -d ' ')" = '\n' ] || sep='\n\n'
+	fi
+	# shellcheck disable=SC2059 # sep holds only the escape \n
+	printf "$sep%s\n" "$block" >>"$SSH_CONFIG"
 	action=Added
 fi
 
