@@ -21,10 +21,23 @@ PIGEN_BRANCH=arm64
 EMEET_REPO=LarsArtmann/emeet-pixyd
 
 WORKFLOW=.github/workflows/images.yml
-EMEET_PIN=os/raspios/emeet-pixyd.pin
-FLAKE=os/nixos/flake.nix
+# The pins of a commit are read from where that commit has them:
+#   - since pi-forge#46, all in PINS; the NixOS flake repeats the emeet-pixyd
+#     version, because Nix cannot read a flake input from a file;
+#   - before, the NNTin/ao and pi-gen pins are the checkout refs in WORKFLOW,
+#     and the emeet-pixyd pin is a pin file with version= and sha256= lines:
+#     in os/raspios/ since pi-forge#45, in image/ before. The flake was in
+#     nixos/ up to pi-forge#45;
+#   - commits before the Raspberry Pi OS EMEET image (pi-forge#15) have no pin
+#     file, only the flake, and the first commits have no emeet-pixyd at all.
+PINS=shared/pins.json
+OLD_EMEET_PINS=(os/raspios/emeet-pixyd.pin image/emeet-pixyd.pin)
+FLAKES=(os/nixos/flake.nix nixos/flake.nix)
 # The release notes (pi-forge#27): NOTES_DIR/TAG.md, followed by
-# NOTES_DIR/common.md, composed by NOTES_SCRIPT.
+# NOTES_DIR/common.md, composed by NOTES_SCRIPT. They are only read at commits
+# that have the script here: preflight takes the head of main, and
+# verify-release composes the body of releases after LAST_LEGACY_RELEASE,
+# which are all tagged after the script moved to shared/ (pi-forge#45).
 NOTES_DIR=releases
 NOTES_SCRIPT=shared/release-notes.py
 # The website's feature table (pi-forge#28). site/build.py reads it from the
@@ -82,13 +95,51 @@ in_repo() { git rev-parse --git-dir >/dev/null 2>&1 || die "run this inside a pi
 # file_at REF PATH: the file's contents at a commit of the local checkout.
 file_at() { git show "$1:$2"; }
 
+# has_file REF PATH: the commit has the file.
+has_file() { git cat-file -e "$1:$2" 2>/dev/null; }
+
+# first_file REF PATH...: the first of the paths that the commit has; fails
+# if it has none.
+first_file() {
+	local ref=$1 path
+	shift
+	for path in "$@"; do
+		if has_file "$ref" "$path"; then
+			printf '%s\n' "$path"
+			return
+		fi
+	done
+	return 1
+}
+
+# pins_json REF FILTER: the result of the jq FILTER on PINS at REF; nothing
+# for a pin that is missing.
+pins_json() {
+	file_at "$1" "$PINS" | jq -r "$2 // empty" || die "cannot read $PINS at $1"
+}
+
 # workflow_ref REF REPOSITORY: the checkout ref pinned for REPOSITORY in
-# images.yml at REF (the `ref:` line after `repository: REPOSITORY`).
+# images.yml at REF (the `ref:` line after `repository: REPOSITORY`), for
+# commits before PINS.
 workflow_ref() {
 	file_at "$1" "$WORKFLOW" | awk -v repo="$2" '
 		$1 == "repository:" && $2 == repo { found = 1; next }
 		found && $1 == "ref:" { print $2; exit }
 		found && $1 == "-" { exit }'
+}
+
+# git_pins_file REF: the file that has the NNTin/ao and pi-gen pins at REF.
+git_pins_file() { first_file "$1" "$PINS" "$WORKFLOW"; }
+
+# ao_pin REF, pigen_pin REF: the pinned commit; nothing if REF has none.
+ao_pin() { git_pin "$1" ao "$AO_REPO"; }
+pigen_pin() { git_pin "$1" pi-gen "$PIGEN_REPO"; }
+git_pin() {
+	if has_file "$1" "$PINS"; then
+		pins_json "$1" ".[\"$2\"].revision"
+	else
+		workflow_ref "$1" "$3"
+	fi
 }
 
 # extract_notes REF DIR: NOTES_DIR and NOTES_SCRIPT at REF of the local
@@ -111,10 +162,34 @@ notes_script() {
 	return "$rc"
 }
 
-emeet_pin_version() { file_at "$1" "$EMEET_PIN" | sed -n 's/^version=//p'; }
-emeet_pin_sha256() { file_at "$1" "$EMEET_PIN" | sed -n 's/^sha256=//p'; }
+# emeet_pin_file REF: the file that has the emeet-pixyd pin at REF; fails if
+# REF has none.
+emeet_pin_file() { first_file "$1" "$PINS" "${OLD_EMEET_PINS[@]}"; }
+
+# emeet_pin_version REF, emeet_pin_sha256 REF: the pinned release and the
+# SHA-256 of its ARM64 archive; nothing if REF has no pin.
+emeet_pin_version() { emeet_pin "$1" version version; }
+emeet_pin_sha256() { emeet_pin "$1" linux_arm64_sha256 sha256; }
+# emeet_pin REF FIELD KEY: FIELD of the pin in PINS, KEY of an older pin file.
+emeet_pin() {
+	local file
+	file=$(emeet_pin_file "$1") || return 0
+	if [[ "$file" == "$PINS" ]]; then
+		pins_json "$1" ".[\"emeet-pixyd\"].$2"
+	else
+		file_at "$1" "$file" | sed -n "s/^$3=//p"
+	fi
+}
+
+# flake_file REF: the NixOS flake at REF; fails if REF has none.
+flake_file() { first_file "$1" "${FLAKES[@]}"; }
+
+# flake_emeet_version REF: the emeet-pixyd release of the flake's input;
+# nothing if REF has no flake or the flake has no such input.
 flake_emeet_version() {
-	file_at "$1" "$FLAKE" | sed -n 's|.*emeet-pixyd\.url *= *"github:LarsArtmann/emeet-pixyd/\([^"]*\)".*|\1|p'
+	local file
+	file=$(flake_file "$1") || return 0
+	file_at "$1" "$file" | sed -n 's|.*emeet-pixyd\.url *= *"github:LarsArtmann/emeet-pixyd/\([^"]*\)".*|\1|p'
 }
 
 # Releases up to v0.3.0 came before pi-forge#26: their SHA256SUMS names the
