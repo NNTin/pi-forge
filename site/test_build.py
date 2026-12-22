@@ -527,6 +527,30 @@ class WebsiteBuildTest(unittest.TestCase):
             with self.assertRaises(urllib.error.URLError):
                 build.download_official_list()
 
+    def test_offers_the_emeet_image_and_how_to_reach_its_camera_page(self):
+        self.add_image(
+            "pi-forge.rpi-imager-manifest",
+            "pi-forge-emeet.img.xz",
+            "cloudinit-rpi",
+        )
+        self.write_fixture()
+        self.release["assets"] = list(self.assets.values())
+
+        combined, page = self.published(self.build())
+
+        url = self.url("pi-forge-emeet.img.xz")
+        self.assertIn(url, [entry["url"] for entry in combined["os_list"]])
+        self.assertIn(url, page)
+        self.assertIn("ssh -L 8090:127.0.0.1:8090", page)
+
+    def test_says_nothing_about_the_camera_page_without_the_emeet_image(self):
+        # Releases from before the image existed.
+        combined, page = self.published(self.build())
+
+        self.assertNotIn("pi-forge-emeet.img.xz", json.dumps(combined))
+        self.assertNotIn("pi-forge-emeet.img.xz", page)
+        self.assertNotIn("8090", page)
+
     def test_accepts_images_distributed_across_multiple_manifests(self):
         images, _ = build.verify_release(
             self.release,

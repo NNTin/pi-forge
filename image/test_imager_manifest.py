@@ -42,6 +42,32 @@ class ManifestTest(unittest.TestCase):
                 set(manifest["os_list"][0]["devices"]),
             )
 
+    def test_manifest_offers_the_emeet_image_next_to_ao(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            images = {
+                "pi-forge-ao.img.xz": b"ao image",
+                "pi-forge-emeet.img.xz": b"emeet image",
+            }
+            for filename, data in images.items():
+                (root / filename).write_bytes(lzma.compress(data))
+            subprocess.run(
+                [sys.executable, str(SCRIPT), directory, "NNTin/pi-forge", "v0.3.0"],
+                check=True,
+            )
+            manifest = json.loads((root / "pi-forge.rpi-imager-manifest").read_text())
+            self.assertEqual(
+                [entry["name"] for entry in manifest["os_list"]],
+                ["pi-forge AO v0.3.0", "pi-forge EMEET v0.3.0"],
+            )
+            for entry, (filename, data) in zip(manifest["os_list"], images.items()):
+                self.assertEqual(entry["url"], f"https://github.com/NNTin/pi-forge/releases/download/v0.3.0/{filename}")
+                self.assertEqual(entry["init_format"], "cloudinit-rpi")
+                self.assertEqual(entry["extract_size"], len(data))
+                self.assertEqual(entry["extract_sha256"], hashlib.sha256(data).hexdigest())
+                self.assertEqual(entry["image_download_size"], (root / filename).stat().st_size)
+                self.assertEqual(entry["devices"], ["pi3-64bit", "pi4-64bit"])
+
     def test_missing_image_fails(self):
         with tempfile.TemporaryDirectory() as directory:
             result = subprocess.run(

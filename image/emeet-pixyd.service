@@ -1,0 +1,37 @@
+# Based on emeet-pixyd's NixOS module, as nixos/modules/emeet-pixyd.nix uses it.
+[Unit]
+Description=EMEET PIXY webcam daemon
+# User units are global: without this, every other account with a user manager
+# (such as an SSH login) starts a daemon of its own, which fights over the
+# camera or restarts in a loop.
+ConditionUser=pixy
+After=pipewire.service
+Wants=pipewire.service
+
+[Service]
+Type=notify
+ExecStart=/usr/bin/emeet-pixyd
+Restart=on-failure
+RestartSec=3
+WatchdogSec=30
+OOMScoreAdjust=-100
+
+Environment=EMEET_PIXYD_AUTO=off
+Environment=EMEET_PIXYD_DEFAULT_AUDIO=nc
+Environment=EMEET_PIXYD_UPDATE_CHECK=off
+# Loopback only: the API has no authentication. Reach it over an SSH tunnel.
+Environment=EMEET_PIXYD_WEB_ADDR=127.0.0.1:8090
+Environment=EMEET_PIXYD_STATE_DIR=%t/emeet-pixyd
+
+# The state directory keeps the camera mode across daemon restarts.
+RuntimeDirectory=emeet-pixyd
+RuntimeDirectoryPreserve=yes
+ProtectSystem=strict
+ReadWritePaths=%t/emeet-pixyd
+PrivateTmp=true
+NoNewPrivileges=true
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET
+MemoryMax=256M
+
+[Install]
+WantedBy=default.target

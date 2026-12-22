@@ -102,12 +102,20 @@ jobs:
           name: ao-host
           path: ao-artifact
 
+      - name: Download the pinned emeet-pixyd release
+        run: |
+          set -euo pipefail
+          . image/emeet-pixyd.pin
+          curl -fsSL --retry 3 -o emeet-pixyd.tar.gz \
+            "https://github.com/LarsArtmann/emeet-pixyd/releases/download/${version}/emeet-pixyd_linux_arm64.tar.gz"
+          echo "${sha256}  emeet-pixyd.tar.gz" | sha256sum -c -
+
       - name: Prepare image stages
         run: |
           set -euo pipefail
           cp image/config pi-gen/config
-          # Stage2 (Lite) is built as the base of stage-ao but not exported:
-          # Raspberry Pi already publishes that image.
+          # Stage2 (Lite) is built as the base of stage-ao and stage-emeet but
+          # not exported: Raspberry Pi already publishes that image.
           rm pi-gen/stage2/EXPORT_IMAGE
           cp -a image/stage-ao pi-gen/stage-ao
           mkdir -p pi-gen/stage-ao/00-ao/files
@@ -115,8 +123,13 @@ jobs:
           cp ao-artifact/ao-revision pi-gen/stage-ao/00-ao/files/
           cp image/ao.service pi-gen/stage-ao/00-ao/files/
           chmod +x pi-gen/stage-ao/prerun.sh pi-gen/stage-ao/00-ao/01-run.sh
+          cp -a image/stage-emeet pi-gen/stage-emeet
+          mkdir -p pi-gen/stage-emeet/00-emeet/files
+          tar -xzf emeet-pixyd.tar.gz -C pi-gen/stage-emeet/00-emeet/files emeet-pixyd LICENSE
+          cp image/emeet-pixyd.service image/70-emeet-pixy.rules pi-gen/stage-emeet/00-emeet/files/
+          chmod +x pi-gen/stage-emeet/prerun.sh pi-gen/stage-emeet/00-emeet/01-run.sh
 
-      - name: Build the AO image
+      - name: Build the AO and EMEET images
         working-directory: pi-gen
         run: ./build-docker.sh
 
@@ -126,13 +139,15 @@ jobs:
         run: |
           set -euo pipefail
           mkdir release
-          image=pi-gen/deploy/pi-forge-ao.img.xz
-          test -s "$image"
-          test "$(stat -c %s "$image")" -lt 2147483648
-          sudo bash image/verify-image.sh "$image" ao
-          cp "$image" release/
+          for variant in ao emeet; do
+            image="pi-gen/deploy/pi-forge-${variant}.img.xz"
+            test -s "$image"
+            test "$(stat -c %s "$image")" -lt 2147483648
+            sudo bash image/verify-image.sh "$image" "$variant"
+            cp "$image" release/
+          done
           python3 image/create-imager-manifest.py release "$GITHUB_REPOSITORY" "$MANIFEST_TAG"
-          (cd release && sha256sum pi-forge-ao.img.xz pi-forge.rpi-imager-manifest > SHA256SUMS)
+          (cd release && sha256sum pi-forge-ao.img.xz pi-forge-emeet.img.xz pi-forge.rpi-imager-manifest > SHA256SUMS)
           cp ao-artifact/ao-revision release/AO_REVISION
 
       - uses: actions/upload-artifact@v7
@@ -277,6 +292,10 @@ jobs:
           (
             cd release
             sha256sum -c SHA256SUMS
+            for variant in ao emeet; do
+              test -s "pi-forge-${variant}.img.xz"
+              grep -q "  pi-forge-${variant}.img.xz\$" SHA256SUMS
+            done
             for board in rpi3 rpi4; do
               test -s "pi-forge-nixos-emeet-${board}.img.xz"
               sha256sum -c "${board}-emeet.sha256"
@@ -296,6 +315,9 @@ jobs:
           set -euo pipefail
           cat > release-notes.md <<'EOF'
           - Raspberry Pi OS Lite 64-bit with NNTin AO.
+          - Raspberry Pi OS Lite 64-bit with emeet-pixyd (pi-forge EMEET). Its
+            camera page listens on the Pi only:
+            ssh -L 8090:127.0.0.1:8090 user@pi
           - NixOS EMEET PIXY images for Raspberry Pi 3 Model B v1.2 and Pi 4.
 
           For plain Raspberry Pi OS Lite, use Raspberry Pi's official image.

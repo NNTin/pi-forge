@@ -11,6 +11,8 @@ or larger microSD card.
 - **pi-forge AO**: Raspberry Pi OS Lite with the NNTin AO ARM64 host bundle and
   a local-only systemd service. The AO source revision is recorded in the
   release.
+- **pi-forge EMEET**: Raspberry Pi OS Lite with emeet-pixyd for the EMEET PIXY
+  camera, without AO (see [EMEET camera](#emeet-camera-on-raspberry-pi-os)).
 - **pi-forge NixOS EMEET**: NixOS with emeet-pixyd (see
   [NixOS images](#nixos-images)).
 - **Raspberry Pi OS Lite (64-bit)**: the plain OS. pi-forge does not build it;
@@ -35,8 +37,8 @@ each supported model.
    Apply and restart Imager if prompted. Alternatively launch
    `rpi-imager --repo https://nntin.xyz/pi-forge/imager/pi-forge-combined.rpi-imager-manifest`.
 2. Select your Pi model and an image from the OS list: pi-forge AO, pi-forge
-   NixOS EMEET or Raspberry Pi OS Lite (64-bit). pi-forge entries carry the
-   release version in their name. Do **not** select the downloaded `.img.xz`
+   EMEET, pi-forge NixOS EMEET or Raspberry Pi OS Lite (64-bit). pi-forge
+   entries carry the release version in their name. Do **not** select the downloaded `.img.xz`
    using **Use custom**: this bypasses the metadata needed for customization.
 3. Configure a unique hostname and user, Wi-Fi, and SSH with your public key
    in Imager's customization screens before writing. Pi 3 Model B requires
@@ -51,11 +53,13 @@ and verifies its decompressed SHA-256. First boot still needs hardware testing.
 
 Push a `v*` tag to run the **Build Raspberry Pi images** workflow
 (`.github/workflows/images.yml`) and publish a prerelease with both OS families:
-the compressed pi-forge AO and NixOS EMEET images, an Imager manifest for each
-family and SHA-256 checksums. Pull requests build and validate the AO image and
-test the NixOS configurations, but do not build NixOS SD images or publish. The
+the compressed pi-forge AO, pi-forge EMEET and NixOS EMEET images, an Imager
+manifest for each family and SHA-256 checksums. Pull requests build and
+validate the AO and EMEET images and test the NixOS configurations, but do not build NixOS SD images or publish. The
 workflow pins pi-gen and the AO source commit. The Raspberry Pi OS build uses the official pi-gen ARM64 stages and an ARM64 GitHub-hosted runner.
-The AO bundle contains the fork-built daemon, ACP runtime and tmux.
+The AO bundle contains the fork-built daemon, ACP runtime and tmux. The EMEET
+image uses the upstream ARM64 release of emeet-pixyd named, with its SHA-256,
+in `image/emeet-pixyd.pin`; its version must match `nixos/flake.nix`.
 
 The GitHub release includes exact source revisions. Verify the SHA-256 checksum
 before flashing. Each compressed image must be smaller than 2 GiB.
@@ -73,6 +77,29 @@ Back up `/var/lib/ao` before replacing a card or upgrading. An image reflash
 overwrites the card and therefore destroys its data.
 
 Remote provisioning is future work.
+
+## EMEET camera on Raspberry Pi OS
+
+emeet-pixyd runs as a systemd user service of the locked `pixy` account, which
+starts at boot. Do not use this name for the login user in Imager. The daemon
+does not check for updates and does not switch camera modes on its own.
+
+Its web page has no authentication and listens on the Pi's `127.0.0.1:8090`
+only. Enable SSH in Imager, forward the port from your computer and open
+<http://localhost:8090>:
+
+```sh
+ssh -L 8090:127.0.0.1:8090 user@pi
+```
+
+On the Pi, `sudo journalctl _SYSTEMD_USER_UNIT=emeet-pixyd.service` shows the
+logs. To use the command line client, point it at the service's socket:
+
+```sh
+sudo -u pixy env EMEET_PIXYD_STATE_DIR="/run/user/$(id -u pixy)/emeet-pixyd" emeet-pixyd status
+```
+
+The image has not been tested with a real camera or Raspberry Pi.
 
 ## NixOS images
 
