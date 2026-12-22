@@ -1,33 +1,63 @@
 #!/usr/bin/env bash
-# verify-release TAG [COMMIT]
+# verify-release TAG [COMMIT] [--body FILE]
 # Verifies a published release read-only, without downloading the images. It
 # downloads only SHA256SUMS, AO_REVISION and the two Imager manifests (a few
 # KB) and checks:
 #   - the release is published, a prerelease, named "pi-forge TAG";
 #   - TAG points at COMMIT on GitHub (if COMMIT is given);
+#   - the body equals the one the image workflow composes from releases/ at
+#     the tagged commit (read from the local checkout), or FILE with --body
+#     (after a correction); line endings and trailing newlines aside;
 #   - the asset set is exactly the expected one;
-#   - every SHA256SUMS line matches the asset's API digest, with "./" stripped
-#     from names (pi-forge#26), and lists every asset except AO_REVISION and
-#     SHA256SUMS itself;
-#   - the downloaded files match their API digests (this is how AO_REVISION
-#     is checked, since it is not in SHA256SUMS, pi-forge#26);
+#   - every SHA256SUMS line has the form "<sha256>  <asset name>", matches
+#     the asset's API digest, and SHA256SUMS lists every asset but itself;
+#   - the downloaded files match their API digests;
 #   - AO_REVISION equals the NNTin/ao pin in images.yml at the tagged commit
 #     (read from the local checkout);
 #   - every manifest entry points at releases/download/TAG/, names TAG, offers
-#     passwordless_sudo and has image_download_size equal to the asset size
-#     (the manifests carry no download hash, pi-forge#26), and every image is
-#     listed exactly once.
-# The output is deterministic: save it before editing the notes and diff it
+#     passwordless_sudo, has image_download_size equal to the asset size and
+#     image_download_sha256 equal to the asset's API digest, and every image
+#     is listed exactly once.
+# Releases up to v0.3.0 (LAST_LEGACY_RELEASE) came before pi-forge#26 and are
+# checked in their own format: SHA256SUMS may name a file ./name (the NixOS
+# images) and does not list AO_REVISION, which is then checked against its API
+# digest only, and the manifests carry no image_download_sha256 (one that is
+# there must still match).
+# Releases up to v0.3.0 also came before pi-forge#27: their notes were edited
+# by hand, so their body is only compared with --body.
+# The output is deterministic: save it before correcting the notes and diff it
 # with a second run afterwards.
 # Exit status: 0 all checks passed, 1 a check failed, 2 usage or lookup error.
 here=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source-path=SCRIPTDIR source=common.sh
 . "$here/common.sh"
 
-[[ $# -ge 1 && $# -le 2 ]] || die "usage: verify-release TAG [COMMIT]"
-tag=$1
-want_commit=${2:-}
+usage="usage: verify-release TAG [COMMIT] [--body FILE]"
+body_file=
+args=()
+while [[ $# -gt 0 ]]; do
+	case $1 in
+	--body)
+		[[ $# -ge 2 ]] || die "$usage"
+		body_file=$2
+		shift 2
+		;;
+	-*) die "$usage" ;;
+	*)
+		args+=("$1")
+		shift
+		;;
+	esac
+done
+[[ ${#args[@]} -ge 1 && ${#args[@]} -le 2 ]] || die "$usage"
+tag=${args[0]}
+want_commit=${args[1]:-}
+[[ -z "$body_file" || -f "$body_file" ]] || die "no file $body_file"
 in_repo
+legacy=false
+if is_legacy_release "$tag"; then
+	legacy=true
+fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
@@ -36,7 +66,12 @@ rel=$tmp/release.json
 
 printf 'Release %s of %s\n' "$tag" "$REPO"
 jq -r '"  name: \(.name)\n  draft: \(.draft)  prerelease: \(.prerelease)"' "$rel"
-printf '  published: %s\n\n' "$(berlin "$(jq -r .published_at "$rel")")"
+printf '  published: %s\n' "$(berlin "$(jq -r .published_at "$rel")")"
+if $legacy; then
+	printf '  format: up to %s, before pi-forge#26\n\n' "$LAST_LEGACY_RELEASE"
+else
+	printf '  format: after %s (pi-forge#26)\n\n' "$LAST_LEGACY_RELEASE"
+fi
 
 if [[ "$(jq -r .name "$rel")" == "pi-forge $tag" ]]; then
 	pass "named \"pi-forge $tag\""
@@ -63,6 +98,38 @@ if [[ -n "$want_commit" ]]; then
 		pass "$tag points at $want_commit"
 	else
 		fail "$tag points at $tagged, not $want_commit"
+	fi
+fi
+
+# The body. GitHub may store CRLF line endings; trailing newlines differ
+# between tools.
+normalized() { printf '%s\n' "$(sed 's/\r$//' "$1")"; }
+jq -j '.body // ""' "$rel" >"$tmp/body.published"
+expected=
+if [[ -n "$body_file" ]]; then
+	expected=$body_file
+	source="$body_file"
+elif $legacy; then
+	note "the body is not compared: notes up to $LAST_LEGACY_RELEASE were edited by hand after publishing (pi-forge#27)"
+elif ! git cat-file -e "$tagged^{commit}" 2>/dev/null; then
+	fail "commit $tagged is not in the local checkout (git fetch origin), cannot compose the body"
+else
+	mkdir "$tmp/notes"
+	if ! extract_notes "$tagged" "$tmp/notes"; then
+		fail "no $NOTES_DIR/ or $NOTES_SCRIPT at the tagged commit, cannot compose the body"
+	elif msg=$(notes_script "$tmp/notes" compose "$NOTES_DIR" "$REPO" "$tag" "$tagged" body.composed); then
+		expected=$tmp/notes/body.composed
+		source="the body composed from $NOTES_DIR/$tag.md at the tagged commit"
+	else
+		fail "cannot compose the body at the tagged commit: $msg"
+	fi
+fi
+if [[ -n "$expected" ]]; then
+	if diff -u --label expected --label published <(normalized "$expected") <(normalized "$tmp/body.published") >"$tmp/body.diff"; then
+		pass "the body equals $source"
+	else
+		fail "the body differs from $source:"
+		sed 's/^/      /' "$tmp/body.diff"
 	fi
 fi
 
@@ -109,23 +176,31 @@ for name in "${small[@]}"; do
 	fi
 done
 
-# SHA256SUMS against the API digests.
+# SHA256SUMS against the API digests. The line format sha256sum writes for a
+# plain file name; legacy releases also have ./name and the binary marker *.
+# The name is group 3 in both; group 2 is the legacy ./ (empty otherwise).
+asset_name='[A-Za-z0-9][A-Za-z0-9._-]*'
+if $legacy; then
+	line_format="^([0-9a-f]{64}) [ *](\./)?($asset_name)\$"
+else
+	line_format="^([0-9a-f]{64})  ()($asset_name)\$"
+fi
 if [[ -f "$tmp/dl/SHA256SUMS" ]]; then
 	declare -A listed=()
-	while read -r hash name rest; do
-		[[ -n "${hash:-}" ]] || continue
-		if [[ -n "${rest:-}" || -z "${name:-}" ]]; then
-			fail "SHA256SUMS: cannot parse line: $hash ${name:-} ${rest:-}"
+	while IFS= read -r line || [[ -n "$line" ]]; do
+		if ! [[ "$line" =~ $line_format ]]; then
+			fail "SHA256SUMS: not \"<sha256>  <asset name>\": $line"
 			continue
 		fi
-		name=$(strip_dot_slash "$name")
+		hash=${BASH_REMATCH[1]}
+		name=${BASH_REMATCH[3]}
 		if [[ -n "${listed[$name]:-}" ]]; then
 			fail "SHA256SUMS lists $name twice"
 			continue
 		fi
 		listed[$name]=1
 		api=$(digest_of "$name")
-		if [[ -z "$api" ]]; then
+		if [[ -z "$api" || "$name" == SHA256SUMS ]]; then
 			fail "SHA256SUMS lists $name, which is not an asset"
 		elif [[ "$hash" == "$api" ]]; then
 			pass "SHA256SUMS $name = API digest"
@@ -136,8 +211,8 @@ if [[ -f "$tmp/dl/SHA256SUMS" ]]; then
 	while IFS= read -r name; do
 		case $name in SHA256SUMS) continue ;; esac
 		if [[ -z "${listed[$name]:-}" ]]; then
-			if [[ $name == AO_REVISION ]]; then
-				note "AO_REVISION is not in SHA256SUMS (pi-forge#26); checked against its API digest above"
+			if $legacy && [[ $name == AO_REVISION ]]; then
+				note "AO_REVISION is not in SHA256SUMS (up to $LAST_LEGACY_RELEASE, pi-forge#26); checked against its API digest above"
 			else
 				fail "SHA256SUMS does not list $name"
 			fi
@@ -169,7 +244,7 @@ for m in "${MANIFESTS[@]}"; do
 		fail "$m has no os_list entries"
 		continue
 	fi
-	while IFS=$'\t' read -r name url size sudo; do
+	while IFS=$'\t' read -r name url size sudo download; do
 		asset=${url##*/}
 		printf '%s\n' "$asset" >>"$tmp/urls"
 		[[ "$url" == "$DOWNLOAD_PREFIX/$tag/$asset" ]] || { fail "$m: \"$name\" points at $url"; continue; }
@@ -178,15 +253,30 @@ for m in "${MANIFESTS[@]}"; do
 		asize=$(size_of "$asset")
 		if [[ -z "$asize" ]]; then
 			fail "$m: \"$name\" points at $asset, which is not an asset"
-		elif [[ "$size" != "$asize" ]]; then
+			continue
+		fi
+		if [[ "$size" != "$asize" ]]; then
 			fail "$m: \"$name\" image_download_size $size, asset size $asize"
-		else
+			continue
+		fi
+		# The hash of the .img.xz as downloaded, so the API digest.
+		if [[ "$download" == "$(digest_of "$asset")" ]]; then
+			pass "$m: \"$name\" -> $tag/$asset, size and download hash match, passwordless_sudo"
+		elif [[ -z "$download" ]] && $legacy; then
 			pass "$m: \"$name\" -> $tag/$asset, size matches, passwordless_sudo"
+			legacy_no_hash=1
+		elif [[ -z "$download" ]]; then
+			fail "$m: \"$name\" has no image_download_sha256"
+		else
+			fail "$m: \"$name\" image_download_sha256 $download, API digest $(digest_of "$asset")"
 		fi
 	done < <(jq -r '.os_list[] | [.name, .url, (.image_download_size | tostring),
-		((.capabilities // []) | index("passwordless_sudo") != null | tostring)] | @tsv' "$f")
+		((.capabilities // []) | index("passwordless_sudo") != null | tostring),
+		(if has("image_download_sha256") then (.image_download_sha256 | if type == "string" and . != "" then . else "invalid" end) else "" end)] | @tsv' "$f")
 done
-note "the manifests carry no download hash (pi-forge#26); only sizes are compared"
+if [[ -n "${legacy_no_hash:-}" ]]; then
+	note "manifests up to $LAST_LEGACY_RELEASE carry no image_download_sha256 (pi-forge#26); only sizes are compared"
+fi
 grep '\.img\.xz$' "$tmp/names" >"$tmp/images" || true
 LC_ALL=C sort "$tmp/urls" >"$tmp/urls.sorted"
 if cmp -s "$tmp/images" "$tmp/urls.sorted"; then

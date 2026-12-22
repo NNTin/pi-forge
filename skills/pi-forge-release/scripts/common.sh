@@ -1,7 +1,7 @@
 # Shared helpers for the pi-forge-release scripts. Sourced, not executed.
 # Every script is read-only against GitHub: it only reads (gh api GET,
 # gh run list/view, gh release download, curl of public pages). Creating tags
-# and editing release notes are manual steps in SKILL.md.
+# and correcting release notes are manual steps in SKILL.md.
 # shellcheck shell=bash
 # The constants are used by the scripts that source this file.
 # shellcheck disable=SC2034
@@ -23,6 +23,10 @@ EMEET_REPO=LarsArtmann/emeet-pixyd
 WORKFLOW=.github/workflows/images.yml
 EMEET_PIN=image/emeet-pixyd.pin
 FLAKE=nixos/flake.nix
+# The release notes (pi-forge#27): NOTES_DIR/TAG.md, followed by
+# NOTES_DIR/common.md, composed by NOTES_SCRIPT.
+NOTES_DIR=releases
+NOTES_SCRIPT=image/release-notes.py
 
 # The assets of a release since v0.3.0. If a release adds or removes assets on
 # purpose, change this list in the same pull request.
@@ -84,6 +88,26 @@ workflow_ref() {
 		found && $1 == "-" { exit }'
 }
 
+# extract_notes REF DIR: NOTES_DIR and NOTES_SCRIPT at REF of the local
+# checkout, into DIR, to check and compose the notes as the image workflow
+# does at that commit. Fails unless REF has both.
+extract_notes() {
+	local archive=$2/.notes.tar
+	git archive --format=tar -o "$archive" "$1" "$NOTES_DIR" "$NOTES_SCRIPT" 2>/dev/null &&
+		tar -x -f "$archive" -C "$2" && rm "$archive"
+}
+
+# notes_script DIR ARGS...: runs NOTES_SCRIPT as extracted into DIR, from DIR,
+# so its messages name the files as the repository does; prints them without
+# the "release-notes: " prefix. Paths in ARGS are relative to DIR.
+notes_script() {
+	local dir=$1 rc=0 output
+	shift
+	output=$(cd "$dir" && python3 "$NOTES_SCRIPT" "$@" 2>&1) || rc=$?
+	printf '%s\n' "${output//release-notes: /}"
+	return "$rc"
+}
+
 emeet_pin_version() { file_at "$1" "$EMEET_PIN" | sed -n 's/^version=//p'; }
 # emeet_pin_field REF NAME: any other value of the pin file. Tags up to
 # v0.3.0 pin the upstream binary by sha256, later ones a commit to build.
@@ -92,10 +116,14 @@ flake_emeet_version() {
 	file_at "$1" "$FLAKE" | sed -n 's|.*emeet-pixyd\.url *= *"github:LarsArtmann/emeet-pixyd/\([^"]*\)".*|\1|p'
 }
 
-# strip_dot_slash NAME: SHA256SUMS names NixOS images ./name and the rest name
-# (pi-forge#26); sha256sum's binary marker * is stripped too.
-strip_dot_slash() {
-	local n=$1
-	n=${n#\*}
-	printf '%s' "${n#./}"
+# Releases up to v0.3.0 came before pi-forge#26: their SHA256SUMS names the
+# NixOS images ./name and does not list AO_REVISION, and their manifests carry
+# no image_download_sha256. Every later release has plain names, lists every
+# asset but itself and gives each image's download hash. site/build.py makes
+# the same distinction.
+LAST_LEGACY_RELEASE=v0.3.0
+
+# is_legacy_release TAG: TAG is a semver tag up to LAST_LEGACY_RELEASE.
+is_legacy_release() {
+	is_semver_tag "$1" && printf '%s\n' "$1" "$LAST_LEGACY_RELEASE" | sort -V -C
 }

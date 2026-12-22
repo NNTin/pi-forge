@@ -31,6 +31,56 @@ OFFICIAL_LIST_URL = (
 OFFICIAL_HOST = "downloads.raspberrypi.com"
 OFFICIAL_ENTRY = "Raspberry Pi OS Lite (64-bit)"
 PASSWORDLESS_SUDO = "passwordless_sudo"
+SHA256 = r"[0-9a-f]{64}"
+# A release asset name, as every SHA256SUMS line since pi-forge#26 gives it.
+ASSET_NAME = r"[A-Za-z0-9][A-Za-z0-9._-]*"
+# Releases up to v0.3.0 came before pi-forge#26: their SHA256SUMS names the
+# NixOS images ./name and does not list AO_REVISION, and their manifests carry
+# no image_download_sha256. Every later release has plain names, lists every
+# asset and gives each image's download hash.
+LAST_LEGACY_RELEASE = (0, 3, 0)
+
+
+def is_legacy_release(tag):
+    match = re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", tag)
+    return bool(match) and tuple(map(int, match.groups())) <= LAST_LEGACY_RELEASE
+
+
+def read_checksums(sums_path, legacy):
+    """Return {name: sha256} from SHA256SUMS in the release's format."""
+    if legacy:
+        line_format = rf"({SHA256}) [ *](?:\./)?({ASSET_NAME})"
+    else:
+        line_format = rf"({SHA256})  ({ASSET_NAME})"
+
+    checksums = {}
+    for line in sums_path.read_text(encoding="utf-8").splitlines():
+        match = re.fullmatch(line_format, line)
+        if not match:
+            raise ValueError(f"Invalid SHA256SUMS entry: {line}")
+
+        digest, name = match.groups()
+        if name in checksums:
+            raise ValueError(f"Duplicate SHA256SUMS entry: {name}")
+
+        checksums[name] = digest
+
+    return checksums
+
+
+def download_hash_matches(entry, asset, legacy):
+    """image_download_sha256 is the hash of the .img.xz as downloaded, which
+    is the asset's API digest. Releases up to v0.3.0 have none; when an entry
+    gives one, it must match."""
+    if "image_download_sha256" not in entry:
+        return legacy
+
+    return (
+        entry["image_download_sha256"]
+        == asset["digest"].removeprefix("sha256:")
+    )
+
+
 def select_release(pages):
     releases = [
         release for page in pages for release in page
@@ -47,6 +97,7 @@ def select_release(pages):
 
 def verify_release(release, manifest_paths, sums_path):
     assets = {asset["name"]: asset for asset in release["assets"]}
+    legacy = is_legacy_release(release["tag_name"])
 
     images = {
         name: asset
@@ -61,7 +112,10 @@ def verify_release(release, manifest_paths, sums_path):
         if name not in assets or assets[name]["state"] != "uploaded":
             raise ValueError(f"Release is missing uploaded asset: {name}")
 
-    for name in (*MANIFESTS, CHECKSUMS, *images):
+    # A legacy SHA256SUMS lists only the images and manifests; a later one
+    # lists every asset, so every asset needs its digest.
+    checked = (*MANIFESTS, CHECKSUMS, *images) if legacy else assets
+    for name in checked:
         asset = assets[name]
         if asset["state"] != "uploaded":
             raise ValueError(f"Release asset is not uploaded: {name}")
@@ -84,29 +138,19 @@ def verify_release(release, manifest_paths, sums_path):
     if "sha256:" + sums_digest != assets[CHECKSUMS]["digest"]:
         raise ValueError("Downloaded asset digest mismatch: SHA256SUMS")
 
-    checksums = {}
-    for line in sums_path.read_text(encoding="utf-8").splitlines():
-        match = re.fullmatch(r"([0-9a-f]{64}) [ *](.+)", line)
-        if not match:
-            raise ValueError("Invalid SHA256SUMS entry")
+    checksums = read_checksums(sums_path, legacy)
 
-        name = match[2]
-        while name.startswith("./"):
-            name = name[2:]
+    if not legacy:
+        for name in checksums:
+            if name == CHECKSUMS or name not in assets:
+                raise ValueError(f"SHA256SUMS lists no release asset: {name}")
 
-        if not name or name in checksums:
-            raise ValueError("Invalid or duplicate SHA256SUMS entry")
-
-        checksums[name] = match[1]
-
-    # Validate every image against GitHub and SHA256SUMS.
-    for name, asset in images.items():
-        expected = asset["digest"].removeprefix("sha256:")
-        if checksums.get(name) != expected:
-            raise ValueError(f"Checksum mismatch: {name}")
-
-    # Validate every manifest against GitHub and SHA256SUMS.
-    for name in MANIFESTS:
+    # Validate the images and manifests (and, after v0.3.0, every other
+    # asset) against GitHub and SHA256SUMS.
+    covered = (*images, *MANIFESTS) if legacy else (
+        name for name in assets if name != CHECKSUMS
+    )
+    for name in covered:
         expected = assets[name]["digest"].removeprefix("sha256:")
         if checksums.get(name) != expected:
             raise ValueError(f"Checksum mismatch: {name}")
@@ -150,9 +194,10 @@ def verify_release(release, manifest_paths, sums_path):
                 or isinstance(entry["extract_size"], bool)
                 or entry["extract_size"] <= 0
                 or not re.fullmatch(
-                    r"[0-9a-f]{64}",
+                    SHA256,
                     entry["extract_sha256"]
                 )
+                or not download_hash_matches(entry, asset, legacy)
             ):
                 raise ValueError(
                     f"Invalid manifest metadata: {name}"

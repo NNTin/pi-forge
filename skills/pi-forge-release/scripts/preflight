@@ -2,8 +2,10 @@
 # preflight TAG COMMIT
 # Checks, read-only, that TAG can be released from COMMIT: TAG is a semver tag
 # vX.Y.Z above every existing v tag, no tag or release (draft included) named
-# TAG exists on GitHub, and COMMIT is the head of main on GitHub and in the
-# local checkout. Prints the previous tag for `changes`.
+# TAG exists on GitHub, COMMIT is the head of main on GitHub and in the local
+# checkout, and releases/TAG.md at COMMIT is valid release notes whose pinned
+# revisions are the pins at COMMIT (the image workflow publishes them as the
+# release body, pi-forge#27). Prints the previous tag for `changes`.
 # Exit status: 0 all checks passed, 1 a check failed, 2 usage or lookup error.
 here=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source-path=SCRIPTDIR source=common.sh
@@ -66,6 +68,31 @@ if local_main=$(git rev-parse --verify -q origin/main) && [[ "$local_main" == "$
 	pass "origin/main in the local checkout is up to date"
 else
 	fail "origin/main in the local checkout is ${local_main:-missing}, GitHub has $main (git fetch origin)"
+fi
+
+# The notes, checked by the script of COMMIT as the workflow will.
+if [[ -n "$commit" ]]; then
+	notes_tmp=$(mktemp -d)
+	trap 'rm -rf "$notes_tmp"' EXIT
+	notes=$NOTES_DIR/$tag.md
+	if ! extract_notes "$commit" "$notes_tmp"; then
+		fail "no $NOTES_DIR/ or $NOTES_SCRIPT at the commit"
+	elif msg=$(notes_script "$notes_tmp" check "$NOTES_DIR" "$REPO" "$tag" "$commit"); then
+		pass "$msg at the commit"
+		# pin_linked LABEL URL: the notes link the pin.
+		pin_linked() {
+			if grep -qF -- "($2)" "$notes_tmp/$notes"; then
+				pass "$notes links the $1 pin"
+			else
+				fail "$notes does not link the $1 pin: $2"
+			fi
+		}
+		pin_linked NNTin/ao "https://github.com/$AO_REPO/commit/$(workflow_ref "$commit" "$AO_REPO")"
+		pin_linked pi-gen "https://github.com/$PIGEN_REPO/commit/$(workflow_ref "$commit" "$PIGEN_REPO")"
+		pin_linked emeet-pixyd "https://github.com/$EMEET_REPO/releases/tag/$(emeet_pin_version "$commit")"
+	else
+		fail "$msg"
+	fi
 fi
 
 printf '\nprevious tag: %s\n' "${prev:--}"

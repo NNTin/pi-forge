@@ -25,6 +25,18 @@ def image_details(path):
     return size, digest.hexdigest()
 
 
+def download_sha256(path):
+    # The hash of the .img.xz as downloaded, which is also the asset digest
+    # GitHub reports. Imager 2.1.0 does not read it (it checks extract_sha256);
+    # its create_local_json.py --verify-checksums compares local downloads
+    # with it, and the release checks compare it with the API digest.
+    digest = hashlib.sha256()
+    with open(path, "rb") as image:
+        while chunk := image.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("directory", type=Path)
@@ -94,6 +106,7 @@ def main():
             "extract_size": size,
             "extract_sha256": digest,
             "image_download_size": image.stat().st_size,
+            "image_download_sha256": download_sha256(image),
             "release_date": datetime.datetime.now(datetime.timezone.utc).date().isoformat(),
             "init_format": init_format,
             "devices": tags,
