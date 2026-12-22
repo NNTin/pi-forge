@@ -1,6 +1,7 @@
 #!/bin/sh
 # pubkey: print this machine's public key for the cameras and its fingerprint,
 # creating ~/.ssh/emeet-pixy-camera_ed25519 first if it does not exist.
+# shellcheck source-path=SCRIPTDIR source=common.sh
 . "$(dirname "$0")/common.sh"
 
 [ $# -eq 0 ] || { say "usage: ${0##*/}" >&2; exit 2; }

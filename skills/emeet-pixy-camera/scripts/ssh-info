@@ -1,6 +1,7 @@
 #!/bin/sh
 # ssh-info: list the camera entries this skill wrote to ~/.ssh/config, with the
 # values ssh resolves for them (ssh -G) and the URL of any open tunnel.
+# shellcheck source-path=SCRIPTDIR source=common.sh
 . "$(dirname "$0")/common.sh"
 
 [ $# -eq 0 ] || { say "usage: ${0##*/}" >&2; exit 2; }
