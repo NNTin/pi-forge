@@ -6,7 +6,7 @@ pkgs.runCommand "pi-forge-ao-host" { } ''
   archive=${ao-host}/ao-host-linux-arm64.tar.gz
   revision=${ao-host}/ao-revision
   if [[ ! -f $archive || ! -f $revision ]]; then
-    echo "pi-forge: no AO host bundle. An ao image cannot be built with the placeholder in nixos/ao-host." >&2
+    echo "pi-forge: no AO host bundle. An ao image cannot be built with the placeholder in os/nixos/ao-host." >&2
     echo "Add --override-input ao-host path:DIR, where DIR holds ao-host-linux-arm64.tar.gz and" >&2
     echo "ao-revision from the ao job of .github/workflows/images.yml." >&2
     exit 1

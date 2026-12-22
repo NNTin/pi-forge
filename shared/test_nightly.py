@@ -258,7 +258,7 @@ class FakeGhTest(unittest.TestCase):
         self.root = Path(temp.name)
         self.ws = self.root / "ws"
         self.ws.mkdir()
-        (self.ws / "image").symlink_to(HERE)
+        (self.ws / "shared").symlink_to(HERE)
         self.fake = self.root / "gh"
         (self.fake / "bin").mkdir(parents=True)
         (self.fake / "bin/gh").write_text(FAKE_GH)

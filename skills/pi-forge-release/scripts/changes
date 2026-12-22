@@ -21,10 +21,10 @@ git rev-parse --verify -q "$prev^{commit}" >/dev/null || die "$prev is not in th
 git rev-parse --verify -q "$commit^{commit}" >/dev/null || die "$commit is not in the local checkout (git fetch origin)"
 
 # Paths that can change a release asset: image contents, builds, pins and the
-# Imager manifests.
+# Imager manifests. Commits up to pi-forge#45 have them in image/ and nixos/.
 image_path() {
 	case $1 in
-	image/* | nixos/* | "$WORKFLOW") return 0 ;;
+	os/* | shared/* | image/* | nixos/* | "$WORKFLOW") return 0 ;;
 	*) return 1 ;;
 	esac
 }

@@ -82,8 +82,9 @@ both in one message when you can.
      NNTin/ao `main`;
    - pi-gen: `ref:` under `repository: RPi-Distro/pi-gen`, against its `arm64`
      branch;
-   - emeet-pixyd: `version` in `image/emeet-pixyd.pin`, which must equal the
-     version in `nixos/flake.nix`, against the latest emeet-pixyd release.
+   - emeet-pixyd: `version` in `os/raspios/emeet-pixyd.pin`, which must equal
+     the version in `os/nixos/flake.nix`, against the latest emeet-pixyd
+     release.
 
    For v0.3.0, AO `1746bc5` was kept although NNTin/ao `main` was one commit
    ahead. A bump is a change to the images: it goes through its own pull
@@ -116,7 +117,8 @@ git tag -l 'v*' --sort=-v:refname | head -1      # previous tag, e.g. v0.2.1
 
 It lists the commits on `main` since `PREV_TAG` (squash-merged PRs), oldest
 first, with the PR link and the paths each changed, and a hint from the paths
-(`image` for `image/`, `nixos/` and `images.yml`). The hint is only a start:
+(`image` for `os/`, `shared/` and `images.yml`, and for `image/` and `nixos/`,
+which held those files up to pi-forge#45). The hint is only a start:
 read each PR (`gh pr view N`) and classify it by the rule above. A change to
 `images.yml` that only touches CI (for example pull request triggers) is Misc;
 a change outside those paths that changes an image or a manifest is an image
@@ -159,7 +161,7 @@ step 4.
 ```
 
 It prints each pin, how far upstream is ahead (with the newer commits) and
-whether the emeet-pixyd pin file and `nixos/flake.nix` agree. A mismatch
+whether the emeet-pixyd pin file and `os/nixos/flake.nix` agree. A mismatch
 (exit 1) is a failure: stop and report.
 
 ### 4. Ask the maintainer
@@ -183,7 +185,7 @@ Then check the file as the workflow will (it must print
 file:
 
 ```sh
-python3 image/release-notes.py check releases NNTin/pi-forge TAG "$(git rev-parse BASE)"
+python3 shared/release-notes.py check releases NNTin/pi-forge TAG "$(git rev-parse BASE)"
 git add releases/TAG.md
 git commit -m "docs: release notes for TAG"
 git push -u origin release-notes-TAG
@@ -207,7 +209,7 @@ moved since the maintainer agreed; ask again about the commit. `preflight`
 checks that `TAG` is semver and above every existing tag, that no tag and no
 release (drafts included) exist for it on GitHub, that `COMMIT` is the head of
 `main` on GitHub and in the local `origin/main`, and that `releases/TAG.md` at
-`COMMIT` is valid (checked by `image/release-notes.py` of `COMMIT`, as the
+`COMMIT` is valid (checked by `shared/release-notes.py` of `COMMIT`, as the
 workflow will) and links the NNTin/ao, pi-gen and emeet-pixyd pins of `COMMIT`.
 Every line must be `ok`; otherwise stop and report. A notes problem is fixed
 with another pull request, then start this step again with its merge commit.
@@ -329,7 +331,7 @@ the release commit, since they are part of it: the workflow adds
 as the first pinned revision. (`releases/v0.3.0.md`, written after its tag,
 names it itself; the script then adds nothing.)
 
-`image/release-notes.py` checks the file: it starts with a `##` heading, has
+`shared/release-notes.py` checks the file: it starts with a `##` heading, has
 **Image changes** and **Pinned revisions** with at least one `- ` item each, no
 empty or repeated section, no level-1 heading and none of the headings of
 `common.md`. Other sections are allowed.
@@ -437,7 +439,7 @@ run deployed it, the maintainer can start the Pages workflow by hand
   2026-12-22). `site-check` only prints it.
 - **SHA256SUMS and download hashes changed after v0.3.0**
   ([pi-forge#26](https://github.com/NNTin/pi-forge/issues/26)).
-  `image/release-checksums.py` writes every `SHA256SUMS` line as
+  `shared/release-checksums.py` writes every `SHA256SUMS` line as
   `<sha256>  <name>`, `AO_REVISION` included, and the manifests give each
   image's `image_download_sha256`: the hash of the `.img.xz` as downloaded,
   so equal to the asset's API digest. Releases up to v0.3.0
@@ -483,7 +485,7 @@ left is removed by the next run. A run for the commit the published nightly
 already has builds nothing and succeeds. Nightly runs of a branch queue one
 behind another.
 
-Its body is composed by `image/release-notes.py nightly`, without a notes
+Its body is composed by `shared/release-notes.py nightly`, without a notes
 file: the source commit and build date, that the build is untested and
 unversioned, the commits since the newest published `v*` release, then
 `releases/common.md`. Its assets are those of a release (`EXPECTED_ASSETS`),
@@ -521,4 +523,4 @@ repository and fake `gh` and `curl` (`tests/fake-bin/`) that serve the v0.3.0
 data in `tests/fixtures/v0.3.0/` and refuse every call that could change
 GitHub. It also runs step 9 and the correction as written here. No network.
 The notes script and the workflow steps that use it are tested in
-`image/test_release_notes.py`.
+`shared/test_release_notes.py`.

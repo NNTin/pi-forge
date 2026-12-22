@@ -263,7 +263,7 @@ class WorkflowNotesTest(unittest.TestCase):
         # The checkout: the scripts and a releases/ directory, committed.
         self.ws = self.root / "ws"
         (self.ws / "releases").mkdir(parents=True)
-        (self.ws / "image").symlink_to(HERE)
+        (self.ws / "shared").symlink_to(HERE)
         (self.ws / "releases/common.md").write_text(COMMON)
         (self.ws / "releases/v1.2.3.md").write_text(NOTES)
         self.commit = self.git_commit()

@@ -21,12 +21,12 @@ PIGEN_BRANCH=arm64
 EMEET_REPO=LarsArtmann/emeet-pixyd
 
 WORKFLOW=.github/workflows/images.yml
-EMEET_PIN=image/emeet-pixyd.pin
-FLAKE=nixos/flake.nix
+EMEET_PIN=os/raspios/emeet-pixyd.pin
+FLAKE=os/nixos/flake.nix
 # The release notes (pi-forge#27): NOTES_DIR/TAG.md, followed by
 # NOTES_DIR/common.md, composed by NOTES_SCRIPT.
 NOTES_DIR=releases
-NOTES_SCRIPT=image/release-notes.py
+NOTES_SCRIPT=shared/release-notes.py
 # The website's feature table (pi-forge#28). site/build.py reads it from the
 # release's tag; a tag without it gets no table.
 FEATURES=site/features.json

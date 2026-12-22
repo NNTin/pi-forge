@@ -108,7 +108,7 @@ pi-gen ARM64 stages and an ARM64 GitHub-hosted runner.
 The AO bundle contains the fork-built daemon, ACP runtime and tmux. The
 workflow builds it once, for both OS families. The EMEET
 image uses the upstream ARM64 release of emeet-pixyd named, with its SHA-256,
-in `image/emeet-pixyd.pin`; its version must match `nixos/flake.nix`.
+in `os/raspios/emeet-pixyd.pin`; its version must match `os/nixos/flake.nix`.
 
 The GitHub release includes exact source revisions. Verify the SHA-256 checksum
 before flashing. Each compressed image must be smaller than 2 GiB.
@@ -199,7 +199,7 @@ an `ao` image only builds with the bundle from the workflow's `ao` job, in a
 directory holding `ao-host-linux-arm64.tar.gz` and `ao-revision`:
 
 ```sh
-nix build './nixos#images.rpi4-ao' --override-input ao-host path:/path/to/bundle
+nix build './os/nixos#images.rpi4-ao' --override-input ao-host path:/path/to/bundle
 ```
 
 1. Download and extract the workflow artifacts for your board. Keep the
@@ -207,7 +207,7 @@ nix build './nixos#images.rpi4-ao' --override-input ao-host path:/path/to/bundle
 2. From the repository root, generate a manifest that points to the local images.
 
    ```sh
-   python3 image/create-imager-manifest.py --nixos /path/to/downloaded-images
+   python3 shared/create-imager-manifest.py --nixos /path/to/downloaded-images
    ```
 
 3. In Raspberry Pi Imager 2.1 or later, open **App Options → Content
@@ -230,10 +230,10 @@ Keep the customized card private because the firmware partition holds the
 Imager settings.
 
 Run the first-boot test from the repository root with
-`nix build --print-build-logs ./nixos#checks.x86_64-linux.imager-first-boot`.
+`nix build --print-build-logs ./os/nixos#checks.x86_64-linux.imager-first-boot`.
 The test gives a NixOS VM an Imager-style FAT partition and checks the hostname,
 SSH login, and NetworkManager Wi-Fi profile before and after a reboot.
-`nix build --print-build-logs ./nixos#checks.x86_64-linux.emeet-pixyd-user`
+`nix build --print-build-logs ./os/nixos#checks.x86_64-linux.emeet-pixyd-user`
 boots a VM without a camera and checks that only the `pixy` service account
 runs emeet-pixyd, also after another user logs in.
 `checks.x86_64-linux.ao-service` evaluates the AO service and firewall of the

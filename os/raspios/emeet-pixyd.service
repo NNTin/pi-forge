@@ -1,4 +1,4 @@
-# Based on emeet-pixyd's NixOS module, as nixos/modules/emeet-pixyd.nix uses it.
+# Based on emeet-pixyd's NixOS module, as os/nixos/modules/emeet-pixyd.nix uses it.
 [Unit]
 Description=EMEET PIXY webcam daemon
 # User units are global: without this, every other account with a user manager
