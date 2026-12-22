@@ -273,8 +273,10 @@ started that was not skipped (see
 combined manifest (`https://nntin.xyz/pi-forge/imager/pi-forge-combined.rpi-imager-manifest`),
 the old manifest URL (`.../imager/pi-forge.rpi-imager-manifest`) and the home
 page show every image of `TAG`, and that the home page shows the feature
-table with as many features as `site/features.json` has at `TAG` in the local
-checkout (no table if `TAG` has no such file, as for releases up to v0.3.0).
+table of `site/features.json` at `TAG` in the local checkout, row for row:
+each feature with its group and the symbol of each cell (no table if `TAG` has
+no such file, as for releases up to v0.3.0). A difference is listed row by
+row.
 
 Pages starts when the image run completes and takes a few minutes. If it
 reports no Pages run, a run that is still queued or in progress, or an old
