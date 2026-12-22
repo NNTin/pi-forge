@@ -1,0 +1,59 @@
+{
+  "name": "pi-forge v0.3.0",
+  "tag_name": "v0.3.0",
+  "draft": false,
+  "prerelease": true,
+  "published_at": "2026-12-22T10:39:01Z",
+  "assets": [
+    {
+      "name": "AO_REVISION",
+      "size": 41,
+      "digest": "sha256:87032c205838d19c24398f5cc235cdd241f1849bb9644c4c038236053b2be359"
+    },
+    {
+      "name": "pi-forge-ao.img.xz",
+      "size": 695931884,
+      "digest": "sha256:c3c5dd626c3c0a770702f0394b47c6714c3a0a15edae42e2ad5b86fc331e8498"
+    },
+    {
+      "name": "pi-forge-emeet.img.xz",
+      "size": 784958260,
+      "digest": "sha256:b9140d1f443af983e29c740c8809946fffef4c8e2bff62e1b2fa19f3577b807b"
+    },
+    {
+      "name": "pi-forge-nixos-ao-rpi3.img.xz",
+      "size": 1479235348,
+      "digest": "sha256:ffa6c179b7dcca10a3f75d504e9b551e91817fb20d9e50ce36ae6b6f261a82cf"
+    },
+    {
+      "name": "pi-forge-nixos-ao-rpi4.img.xz",
+      "size": 1479402716,
+      "digest": "sha256:8663bae326a1c08420dc192d7399063d3b5b31d8691f1fdeda2c0832705a6bea"
+    },
+    {
+      "name": "pi-forge-nixos-emeet-rpi3.img.xz",
+      "size": 1535898540,
+      "digest": "sha256:165ea1950663e713491e03dba807ba7fddaf514cf001396d849751586ceea44c"
+    },
+    {
+      "name": "pi-forge-nixos-emeet-rpi4.img.xz",
+      "size": 1535928920,
+      "digest": "sha256:ea6dfbb045bc08191209a3dfeaf66f45b55ecee39360fe8d0a2ab20a526cd228"
+    },
+    {
+      "name": "pi-forge-nixos.rpi-imager-manifest",
+      "size": 2884,
+      "digest": "sha256:2be08bad2d90906ceec20db6e807a6f5edf83f24a6aff774aee684ce07b785a8"
+    },
+    {
+      "name": "pi-forge.rpi-imager-manifest",
+      "size": 1685,
+      "digest": "sha256:d8529a3fd35b1d287bd29fa0f97c7aba3ec92e156d3392648f398e6ee200686f"
+    },
+    {
+      "name": "SHA256SUMS",
+      "size": 767,
+      "digest": "sha256:0ab62180611ce0a20ec65955c00345234165afe3341274dcea6efc4a31d2b86d"
+    }
+  ]
+}

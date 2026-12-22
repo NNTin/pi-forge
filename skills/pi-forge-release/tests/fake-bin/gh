@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Fake gh for the pi-forge-release tests: answers only the read-only calls the
+# scripts make, from files under $FAKE_GH_DIR, and logs every call to
+# $FAKE_GH_LOG. Any other call (anything that could change GitHub) fails.
+#   gh api [--paginate] PATH    -> $FAKE_GH_DIR/api/<PATH, / ? = & as _>.json
+#   gh run list ... --workflow W -> $FAKE_GH_DIR/api/run-list-W.json
+#   gh release download TAG -R REPO -p NAME -D DIR -> copies assets/NAME
+set -u
+printf '%s\n' "$*" >>"${FAKE_GH_LOG:-/dev/null}"
+: "${FAKE_GH_DIR:?}"
+
+route() { printf '%s' "$1" | tr '/?=&' '____'; }
+
+case "${1:-} ${2:-}" in
+"api "*)
+	shift
+	[[ "${1:-}" == --paginate ]] && shift
+	[[ $# -eq 1 ]] || { echo "fake gh: unexpected api arguments: $*" >&2; exit 99; }
+	f="$FAKE_GH_DIR/api/$(route "$1").json"
+	if [[ -f "$f" ]]; then
+		cat "$f"
+		exit 0
+	fi
+	echo "gh: Not Found (HTTP 404)" >&2
+	exit 1
+	;;
+"run list")
+	shift 2
+	workflow=
+	while [[ $# -gt 0 ]]; do
+		case $1 in
+		--workflow) workflow=$2; shift 2 ;;
+		-R | --branch | -L | --json) shift 2 ;;
+		*) echo "fake gh: unexpected run list argument $1" >&2; exit 99 ;;
+		esac
+	done
+	cat "$FAKE_GH_DIR/api/run-list-$workflow.json"
+	;;
+"release download")
+	shift 3
+	name='' dir=.
+	while [[ $# -gt 0 ]]; do
+		case $1 in
+		-p) name=$2; shift 2 ;;
+		-D) dir=$2; shift 2 ;;
+		-R) shift 2 ;;
+		*) echo "fake gh: unexpected release download argument $1" >&2; exit 99 ;;
+		esac
+	done
+	[[ -f "$FAKE_GH_DIR/assets/$name" ]] || { echo "no asset $name" >&2; exit 1; }
+	cp "$FAKE_GH_DIR/assets/$name" "$dir/"
+	;;
+*)
+	echo "fake gh: refusing unexpected call: gh $*" >&2
+	exit 99
+	;;
+esac

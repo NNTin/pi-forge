@@ -1,0 +1,144 @@
+{
+  "imager": {
+    "devices": [
+      {
+        "name": "Raspberry Pi 3 Model B",
+        "description": "Model B v1.2",
+        "tags": [
+          "pi3-64bit"
+        ]
+      },
+      {
+        "name": "Raspberry Pi 4",
+        "description": "Model B",
+        "tags": [
+          "pi4-64bit"
+        ]
+      }
+    ]
+  },
+  "os_list": [
+    {
+      "name": "pi-forge AO v0.3.0",
+      "description": "Raspberry Pi OS Lite with NNTin AO",
+      "icon": "https://downloads.raspberrypi.com/raspios_armhf/Raspberry_Pi_OS_(32-bit).png",
+      "url": "https://github.com/NNTin/pi-forge/releases/download/v0.3.0/pi-forge-ao.img.xz",
+      "extract_size": 3489660928,
+      "extract_sha256": "00df4d301841c9a46dd693f1949bd958bab8c4cf86e7eb94b9c85b94a75af193",
+      "image_download_size": 695931884,
+      "release_date": "2026-12-22",
+      "init_format": "cloudinit-rpi",
+      "devices": [
+        "pi3-64bit",
+        "pi4-64bit"
+      ],
+      "capabilities": [
+        "passwordless_sudo"
+      ]
+    },
+    {
+      "name": "pi-forge EMEET v0.3.0",
+      "description": "Raspberry Pi OS Lite with emeet-pixyd",
+      "icon": "https://downloads.raspberrypi.com/raspios_armhf/Raspberry_Pi_OS_(32-bit).png",
+      "url": "https://github.com/NNTin/pi-forge/releases/download/v0.3.0/pi-forge-emeet.img.xz",
+      "extract_size": 3959422976,
+      "extract_sha256": "33237fb7458c1b35f34187af902a3c7afd175cf8342f37131d9d6d4af8c64c39",
+      "image_download_size": 784958260,
+      "release_date": "2026-12-22",
+      "init_format": "cloudinit-rpi",
+      "devices": [
+        "pi3-64bit",
+        "pi4-64bit"
+      ],
+      "capabilities": [
+        "passwordless_sudo"
+      ]
+    },
+    {
+      "name": "pi-forge NixOS AO (Raspberry Pi 3 Model B) v0.3.0",
+      "description": "64-bit NixOS with NNTin AO",
+      "icon": "https://nixos.org/favicon-48x48.png",
+      "url": "https://github.com/NNTin/pi-forge/releases/download/v0.3.0/pi-forge-nixos-ao-rpi3.img.xz",
+      "extract_size": 4771172352,
+      "extract_sha256": "a1ed7f0057d602738a5b2cccf63be99f8917d2025414a026aa22108b48538c9e",
+      "image_download_size": 1479235348,
+      "release_date": "2026-12-22",
+      "init_format": "cloudinit",
+      "devices": [
+        "pi3-64bit"
+      ],
+      "capabilities": [
+        "passwordless_sudo"
+      ]
+    },
+    {
+      "name": "pi-forge NixOS AO (Raspberry Pi 4) v0.3.0",
+      "description": "64-bit NixOS with NNTin AO",
+      "icon": "https://nixos.org/favicon-48x48.png",
+      "url": "https://github.com/NNTin/pi-forge/releases/download/v0.3.0/pi-forge-nixos-ao-rpi4.img.xz",
+      "extract_size": 4771172352,
+      "extract_sha256": "fd149d11f11cdc0654a5a2916f5e4a054719b347b583b19a199dc7e4e148b409",
+      "image_download_size": 1479402716,
+      "release_date": "2026-12-22",
+      "init_format": "cloudinit",
+      "devices": [
+        "pi4-64bit"
+      ],
+      "capabilities": [
+        "passwordless_sudo"
+      ]
+    },
+    {
+      "name": "pi-forge NixOS EMEET (Raspberry Pi 3 Model B) v0.3.0",
+      "description": "64-bit NixOS with emeet-pixyd",
+      "icon": "https://nixos.org/favicon-48x48.png",
+      "url": "https://github.com/NNTin/pi-forge/releases/download/v0.3.0/pi-forge-nixos-emeet-rpi3.img.xz",
+      "extract_size": 4977995776,
+      "extract_sha256": "745b6029ce0d3f5c17d53196e4f12eba1f201c3df9cb250f2b2ec013c4dd0c2c",
+      "image_download_size": 1535898540,
+      "release_date": "2026-12-22",
+      "init_format": "cloudinit",
+      "devices": [
+        "pi3-64bit"
+      ],
+      "capabilities": [
+        "passwordless_sudo"
+      ]
+    },
+    {
+      "name": "pi-forge NixOS EMEET (Raspberry Pi 4) v0.3.0",
+      "description": "64-bit NixOS with emeet-pixyd",
+      "icon": "https://nixos.org/favicon-48x48.png",
+      "url": "https://github.com/NNTin/pi-forge/releases/download/v0.3.0/pi-forge-nixos-emeet-rpi4.img.xz",
+      "extract_size": 4977995776,
+      "extract_sha256": "1d5f7c4afbe4d1016cbbe7bc23ef67e3162539ecdfd0cf5a330b0bf2ac9186a9",
+      "image_download_size": 1535928920,
+      "release_date": "2026-12-22",
+      "init_format": "cloudinit",
+      "devices": [
+        "pi4-64bit"
+      ],
+      "capabilities": [
+        "passwordless_sudo"
+      ]
+    },
+    {
+      "name": "Raspberry Pi OS Lite (64-bit)",
+      "description": "A port of Debian Trixie with no desktop environment (Compatible with Raspberry Pi 3/4/400/5)",
+      "icon": "https://downloads.raspberrypi.com/raspios_armhf/Raspberry_Pi_OS_(32-bit).png",
+      "url": "https://downloads.raspberrypi.com/raspios_lite_arm64/images/raspios_lite_arm64-2026-12-22/2026-12-22-raspios-trixie-arm64-lite.img.xz",
+      "extract_size": 3120562176,
+      "extract_sha256": "eeb76a2bec3d755afe14cca833dded457e31dbdc5048bfbef50d8d855d7c5d86",
+      "image_download_size": 558893912,
+      "release_date": "2026-12-22",
+      "init_format": "cloudinit-rpi",
+      "devices": [
+        "pi4-64bit",
+        "pi3-64bit"
+      ],
+      "capabilities": [
+        "rpi_connect"
+      ]
+    }
+  ]
+}

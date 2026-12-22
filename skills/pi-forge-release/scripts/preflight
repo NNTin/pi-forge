@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# preflight TAG COMMIT
+# Checks, read-only, that TAG can be released from COMMIT: TAG is a semver tag
+# vX.Y.Z above every existing v tag, no tag or release (draft included) named
+# TAG exists on GitHub, and COMMIT is the head of main on GitHub and in the
+# local checkout. Prints the previous tag for `changes`.
+# Exit status: 0 all checks passed, 1 a check failed, 2 usage or lookup error.
+here=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source-path=SCRIPTDIR source=common.sh
+. "$here/common.sh"
+
+[[ $# -eq 2 ]] || die "usage: preflight TAG COMMIT"
+tag=$1
+commit_arg=$2
+in_repo
+
+if is_semver_tag "$tag"; then
+	pass "$tag is a semver tag vX.Y.Z"
+else
+	fail "$tag is not a semver tag vX.Y.Z"
+fi
+
+refs=$(gh api --paginate "repos/$REPO/git/matching-refs/tags/v") || die "cannot list tags of $REPO"
+tags=$(jq -rs 'add // [] | .[].ref | sub("^refs/tags/"; "")' <<<"$refs")
+if grep -qxF -- "$tag" <<<"$tags"; then
+	fail "tag $tag already exists on GitHub; never move or delete it, pick another version"
+else
+	pass "no tag $tag on GitHub"
+fi
+
+releases=$(gh api --paginate "repos/$REPO/releases?per_page=100") || die "cannot list releases of $REPO"
+existing=$(jq -rs --arg t "$tag" 'add // [] | .[] | select(.tag_name == $t) |
+	"\(.name // "") draft=\(.draft) prerelease=\(.prerelease)"' <<<"$releases")
+if [[ -n "$existing" ]]; then
+	fail "a release for $tag already exists: $existing"
+else
+	pass "no release for $tag on GitHub"
+fi
+
+prev=$(grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' <<<"$tags" | grep -vxF -- "$tag" | sort -V | tail -1 || true)
+if [[ -z "$prev" ]]; then
+	note "no earlier vX.Y.Z tag"
+elif [[ "$(printf '%s\n%s\n' "$prev" "$tag" | sort -V | tail -1)" == "$tag" ]]; then
+	pass "$tag is above the previous tag $prev"
+else
+	fail "$tag is not above the previous tag $prev"
+fi
+
+if commit=$(git rev-parse --verify -q "$commit_arg^{commit}"); then
+	pass "commit $commit_arg is $commit"
+else
+	fail "commit $commit_arg is not in the local checkout (git fetch origin?)"
+	commit=
+fi
+
+main_json=$(gh api "repos/$REPO/commits/main") || die "cannot read main of $REPO"
+main=$(jq -r .sha <<<"$main_json")
+main_date=$(jq -r .commit.committer.date <<<"$main_json")
+if [[ -n "$commit" && "$commit" == "$main" ]]; then
+	pass "it is the head of main on GitHub ($(berlin "$main_date"))"
+else
+	fail "main on GitHub is $main, not ${commit:-$commit_arg}"
+fi
+
+if local_main=$(git rev-parse --verify -q origin/main) && [[ "$local_main" == "$main" ]]; then
+	pass "origin/main in the local checkout is up to date"
+else
+	fail "origin/main in the local checkout is ${local_main:-missing}, GitHub has $main (git fetch origin)"
+fi
+
+printf '\nprevious tag: %s\n' "${prev:--}"
+finish
