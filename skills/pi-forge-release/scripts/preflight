@@ -87,8 +87,8 @@ if [[ -n "$commit" ]]; then
 				fail "$notes does not link the $1 pin: $2"
 			fi
 		}
-		pin_linked NNTin/ao "https://github.com/$AO_REPO/commit/$(workflow_ref "$commit" "$AO_REPO")"
-		pin_linked pi-gen "https://github.com/$PIGEN_REPO/commit/$(workflow_ref "$commit" "$PIGEN_REPO")"
+		pin_linked NNTin/ao "https://github.com/$AO_REPO/commit/$(ao_pin "$commit")"
+		pin_linked pi-gen "https://github.com/$PIGEN_REPO/commit/$(pigen_pin "$commit")"
 		pin_linked emeet-pixyd "https://github.com/$EMEET_REPO/releases/tag/$(emeet_pin_version "$commit")"
 	else
 		fail "$msg"

@@ -78,12 +78,10 @@ both in one message when you can.
 
 1. **The pins, keep or bump, at every release**, each with its upstream
    comparison from `<skill>/scripts/pins` (step 3):
-   - NNTin/ao: `ref:` under `repository: NNTin/ao` in `images.yml`, against
-     NNTin/ao `main`;
-   - pi-gen: `ref:` under `repository: RPi-Distro/pi-gen`, against its `arm64`
-     branch;
-   - emeet-pixyd: `version` in `os/raspios/emeet-pixyd.pin`, which must equal
-     the version in `os/nixos/flake.nix`, against the latest emeet-pixyd
+   - NNTin/ao: `ao.revision` in `shared/pins.json`, against NNTin/ao `main`;
+   - pi-gen: `pi-gen.revision`, against its `arm64` branch;
+   - emeet-pixyd: `emeet-pixyd.version`, which must equal the version in
+     `os/nixos/flake.nix` and its `flake.lock`, against the latest emeet-pixyd
      release.
 
    For v0.3.0, AO `1746bc5` was kept although NNTin/ao `main` was one commit
@@ -161,8 +159,16 @@ step 4.
 ```
 
 It prints each pin, how far upstream is ahead (with the newer commits) and
-whether the emeet-pixyd pin file and `os/nixos/flake.nix` agree. A mismatch
-(exit 1) is a failure: stop and report.
+whether `shared/pins.json` and `os/nixos/flake.nix` name the same emeet-pixyd
+release. A mismatch (exit 1) is a failure: stop and report.
+
+`pins` reads any commit, also an old release such as `pins v0.3.0`: before
+[pi-forge#46](https://github.com/NNTin/pi-forge/issues/46) the NNTin/ao and
+pi-gen pins were the checkout `ref:` lines in `images.yml` and the emeet-pixyd
+pin was `emeet-pixyd.pin`, in `os/raspios/` and before
+[pi-forge#45](https://github.com/NNTin/pi-forge/issues/45) in `image/`, with
+the flake in `nixos/`. The output names the files it read. A commit from before
+the EMEET images has no emeet-pixyd pin; `pins` says so and does not fail.
 
 ### 4. Ask the maintainer
 
@@ -468,8 +474,9 @@ run deployed it, the maintainer can start the Pages workflow by hand
   than every release. `gh release list` shows it; the GitHub "Latest" badge,
   the website and the scripts never pick it.
 
-When the workflow's behaviour changes (as in #25, #26, #27 and #41), update
-this skill and its scripts in the same pull request.
+When the workflow's behaviour changes (as in #25, #26, #27 and #41), or the
+pins move (as in #45 and #46), update this skill and its scripts in the same
+pull request.
 
 ## The nightly prerelease
 
@@ -503,14 +510,19 @@ All read-only against GitHub. Exit status 0 means all checks passed, 1 a check
 failed, 2 a usage or lookup error.
 
 - `preflight TAG COMMIT`: preconditions for step 6, the notes at `COMMIT`
-  included; prints the previous tag.
+  included; prints the previous tag. `COMMIT` must be the head of `main`, so
+  it always has `shared/release-notes.py`; for an older commit that lacks the
+  script, `preflight` reports that instead of checking notes.
 - `changes PREV_TAG [COMMIT]`: changes since the previous tag, with paths and a
   hint; local git only. Exit 3 when no change touches image paths.
-- `pins [COMMIT]`: the pins and their upstream comparison.
+- `pins [COMMIT]`: the pins and their upstream comparison, for any commit:
+  from `shared/pins.json`, or from `images.yml` and `emeet-pixyd.pin` for a
+  commit from before pi-forge#46 (`scripts/common.sh` lists the places).
 - `verify-release TAG [COMMIT] [--body FILE]`: checks a published release,
   its body against the notes composed at the tagged commit, or against `FILE`
   after a correction; deterministic output to diff before and after a
-  correction. The expected asset list is
+  correction. It reads the NNTin/ao pin of the tagged commit as `pins` does,
+  so it also checks v0.3.0 and older releases. The expected asset list is
   `EXPECTED_ASSETS` in `scripts/common.sh`; a pull request that adds or removes
   release assets changes it too.
 - `site-check TAG`: the Pages run that deployed `TAG`, live manifests and the
@@ -521,6 +533,9 @@ failed, 2 a usage or lookup error.
 `bash <skill>/tests/run.sh` runs every script against a temporary git
 repository and fake `gh` and `curl` (`tests/fake-bin/`) that serve the v0.3.0
 data in `tests/fixtures/v0.3.0/` and refuse every call that could change
-GitHub. It also runs step 9 and the correction as written here. No network.
+GitHub. The repository has the pins where pi-forge had them at each time
+(`image/` and `nixos/` at v0.3.0, then `os/`, then `shared/pins.json`), and
+`pins` is tested on each. It also runs step 9 and the correction as written
+here. No network.
 The notes script and the workflow steps that use it are tested in
 `shared/test_release_notes.py`.

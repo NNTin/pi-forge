@@ -2,12 +2,16 @@
 # pins [COMMIT]
 # Shows the pins at COMMIT of the local checkout (default origin/main) and
 # compares each with upstream, read-only:
-#   NNTin/ao   ref: in images.yml   vs NNTin/ao main
-#   pi-gen     ref: in images.yml   vs RPi-Distro/pi-gen arm64
-#   emeet-pixyd os/raspios/emeet-pixyd.pin (must equal os/nixos/flake.nix) vs the
-#              latest emeet-pixyd release
+#   NNTin/ao     against NNTin/ao main
+#   pi-gen       against RPi-Distro/pi-gen arm64
+#   emeet-pixyd  against the latest emeet-pixyd release; its version must
+#                equal the one in the NixOS flake
+# COMMIT may be any commit: the pins are read from shared/pins.json or, for a
+# commit from before pi-forge#46, from where that commit has them (see
+# common.sh). A commit from before the EMEET images has no emeet-pixyd pin,
+# which is reported and is not a failure.
 # Show the result to the maintainer and ask whether to keep or bump each pin.
-# Exit status: 0 pins read, 1 the emeet-pixyd pin and flake.nix differ or a
+# Exit status: 0 pins read, 1 the emeet-pixyd pin and the flake differ or a
 # pin is missing, 2 usage or lookup error.
 here=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source-path=SCRIPTDIR source=common.sh
@@ -19,11 +23,13 @@ in_repo
 git rev-parse --verify -q "$commit^{commit}" >/dev/null || die "$commit is not in the local checkout (git fetch origin)"
 printf 'Pins at %s (%s)\n\n' "$commit" "$(git rev-parse --short "$commit^{commit}")"
 
+git_pins=$(git_pins_file "$commit") || die "$commit has neither $PINS nor $WORKFLOW"
+
 # compare_git LABEL REPOSITORY PIN BRANCH
 compare_git() {
 	local label=$1 repo=$2 pin=$3 branch=$4 json
 	if [[ -z "$pin" ]]; then
-		fail "$label: no ref: for $repo in $WORKFLOW"
+		fail "$label: no pin for $repo in $git_pins"
 		return
 	fi
 	printf '%s: %s (%s)\n' "$label" "${pin:0:7}" "$pin"
@@ -40,25 +46,51 @@ compare_git() {
 	printf '\n'
 }
 
-compare_git "NNTin/ao" "$AO_REPO" "$(workflow_ref "$commit" "$AO_REPO")" "$AO_BRANCH"
-compare_git "pi-gen" "$PIGEN_REPO" "$(workflow_ref "$commit" "$PIGEN_REPO")" "$PIGEN_BRANCH"
+ao=$(ao_pin "$commit")
+pigen=$(pigen_pin "$commit")
+compare_git "NNTin/ao" "$AO_REPO" "$ao" "$AO_BRANCH"
+compare_git "pi-gen" "$PIGEN_REPO" "$pigen" "$PIGEN_BRANCH"
 
-version=$(emeet_pin_version "$commit")
-sha=$(emeet_pin_sha256 "$commit")
-flake_version=$(flake_emeet_version "$commit")
-printf 'emeet-pixyd: %s (sha256 %s)\n' "${version:-?}" "${sha:-?}"
-printf '  https://github.com/%s/releases/tag/%s\n' "$EMEET_REPO" "$version"
-if [[ -n "$version" && "$version" == "$flake_version" ]]; then
-	pass "$EMEET_PIN and $FLAKE both use $version"
+# compare_emeet PIN_FILE FLAKE: PIN_FILE is empty for a commit from before the
+# Raspberry Pi OS EMEET image (pi-forge#15), where only the flake has a pin.
+compare_emeet() {
+	local pin_file=$1 flake=$2 version sha flake_version latest
+	flake_version=$(flake_emeet_version "$commit")
+	if [[ -z "$pin_file" ]]; then
+		version=$flake_version
+		printf 'emeet-pixyd: %s\n' "$version"
+		note "only $flake pins emeet-pixyd at this commit, which has no Raspberry Pi OS EMEET image"
+	else
+		version=$(emeet_pin_version "$commit")
+		sha=$(emeet_pin_sha256 "$commit")
+		if [[ -z "$version" || -z "$sha" ]]; then
+			fail "emeet-pixyd: $pin_file lacks the version or the SHA-256"
+			return
+		fi
+		printf 'emeet-pixyd: %s (sha256 %s)\n' "$version" "$sha"
+		if [[ "$version" == "$flake_version" ]]; then
+			pass "$pin_file and $flake both use $version"
+		else
+			fail "$pin_file has $version, ${flake:-the NixOS flake} has ${flake_version:-nothing}; they must match"
+		fi
+	fi
+	printf '  https://github.com/%s/releases/tag/%s\n' "$EMEET_REPO" "$version"
+	latest=$(gh api "repos/$EMEET_REPO/releases/latest") || die "cannot read the latest $EMEET_REPO release"
+	jq -r --arg v "$version" --arg pins "$PINS" --arg flake "${FLAKES[0]}" '
+		"  latest release: \(.tag_name), published \(.published_at[0:10])" +
+		(if .tag_name == $v then " (the pin)" else
+			"\n  https://github.com/LarsArtmann/emeet-pixyd/releases/tag/\(.tag_name)" +
+			"\n  A bump changes emeet-pixyd.version and emeet-pixyd.linux_arm64_sha256 (from that" +
+			"\n  release'"'"'s checksums.txt) in \($pins), and the version in \($flake) and its" +
+			"\n  flake.lock (nix flake update emeet-pixyd). python3 shared/pins.py check compares them." end)' <<<"$latest"
+}
+
+emeet_pin=$(emeet_pin_file "$commit") || emeet_pin=
+flake=$(flake_file "$commit") || flake=
+if [[ -z "$emeet_pin" && -z "$(flake_emeet_version "$commit")" ]]; then
+	note "emeet-pixyd: not pinned at this commit, which has no EMEET image"
 else
-	fail "$EMEET_PIN has ${version:-nothing}, $FLAKE has ${flake_version:-nothing}; they must match"
+	compare_emeet "$emeet_pin" "$flake"
 fi
-latest=$(gh api "repos/$EMEET_REPO/releases/latest") || die "cannot read the latest $EMEET_REPO release"
-jq -r --arg v "$version" '
-	"  latest release: \(.tag_name), published \(.published_at[0:10])" +
-	(if .tag_name == $v then " (the pin)" else
-		"\n  https://github.com/LarsArtmann/emeet-pixyd/releases/tag/\(.tag_name)" +
-		"\n  A bump changes the version and sha256 (from that release'"'"'s checksums.txt) in " +
-		"os/raspios/emeet-pixyd.pin and the version in os/nixos/flake.nix (and flake.lock)." end)' <<<"$latest"
 
 finish

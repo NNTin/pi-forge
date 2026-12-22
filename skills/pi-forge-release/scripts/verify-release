@@ -12,8 +12,8 @@
 #   - every SHA256SUMS line has the form "<sha256>  <asset name>", matches
 #     the asset's API digest, and SHA256SUMS lists every asset but itself;
 #   - the downloaded files match their API digests;
-#   - AO_REVISION equals the NNTin/ao pin in images.yml at the tagged commit
-#     (read from the local checkout);
+#   - AO_REVISION equals the NNTin/ao pin at the tagged commit (read from the
+#     local checkout: shared/pins.json, or images.yml before pi-forge#46);
 #   - every manifest entry points at releases/download/TAG/, names TAG, offers
 #     passwordless_sudo, has image_download_size equal to the asset size and
 #     image_download_sha256 equal to the asset's API digest, and every image
@@ -226,7 +226,7 @@ if [[ -f "$tmp/dl/AO_REVISION" ]]; then
 	if ! git cat-file -e "$tagged^{commit}" 2>/dev/null; then
 		fail "commit $tagged is not in the local checkout (git fetch origin), cannot read the AO pin"
 	else
-		pin=$(workflow_ref "$tagged" "$AO_REPO")
+		pin=$(ao_pin "$tagged")
 		if [[ -n "$pin" && "$rev" == "$pin" ]]; then
 			pass "AO_REVISION $rev equals the NNTin/ao pin"
 		else

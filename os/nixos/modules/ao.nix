@@ -1,14 +1,16 @@
-# The NNTin AO host, as on the Raspberry Pi OS AO image (os/raspios/ao.service
-# and os/raspios/stage-ao).
+# The NNTin AO host, as on the Raspberry Pi OS AO image (os/raspios/stage-ao).
+# Both read the service's settings from shared/services.json; what is set
+# here beyond them is for NixOS only.
 {
   config,
+  lib,
   pkgs,
   ao-host,
   ...
 }:
 let
   bundle = import ../packages/ao-host.nix { inherit pkgs ao-host; };
-  home = "/var/lib/ao";
+  settings = (builtins.fromJSON (builtins.readFile ../../../shared/services.json)).ao;
 in
 {
   config = {
@@ -21,28 +23,25 @@ in
       libraries = [ pkgs.stdenv.cc.cc ];
     };
 
-    users.users.ao = {
+    users.users.${settings.user} = {
       isSystemUser = true;
-      group = "ao";
-      inherit home;
+      group = settings.group;
+      home = settings.home;
       createHome = true;
     };
-    users.groups.ao = { };
+    users.groups.${settings.group} = { };
 
     systemd.tmpfiles.rules = [ "L+ /opt/ao-host - - - - ${bundle}" ];
 
     systemd.services.ao = {
-      description = "NNTin AO host";
-      after = [ "network-online.target" ];
-      wants = [ "network-online.target" ];
-      wantedBy = [ "multi-user.target" ];
+      description = settings.description;
+      after = settings.after;
+      wants = settings.wants;
+      wantedBy = settings.wanted_by;
       restartTriggers = [ bundle ];
-      # systemd appends /bin (and /sbin) to each entry.
-      path = [
-        "${home}/.local"
-        "${home}/.ao"
-        "/opt/ao-host/resources/acp-runtime/node"
-        "/opt/ao-host/resources/tmux"
+      # The shared settings name the bin directories; NixOS appends /bin (and
+      # /sbin) to each entry of `path` itself.
+      path = map (lib.removeSuffix "/bin") settings.path ++ [
         pkgs.bash
         pkgs.git
         pkgs.openssh
@@ -60,8 +59,8 @@ in
         "/run/current-system/sw"
       ];
       environment = {
-        HOME = home;
-        AO_PORT = "3001";
+        HOME = settings.home;
+        AO_PORT = toString settings.port;
         # AO opens terminals with $SHELL. The account's shell is nologin.
         SHELL = "/run/current-system/sw/bin/bash";
         # A service does not inherit the login-shell variables that nix-ld sets.
@@ -69,12 +68,12 @@ in
         NIX_LD_LIBRARY_PATH = config.environment.sessionVariables.NIX_LD_LIBRARY_PATH;
       };
       serviceConfig = {
-        Type = "simple";
-        User = "ao";
-        Group = "ao";
-        ExecStart = "/opt/ao-host/resources/daemon/ao daemon";
-        Restart = "on-failure";
-        RestartSec = 5;
+        Type = settings.type;
+        User = settings.user;
+        Group = settings.group;
+        ExecStart = settings.exec_start;
+        Restart = settings.restart;
+        RestartSec = settings.restart_sec;
       };
     };
   };

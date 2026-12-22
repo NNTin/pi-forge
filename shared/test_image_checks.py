@@ -1,0 +1,263 @@
+"""shared/image-checks.sh: the checks both verify-image.sh scripts share.
+
+Opening an image needs root and a loop device, so the image workflow covers
+that. These tests run the checks themselves on directories that stand for a
+mounted root file system.
+"""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+import pins
+
+HERE = Path(__file__).resolve().parent
+LIBRARY = HERE / "image-checks.sh"
+VERIFY_SCRIPTS = sorted(HERE.parent.glob("os/*/verify-image.sh"))
+GIB = 1024**3
+
+
+def run(snippet, *args):
+    """Run a bash snippet with the library sourced, as the scripts source it."""
+    return subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", f'. "$0"\n{snippet}', str(LIBRARY), *map(str, args)],
+        capture_output=True, text=True,
+    )
+
+
+class ImageChecksTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name) / "root"
+        self.root.mkdir()
+
+    def write(self, path, content="x", mode=0o644):
+        target = self.root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content)
+        target.chmod(mode)
+        return target
+
+    def assert_ok(self, result, message):
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(message, result.stdout)
+
+    def assert_fails(self, result, message):
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertTrue(result.stderr.startswith("FAIL: "), result.stderr)
+        self.assertIn(message, result.stderr)
+
+
+class ImageSizeTest(ImageChecksTest):
+    def image(self, size):
+        path = self.root / "image.img.xz"
+        path.touch()
+        os.truncate(path, size)  # sparse: no data is written
+        return path
+
+    def check(self, size):
+        return run('check_image_size "$1"', self.image(size))
+
+    def test_an_image_below_2_gib_passes(self):
+        self.assert_ok(self.check(1), "ok: the compressed image is smaller than 2 GiB (1 bytes)")
+        self.assert_ok(self.check(2 * GIB - 1), "smaller than 2 GiB (2147483647 bytes)")
+
+    def test_an_image_of_2_gib_or_more_fails(self):
+        self.assert_fails(self.check(2 * GIB), f"{self.root}/image.img.xz is 2147483648 bytes")
+        self.assert_fails(self.check(3 * GIB), "an image must be smaller than 2 GiB")
+
+    def test_an_empty_or_missing_image_fails(self):
+        self.assert_fails(self.check(0), f"{self.root}/image.img.xz is missing or empty")
+        self.assert_fails(run('check_image_size "$1"', self.root / "none.img.xz"), "is missing or empty")
+
+    def test_a_link_is_measured_by_the_image_it_points_at(self):
+        self.image(2 * GIB)
+        (self.root / "link.img.xz").symlink_to("image.img.xz")
+        self.assert_fails(run('check_image_size "$1"', self.root / "link.img.xz"), "is 2147483648 bytes")
+
+
+class DeviceIdentityTest(ImageChecksTest):
+    def check(self):
+        return run('check_no_device_identity "$1"', self.root)
+
+    def test_a_root_without_credentials_passes(self):
+        self.write("etc/ssh/sshd_config")
+        self.write("etc/ssh/ssh_host_keys_are_made_at_first_boot.txt")
+        self.write("etc/NetworkManager/system-connections/.keep")
+        self.assert_ok(self.check(), "ok: no SSH host keys, authorized keys, network connections or machine ID")
+
+    def test_a_credential_anywhere_in_the_root_fails(self):
+        for path in (
+            "etc/ssh/ssh_host_ed25519_key",
+            "etc/ssh/ssh_host_rsa_key.pub",
+            "var/lib/cloud/ssh_host_ecdsa_key",
+            "home/pi/.ssh/authorized_keys",
+            "root/.ssh/authorized_keys",
+            "etc/NetworkManager/system-connections/home.nmconnection",
+            "nix/store/abc-wifi/home.nmconnection",
+        ):
+            with self.subTest(path=path):
+                credential = self.write(path)
+                self.assert_fails(self.check(), f"credential or connection file in the image: /{path}")
+                credential.unlink()
+
+    def test_a_machine_id_that_first_boot_replaces_passes(self):
+        for content in ("", "\n", "uninitialized\n"):
+            with self.subTest(content=content):
+                self.write("etc/machine-id", content)
+                self.assert_ok(self.check(), "ok: no SSH host keys")
+
+    def test_a_machine_id_fails(self):
+        self.write("etc/machine-id", "0123456789abcdef0123456789abcdef\n")
+        self.assert_fails(self.check(), "the image has a machine ID")
+
+
+class ComponentsTest(ImageChecksTest):
+    STUBS = "\n".join(
+        f'{name}() {{ echo "{name}"; }}' for name in ("check_ao", "check_no_ao", "check_emeet", "check_no_emeet")
+    )
+
+    def called(self, variant, stubs=STUBS):
+        return run(f'{stubs}\ncheck_components "$1"', variant)
+
+    def test_each_variant_has_its_component_and_no_other(self):
+        for variant, checks in {
+            "ao": ["check_ao", "check_no_emeet"],
+            "emeet": ["check_no_ao", "check_emeet"],
+            "base": ["check_no_ao", "check_no_emeet"],
+        }.items():
+            with self.subTest(variant=variant):
+                result = self.called(variant)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.split(), checks)
+
+    def test_a_failing_check_fails_the_script(self):
+        result = self.called("ao", self.STUBS + '\ncheck_no_emeet() { fail "emeet-pixyd in the ao image"; }')
+        self.assert_fails(result, "emeet-pixyd in the ao image")
+
+    def test_a_script_without_a_check_fails(self):
+        result = self.called("emeet", "check_no_ao() { :; }")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("check_emeet", result.stderr)
+
+
+class RequireAbsentTest(ImageChecksTest):
+    def check(self, *patterns):
+        return run('require_absent "AO file in the emeet image" "$@"; echo absent', self.root, *patterns)
+
+    def test_passes_when_nothing_matches(self):
+        self.write("opt/other/file")
+        (self.root / "nix/store").mkdir(parents=True)
+        self.assert_ok(self.check("opt/ao-host", "nix/store/*-pi-forge-ao-host", "var/lib/ao"), "absent")
+
+    def test_fails_for_a_file_a_directory_and_a_dangling_link(self):
+        self.write("etc/systemd/system/ao.service")
+        self.assert_fails(self.check("opt/ao-host", "etc/systemd/system/ao.service"), "AO file in the emeet image: /etc/systemd/system/ao.service")
+        (self.root / "opt/ao-host").mkdir(parents=True)
+        self.assert_fails(self.check("opt/ao-host"), "AO file in the emeet image: /opt/ao-host")
+        wants = self.root / "etc/systemd/system/multi-user.target.wants"
+        wants.mkdir()
+        (wants / "ao.service").symlink_to("/etc/systemd/system/missing.service")
+        self.assert_fails(self.check("etc/systemd/system/multi-user.target.wants/ao.service"), "multi-user.target.wants/ao.service")
+
+    def test_fails_for_a_match_of_a_pattern(self):
+        (self.root / "nix/store/0abc-pi-forge-ao-host").mkdir(parents=True)
+        (self.root / "nix/store/1def-unit-ao.service").mkdir()
+        self.assert_fails(self.check("nix/store/*-pi-forge-ao-host"), "AO file in the emeet image: /nix/store/0abc-pi-forge-ao-host")
+        self.assert_fails(self.check("opt/ao-host", "nix/store/*-unit-ao.service"), "/nix/store/1def-unit-ao.service")
+        self.assert_ok(self.check("nix/store/*-emeet-pixyd-*"), "absent")
+
+
+class AoBundleTest(ImageChecksTest):
+    PROGRAMS = ("daemon/ao", "acp-runtime/node/bin/node", "tmux/bin/tmux")
+
+    def setUp(self):
+        super().setUp()
+        self.pinned = pins.get(pins.load(), "ao.revision")
+        for program in self.PROGRAMS:
+            self.write(f"opt/ao-host/resources/{program}", mode=0o755)
+        self.revision = self.write("opt/ao-host/REVISION", self.pinned + "\n")
+
+    def check(self):
+        return run('check_ao_bundle "$1"', self.root / "opt/ao-host")
+
+    def test_the_bundle_of_the_pinned_commit_passes(self):
+        self.assert_ok(self.check(), f"ok: AO bundle present, REVISION is the pinned commit {self.pinned}")
+
+    def test_a_missing_or_non_executable_program_fails(self):
+        for program in self.PROGRAMS:
+            path = self.root / "opt/ao-host/resources" / program
+            for change in (lambda: path.chmod(0o644), path.unlink):
+                with self.subTest(program=program, change=change):
+                    change()
+                    self.assert_fails(self.check(), f"the AO bundle lacks an executable resources/{program}")
+            self.write(f"opt/ao-host/resources/{program}", mode=0o755)
+
+    def test_a_bundle_of_another_commit_fails(self):
+        self.revision.write_text("0" * 40 + "\n")
+        self.assert_fails(self.check(), f"the AO bundle is from {'0' * 40}, but shared/pins.json pins {self.pinned}")
+
+    def test_a_bundle_without_a_revision_fails(self):
+        self.revision.write_text("")
+        self.assert_fails(self.check(), "the AO bundle has no REVISION")
+        self.revision.unlink()
+        self.assert_fails(self.check(), "the AO bundle has no REVISION")
+
+
+class VerifyScriptsTest(unittest.TestCase):
+    """Both verify-image.sh scripts run every shared check."""
+
+    def test_there_is_a_script_for_each_operating_system(self):
+        self.assertEqual([p.parent.name for p in VERIFY_SCRIPTS], ["nixos", "raspios"])
+
+    def test_each_script_sources_the_library_and_runs_its_checks(self):
+        for script in VERIFY_SCRIPTS:
+            lines = script.read_text(encoding="utf-8").splitlines()
+            with self.subTest(script=script.parent.name):
+                self.assertIn('. "$script_dir/../../shared/image-checks.sh"', lines)
+                for call in (
+                    'check_image_size "$image"',
+                    'open_image "$image"',
+                    'check_no_device_identity "$root"',
+                    'check_components "$variant"',
+                ):
+                    self.assertEqual(lines.count(call), 1, call)
+                for function in ("check_ao", "check_no_ao", "check_emeet", "check_no_emeet"):
+                    self.assertEqual(lines.count(f"{function}() {{"), 1, function)
+                self.assertEqual(sum(line.strip().startswith("check_ao_bundle ") for line in lines), 1)
+
+    def test_the_workflow_verifies_every_image_with_its_script(self):
+        workflow = (HERE.parent / ".github/workflows/images.yml").read_text(encoding="utf-8")
+        self.assertIn('sudo bash os/raspios/verify-image.sh "$image" "$variant"\n', workflow)
+        self.assertIn(
+            'sudo bash os/nixos/verify-image.sh "release/pi-forge-nixos-${variant}-${board}.img.xz" "$variant"\n',
+            workflow,
+        )
+        # The scripts check the size; the workflow has no size check of its own.
+        self.assertNotIn("2147483648", workflow)
+
+    def test_each_script_rejects_a_wrong_call_before_it_needs_root(self):
+        for script in VERIFY_SCRIPTS:
+            for args in ([], ["image.img.xz"], ["image.img.xz", "desktop"], ["image.img.xz", "ao", "extra"]):
+                with self.subTest(script=script.parent.name, args=args):
+                    result = subprocess.run(["bash", str(script), *args], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn("Usage:", result.stderr)
+
+    def test_each_script_checks_the_size_before_it_opens_the_image(self):
+        with tempfile.TemporaryDirectory() as temp:
+            image = Path(temp) / "image.img.xz"
+            image.touch()
+            os.truncate(image, 2 * GIB)
+            for script in VERIFY_SCRIPTS:
+                with self.subTest(script=script.parent.name):
+                    result = subprocess.run(["bash", str(script), str(image), "ao"], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn("FAIL: ", result.stderr)
+                    self.assertIn("an image must be smaller than 2 GiB", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

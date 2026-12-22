@@ -100,6 +100,12 @@
             );
           };
           ao-service-vm = pkgs.testers.runNixOSTest (import ./tests/ao-service-vm.nix { });
+          emeet-udev-rules = import ./tests/emeet-udev-rules.nix {
+            inherit lib pkgs;
+            configurations = lib.genAttrs [ "rpi3-emeet" "rpi4-emeet" ] (
+              name: self.nixosConfigurations.${name}.config
+            );
+          };
           # Building an ao image without the bundle must say what is missing.
           ao-host-placeholder =
             pkgs.runCommand "pi-forge-ao-host-placeholder"

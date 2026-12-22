@@ -21,6 +21,7 @@ export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.invalid
 
 AO_PIN=1746bc5f95e11ccb17cfc4fc1bb9b6c57bd5d832
 PIGEN_PIN=ac7da68984dee90bee0e581a3dd2af067ec824bd
+EMEET_SHA256=df582d5b495326f2caea0870bcd4635587435c4f135c0492d92bad9071e4061d
 
 tmp_root=$(mktemp -d)
 trap 'rm -rf "$tmp_root"' EXIT
@@ -42,17 +43,21 @@ has() { if grep -qF -- "$1" <<<"$out"; then ok "$2"; else fail "$2: output lacks
 lacks() { if grep -qF -- "$1" <<<"$out"; then fail "$2: output has: $1"; else ok "$2"; fi; }
 
 # ------------------------------------------------------------ test repository
-# v0.2.1 -> (#30 website) -> (#31 manifest) = v0.3.0 -> (#32 skill)
-#   -> (#33 notes for v0.3.1) = main -> (notes for v0.4.0) = V040_COMMIT
+# v0.2.1 -> (#30 website) -> (#31 manifest) = v0.3.0 -> (#45 layout) = OS_COMMIT
+#   -> (#46 pins) = PINS_COMMIT -> (#32 skill) -> (#33 notes for v0.3.1) = main
+#   -> (notes for v0.4.0) = V040_COMMIT
 # and, also on top of main, (#34 pi-gen config) -> (#35 checksums) = LAYOUT_COMMIT.
-# #31 is in image/, the layout up to pi-forge#45; #34 and #35 are in os/ and
-# shared/, the layout since.
-# The first commit has this checkout's release-notes.py and releases/common.md.
+# The pins are where pi-forge had them at each time:
+#   up to v0.3.0     checkout refs in images.yml, image/emeet-pixyd.pin and
+#                    nixos/flake.nix;
+#   OS_COMMIT        the same files in os/raspios/ and os/nixos/ (pi-forge#45);
+#   from PINS_COMMIT shared/pins.json and os/nixos/flake.nix (pi-forge#46).
+# OS_COMMIT also adds this checkout's release-notes.py and releases/common.md.
 
 REPO_DIR=$tmp_root/repo
 git init -q -b main "$REPO_DIR"
-write_pins() { # AO PIGEN EMEET_PIN_VERSION FLAKE_VERSION
-	mkdir -p "$REPO_DIR/.github/workflows" "$REPO_DIR/os/raspios" "$REPO_DIR/os/nixos" "$REPO_DIR/shared"
+write_workflow() { # AO_REF PIGEN_REF
+	mkdir -p "$REPO_DIR/.github/workflows"
 	cat >"$REPO_DIR/.github/workflows/images.yml" <<-EOF
 	jobs:
 	  ao:
@@ -73,8 +78,27 @@ write_pins() { # AO PIGEN EMEET_PIN_VERSION FLAKE_VERSION
 	          ref: $2
 	          path: pi-gen
 	EOF
-	printf '# pin\nversion=%s\nsha256=df582d5b495326f2caea0870bcd4635587435c4f135c0492d92bad9071e4061d\n' "$3" >"$REPO_DIR/os/raspios/emeet-pixyd.pin"
-	printf '{\n  inputs = {\n    emeet-pixyd.url = "github:LarsArtmann/emeet-pixyd/%s";\n  };\n}\n' "$4" >"$REPO_DIR/os/nixos/flake.nix"
+}
+write_flake() { # DIRECTORY VERSION
+	mkdir -p "$REPO_DIR/$1"
+	printf '{\n  inputs = {\n    emeet-pixyd.url = "github:LarsArtmann/emeet-pixyd/%s";\n  };\n}\n' "$2" >"$REPO_DIR/$1/flake.nix"
+}
+# write_old_pins PIN_DIRECTORY FLAKE_DIRECTORY: the pins before pi-forge#46.
+write_old_pins() {
+	write_workflow "$AO_PIN" "$PIGEN_PIN"
+	mkdir -p "$REPO_DIR/$1"
+	printf '# pin\nversion=v0.7.0\nsha256=%s\n' "$EMEET_SHA256" >"$REPO_DIR/$1/emeet-pixyd.pin"
+	write_flake "$2" v0.7.0
+}
+# write_pins: the pins since pi-forge#46. The workflow reads them in a step.
+write_pins() {
+	# shellcheck disable=SC2016 # a workflow expression, not a shell one
+	write_workflow '${{ steps.pins.outputs.revision }}' '${{ steps.pins.outputs.revision }}'
+	mkdir -p "$REPO_DIR/shared"
+	jq -n --arg ao "$AO_PIN" --arg pigen "$PIGEN_PIN" --arg sha "$EMEET_SHA256" '{
+		ao: {revision: $ao}, "pi-gen": {revision: $pigen},
+		"emeet-pixyd": {version: "v0.7.0", linux_arm64_sha256: $sha}}' >"$REPO_DIR/shared/pins.json"
+	write_flake os/nixos v0.7.0
 }
 commit_file() { # PATH SUBJECT
 	mkdir -p "$(dirname "$REPO_DIR/$1")"
@@ -105,16 +129,25 @@ commit_notes() { # TAG SUBJECT [TEXT]: writes releases/TAG.md and commits it
 	git -C "$REPO_DIR" add -A
 	git -C "$REPO_DIR" commit -q -m "$2"
 }
-write_pins "$AO_PIN" "$PIGEN_PIN" v0.7.0 v0.7.0
-mkdir -p "$REPO_DIR/releases"
-cp "$root/shared/release-notes.py" "$REPO_DIR/shared/"
-cp "$root/releases/common.md" "$REPO_DIR/releases/"
+write_old_pins image nixos
 commit_file README.md "chore: initial"
 git -C "$REPO_DIR" tag -a v0.2.1 -m "pi-forge v0.2.1"
 commit_file site/build.py "fix: publish the old Imager URL again (#30)"
 commit_file image/create-imager-manifest.py "feat: offer passwordless sudo (#31)"
 RELEASE_COMMIT=$(git -C "$REPO_DIR" rev-parse HEAD)
 git -C "$REPO_DIR" tag -a v0.3.0 -m "pi-forge v0.3.0"
+mkdir -p "$REPO_DIR/os" "$REPO_DIR/shared" "$REPO_DIR/releases"
+git -C "$REPO_DIR" mv image os/raspios
+git -C "$REPO_DIR" mv nixos os/nixos
+git -C "$REPO_DIR" mv os/raspios/create-imager-manifest.py shared/
+cp "$root/shared/release-notes.py" "$REPO_DIR/shared/"
+cp "$root/releases/common.md" "$REPO_DIR/releases/"
+commit_file README.md "refactor: move image/ and nixos/ to os/ and shared/ (#45)"
+OS_COMMIT=$(git -C "$REPO_DIR" rev-parse HEAD)
+git -C "$REPO_DIR" rm -q os/raspios/emeet-pixyd.pin
+write_pins
+commit_file README.md "refactor: shared pins (#46)"
+PINS_COMMIT=$(git -C "$REPO_DIR" rev-parse HEAD)
 commit_file skills/x/SKILL.md "feat: add an agent skill (#32)"
 commit_notes v0.3.1 "docs: release notes for v0.3.1 (#33)"
 MAIN=$(git -C "$REPO_DIR" rev-parse HEAD)
@@ -128,6 +161,18 @@ LAYOUT_COMMIT=$(git -C "$REPO_DIR" rev-parse HEAD)
 git -C "$REPO_DIR" update-ref refs/test/layout "$LAYOUT_COMMIT"
 git -C "$REPO_DIR" reset -q --hard "$MAIN"
 git -C "$REPO_DIR" update-ref refs/remotes/origin/main "$MAIN"
+
+# commit_on BASE COMMAND...: sets CASE to a commit on top of BASE with what
+# COMMAND changes in the work tree; main stays where it is.
+commit_on() {
+	git -C "$REPO_DIR" reset -q --hard "$1"
+	shift
+	(cd "$REPO_DIR" && "$@")
+	git -C "$REPO_DIR" add -A
+	git -C "$REPO_DIR" commit -q -m "test: a case"
+	CASE=$(git -C "$REPO_DIR" rev-parse HEAD)
+	git -C "$REPO_DIR" reset -q --hard "$MAIN"
+}
 
 # compose TAG COMMIT OUT: the body the image workflow composes at COMMIT.
 compose() {
@@ -227,7 +272,7 @@ has "format: up to v0.3.0, before pi-forge#26" "verify-release: v0.3.0 is checke
 has "note  AO_REVISION is not in SHA256SUMS (up to v0.3.0, pi-forge#26)" "verify-release: AO_REVISION note"
 has "note  manifests up to v0.3.0 carry no image_download_sha256" "verify-release: download hash note"
 has 'ok    pi-forge-nixos.rpi-imager-manifest: "pi-forge NixOS AO (Raspberry Pi 4) v0.3.0" -> v0.3.0/pi-forge-nixos-ao-rpi4.img.xz, size matches, passwordless_sudo' "verify-release: v0.3.0 entries without a download hash"
-has "ok    AO_REVISION $AO_PIN equals the NNTin/ao pin" "verify-release: AO_REVISION vs pin"
+has "ok    AO_REVISION $AO_PIN equals the NNTin/ao pin" "verify-release: AO_REVISION vs the pin in v0.3.0's images.yml"
 has "published: 2026-12-22 11:39 CET" "verify-release: time in Europe/Berlin"
 has 'ok    every image is listed once in the manifests' "verify-release: manifests cover the images"
 has "note  the body is not compared: notes up to v0.3.0 were edited by hand after publishing (pi-forge#27)" "verify-release: v0.3.0 body note"
@@ -388,10 +433,19 @@ expect_rc 1 "verify-release: an empty body"
 has "FAIL  the body differs" "verify-release: reports the empty body"
 
 new_github_current
-tag_at "$RELEASE_COMMIT"
+tag_at "$PINS_COMMIT"
 run verify-release v0.4.0
 expect_rc 1 "verify-release: no notes at the tagged commit"
 has "FAIL  cannot compose the body at the tagged commit: no release notes for v0.4.0: releases/v0.4.0.md does not exist at this commit" "verify-release: names the missing notes"
+has "ok    AO_REVISION $AO_PIN equals the NNTin/ao pin" "verify-release: AO_REVISION vs the pin in pins.json"
+
+# A commit from before the notes script was in shared/ (pi-forge#45).
+new_github_current
+tag_at "$RELEASE_COMMIT"
+run verify-release v0.4.0
+expect_rc 1 "verify-release: no notes script at the tagged commit"
+has "FAIL  no releases/ or shared/release-notes.py at the tagged commit, cannot compose the body" "verify-release: names the missing notes script"
+has "ok    AO_REVISION $AO_PIN equals the NNTin/ao pin" "verify-release: AO_REVISION vs the pin in an old images.yml"
 
 new_github_current
 edit_release '.body |= sub("Offer passwordless sudo"; "Offer sudo")'
@@ -407,41 +461,117 @@ run verify-release v0.4.0 --notes x
 expect_rc 2 "verify-release: unknown option"
 
 # ------------------------------------------------------------ pins
+# The pins are read from where each commit has them.
 
 new_github
-run pins v0.3.0
-expect_rc 0 "pins: v0.3.0"
+run pins
+expect_rc 0 "pins: origin/main, with shared/pins.json"
+has "Pins at origin/main (${MAIN:0:7})" "pins: the default commit is origin/main"
+has "NNTin/ao: ${AO_PIN:0:7} ($AO_PIN)" "pins: NNTin/ao pin from pins.json"
 has "NNTin/ao main: ahead, 1 ahead, 0 behind" "pins: NNTin/ao comparison"
 has "d084076 2026-12-21 feat(nntin): run the AO host without a persistent volume" "pins: lists the newer AO commit"
+has "pi-gen: ${PIGEN_PIN:0:7} ($PIGEN_PIN)" "pins: pi-gen pin from pins.json"
 has "RPi-Distro/pi-gen arm64: identical, 0 ahead, 0 behind" "pins: pi-gen comparison"
-has "ok    os/raspios/emeet-pixyd.pin and os/nixos/flake.nix both use v0.7.0" "pins: emeet pin matches the flake"
+has "emeet-pixyd: v0.7.0 (sha256 $EMEET_SHA256)" "pins: emeet-pixyd pin from pins.json"
+has "ok    shared/pins.json and os/nixos/flake.nix both use v0.7.0" "pins: pins.json matches the flake"
 has "latest release: v0.7.0, published 2026-12-14 (the pin)" "pins: emeet latest release"
 read_only_calls pins
+current=$out
+
+# pins_like_main COMMIT NAME: the pins of an older layout are the same pins.
+pins_like_main() {
+	run pins "$1"
+	expect_rc 0 "pins: $2"
+	if [[ "$(sed 1d <<<"$out")" == "$(sed -e 1d -e "s|ok    shared/pins.json and os/nixos/flake.nix|$3|" <<<"$current")" ]]; then
+		ok "pins: $2 shows the pins as origin/main does"
+	else
+		fail "pins: $2 differs from origin/main beyond the file names"
+	fi
+}
+new_github
+pins_like_main v0.3.0 "v0.3.0, with image/ and nixos/" "ok    image/emeet-pixyd.pin and nixos/flake.nix"
+has "ok    image/emeet-pixyd.pin and nixos/flake.nix both use v0.7.0" "pins: the pin file in image/ matches the flake in nixos/"
+pins_like_main "$OS_COMMIT" "pi-forge#45, with os/raspios/ and os/nixos/" "ok    os/raspios/emeet-pixyd.pin and os/nixos/flake.nix"
+has "ok    os/raspios/emeet-pixyd.pin and os/nixos/flake.nix both use v0.7.0" "pins: the pin file in os/raspios/ matches the flake"
+pins_like_main "$PINS_COMMIT" "pi-forge#46" "ok    shared/pins.json and os/nixos/flake.nix"
 
 new_github
 jq '.tag_name = "v0.8.0"' "$fixtures/api/emeet-latest.json" >"$G/api/repos_LarsArtmann_emeet-pixyd_releases_latest.json"
-run pins v0.3.0
+run pins
 expect_rc 0 "pins: newer emeet-pixyd release"
 has "latest release: v0.8.0" "pins: shows the newer release"
-has "A bump changes the version and sha256" "pins: explains a bump"
+has "A bump changes emeet-pixyd.version and emeet-pixyd.linux_arm64_sha256" "pins: explains a bump"
+has "in shared/pins.json, and the version in os/nixos/flake.nix and its" "pins: names the files of a bump"
 
+# The emeet-pixyd pin and the flake differ, in each layout.
 new_github
-write_pins "$AO_PIN" "$PIGEN_PIN" v0.7.0 v0.6.0
-git -C "$REPO_DIR" add -A && git -C "$REPO_DIR" commit -q -m "test: flake mismatch"
-run pins HEAD
-expect_rc 1 "pins: pin file and flake differ"
-has "FAIL  os/raspios/emeet-pixyd.pin has v0.7.0, os/nixos/flake.nix has v0.6.0" "pins: reports the mismatch"
-git -C "$REPO_DIR" reset -q --hard "$MAIN"
+commit_on "$MAIN" sed -i 's|/v0.7.0"|/v0.6.0"|' os/nixos/flake.nix
+run pins "$CASE"
+expect_rc 1 "pins: pins.json and the flake differ"
+has "FAIL  shared/pins.json has v0.7.0, os/nixos/flake.nix has v0.6.0; they must match" "pins: reports the mismatch with pins.json"
+commit_on "$OS_COMMIT" sed -i 's|^version=.*|version=v0.6.0|' os/raspios/emeet-pixyd.pin
+run pins "$CASE"
+expect_rc 1 "pins: the pin file in os/raspios/ and the flake differ"
+has "FAIL  os/raspios/emeet-pixyd.pin has v0.6.0, os/nixos/flake.nix has v0.7.0; they must match" "pins: reports the mismatch in os/"
+commit_on v0.3.0 sed -i 's|/v0.7.0"|/v0.6.0"|' nixos/flake.nix
+run pins "$CASE"
+expect_rc 1 "pins: the pin file in image/ and the flake differ"
+has "FAIL  image/emeet-pixyd.pin has v0.7.0, nixos/flake.nix has v0.6.0; they must match" "pins: reports the mismatch in image/"
+commit_on "$MAIN" git rm -q os/nixos/flake.nix
+run pins "$CASE"
+expect_rc 1 "pins: pins.json without a flake"
+has "FAIL  shared/pins.json has v0.7.0, the NixOS flake has nothing; they must match" "pins: reports the missing flake"
 
-# The parser also reads the real workflow of this repository.
+# Commits from before the EMEET images.
+new_github
+commit_on v0.2.1 git rm -q image/emeet-pixyd.pin
+flake_only=$CASE
+run pins "$flake_only"
+expect_rc 0 "pins: a commit from before the Raspberry Pi OS EMEET image"
+has "NNTin/ao: ${AO_PIN:0:7} ($AO_PIN)" "pins: its NNTin/ao pin"
+has "emeet-pixyd: v0.7.0" "pins: its emeet-pixyd version, from the flake"
+has "note  only nixos/flake.nix pins emeet-pixyd at this commit, which has no Raspberry Pi OS EMEET image" "pins: says only the flake pins it"
+has "latest release: v0.7.0, published 2026-12-14 (the pin)" "pins: still compares with the latest release"
+lacks "FAIL" "pins: no failure without a pin file"
+commit_on "$flake_only" git rm -q nixos/flake.nix
+run pins "$CASE"
+expect_rc 0 "pins: a commit from before the EMEET images"
+has "pi-gen: ${PIGEN_PIN:0:7} ($PIGEN_PIN)" "pins: its pi-gen pin"
+has "note  emeet-pixyd: not pinned at this commit, which has no EMEET image" "pins: says emeet-pixyd is not pinned"
+lacks "latest release" "pins: no emeet-pixyd comparison without a pin"
+
+# A missing or unreadable pin.
+new_github
+commit_on "$MAIN" sed -i 's|"ao"|"a0"|' shared/pins.json
+run pins "$CASE"
+expect_rc 1 "pins: pins.json without the NNTin/ao pin"
+has "FAIL  NNTin/ao: no pin for NNTin/ao in shared/pins.json" "pins: names pins.json"
+has "RPi-Distro/pi-gen arm64: identical" "pins: still compares the other pins"
+commit_on "$MAIN" sed -i 's|"linux_arm64_sha256"|"sha256"|' shared/pins.json
+run pins "$CASE"
+expect_rc 1 "pins: pins.json without the emeet-pixyd SHA-256"
+has "FAIL  emeet-pixyd: shared/pins.json lacks the version or the SHA-256" "pins: reports the incomplete emeet-pixyd pin"
+commit_on v0.3.0 sed -i '/repository: RPi-Distro/,/ref:/s|ref: .*|path: pi-gen|' .github/workflows/images.yml
+run pins "$CASE"
+expect_rc 1 "pins: an old workflow without the pi-gen ref"
+has "FAIL  pi-gen: no pin for RPi-Distro/pi-gen in .github/workflows/images.yml" "pins: names images.yml"
+commit_on "$MAIN" sh -c 'echo "not JSON" >shared/pins.json'
+run pins "$CASE"
+expect_rc 2 "pins: pins.json that is not JSON"
+has "pins: cannot read shared/pins.json at $CASE" "pins: reports the unreadable file"
+run pins no-such-commit
+expect_rc 2 "pins: unknown commit"
+
+# The readers also read the real pins of this repository.
 real=$(cd "$here" && git rev-parse --show-toplevel 2>/dev/null) || real=
-if [[ -n "$real" && -f "$real/.github/workflows/images.yml" ]]; then
+if [[ -n "$real" && -f "$real/shared/pins.json" ]]; then
 	# shellcheck source-path=SCRIPTDIR source=../scripts/common.sh
-	out=$(cd "$real" && . "$scripts/common.sh" && for r in NNTin/ao RPi-Distro/pi-gen; do workflow_ref HEAD "$r"; done; emeet_pin_version HEAD; flake_emeet_version HEAD)
-	if [[ $(grep -cE '^[0-9a-f]{40}$' <<<"$out") -eq 2 && $(sed -n 3p <<<"$out") == "$(sed -n 4p <<<"$out")" && -n "$(sed -n 3p <<<"$out")" ]]; then
-		ok "pins: parses this repository's images.yml, pin file and flake.nix"
+	out=$(cd "$real" && . "$scripts/common.sh" && ao_pin HEAD && pigen_pin HEAD && emeet_pin_version HEAD && flake_emeet_version HEAD && emeet_pin_sha256 HEAD)
+	if [[ $(sed -n 1,2p <<<"$out" | grep -cE '^[0-9a-f]{40}$') -eq 2 && $(sed -n 3p <<<"$out") == "$(sed -n 4p <<<"$out")" &&
+		$(sed -n 3p <<<"$out") == v* && $(sed -n 5p <<<"$out") =~ ^[0-9a-f]{64}$ ]]; then
+		ok "pins: reads this repository's pins and flake.nix"
 	else
-		fail "pins: cannot parse this repository's pins"
+		fail "pins: cannot read this repository's pins"
 	fi
 fi
 
@@ -456,15 +586,17 @@ has "    image/create-imager-manifest.py" "changes: changed paths"
 has "2 change(s) since v0.2.1, 1 with image paths." "changes: summary"
 if [[ "$(grep -n '(#30)' <<<"$out" | cut -d: -f1)" -lt "$(grep -n '(#31)' <<<"$out" | cut -d: -f1)" ]]; then ok "changes: oldest first"; else fail "changes: order"; fi
 
-run changes v0.3.0
-expect_rc 3 "changes: only misc since v0.3.0"
+run changes "$PINS_COMMIT"
+expect_rc 3 "changes: only misc since the pins moved"
+has "2 change(s) since $PINS_COMMIT, 0 with image paths." "changes: counts the misc changes"
 has "no release is warranted" "changes: says no release is warranted"
 
 run changes v0.3.0 "$LAYOUT_COMMIT"
 expect_rc 0 "changes: v0.3.0..LAYOUT_COMMIT has image changes"
+has "refactor: shared pins (#46)  [hint: image]" "changes: shared/pins.json change is image"
 has "feat: a larger root partition (#34)  [hint: image]" "changes: os/ change is image"
 has "fix: sort SHA256SUMS (#35)  [hint: image]" "changes: shared/ change is image"
-has "4 change(s) since v0.3.0, 2 with image paths." "changes: summary in the os/ and shared/ layout"
+has "6 change(s) since v0.3.0, 4 with image paths." "changes: summary in the os/ and shared/ layout"
 
 run changes v0.0.1
 expect_rc 2 "changes: unknown tag"
