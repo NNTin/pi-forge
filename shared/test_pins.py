@@ -3,6 +3,7 @@ import copy
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -135,6 +136,64 @@ class FlakeCheckTest(TempDirTest):
         (self.dir / "flake.nix").write_text(FLAKE % "v1.2.3")
         (self.dir / "flake.lock").write_text(json.dumps({"nodes": {"root": {"inputs": {}}}, "root": "root"}))
         self.assertEqual(len(pins.flake_problems(PINS, self.dir / "flake.nix")), 2)
+
+
+    def test_a_missing_flake_nix_is_an_error(self):
+        (self.dir / "flake.lock").write_text(json.dumps(lock()))
+        with self.assertRaisesRegex(pins.PinError, r"cannot read .*flake\.nix"):
+            pins.flake_problems(PINS, self.dir / "flake.nix")
+
+    def test_a_missing_flake_lock_is_an_error(self):
+        (self.dir / "flake.nix").write_text(FLAKE % "v1.2.3")
+        with self.assertRaisesRegex(pins.PinError, r"cannot read .*flake\.lock"):
+            pins.flake_problems(PINS, self.dir / "flake.nix")
+
+    def test_a_lock_without_the_expected_keys_is_an_error(self):
+        (self.dir / "flake.nix").write_text(FLAKE % "v1.2.3")
+        complete = lock()
+        cases = {
+            "not JSON": ("{", "is not JSON"),
+            "a list": ("[]", "is not a flake.lock"),
+            "no nodes": (json.dumps({"root": "root"}), "is not a flake.lock"),
+            "no root": (json.dumps({"nodes": complete["nodes"]}), "is not a flake.lock"),
+            "no root node": (json.dumps({"nodes": {}, "root": "root"}), "is not a flake.lock"),
+            "no root inputs": (json.dumps({"nodes": {"root": {}}, "root": "root"}), "is not a flake.lock"),
+            "inputs that are a list": (json.dumps({"nodes": {"root": {"inputs": []}}, "root": "root"}), "is not a flake.lock"),
+        }
+        for name, (content, message) in cases.items():
+            with self.subTest(case=name):
+                (self.dir / "flake.lock").write_text(content)
+                with self.assertRaisesRegex(pins.PinError, message):
+                    pins.flake_problems(PINS, self.dir / "flake.nix")
+
+    def test_a_locked_input_without_the_expected_keys_is_a_problem(self):
+        (self.dir / "flake.nix").write_text(FLAKE % "v1.2.3")
+        for node in ({}, {"locked": "x", "original": None}, "emeet-pixyd"):
+            with self.subTest(node=node):
+                content = lock()
+                content["nodes"]["emeet-pixyd"] = node
+                (self.dir / "flake.lock").write_text(json.dumps(content))
+                self.assertEqual(len(pins.flake_problems(PINS, self.dir / "flake.nix")), 2)
+
+    def test_the_script_reports_an_unreadable_flake_without_a_traceback(self):
+        # A copy of the script in a tree of its own, with the pins but no flake.
+        (self.dir / "shared").mkdir()
+        (self.dir / "os/nixos").mkdir(parents=True)
+        script = shutil.copy(SCRIPT, self.dir / "shared")
+        (self.dir / "shared/pins.json").write_text(json.dumps(PINS))
+        for write in (
+            lambda: None,
+            lambda: (self.dir / "os/nixos/flake.nix").write_text(FLAKE % "v1.2.3"),
+            lambda: (self.dir / "os/nixos/flake.lock").write_text("{}"),
+        ):
+            write()
+            result = subprocess.run([sys.executable, script, "check"], capture_output=True, text=True)
+            with self.subTest(stderr=result.stderr):
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, "")
+                self.assertTrue(result.stderr.startswith("pins: "), result.stderr)
+                self.assertEqual(len(result.stderr.splitlines()), 1)
+                self.assertNotIn("Traceback", result.stderr)
 
 
 class RepositoryTest(unittest.TestCase):

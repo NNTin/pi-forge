@@ -71,21 +71,48 @@ def get(pins, key):
     return pins[name][field]
 
 
+def read(path):
+    try:
+        return Path(path).read_text(encoding="utf-8")
+    except OSError as error:
+        raise PinError(f"cannot read {path}: {error}") from error
+
+
+def locked_inputs(lock_path):
+    """The nodes of a flake.lock and the names its root gives its inputs."""
+    try:
+        lock = json.loads(read(lock_path))
+        nodes = lock["nodes"]
+        inputs = nodes[lock["root"]]["inputs"]
+    except ValueError as error:
+        raise PinError(f"{lock_path} is not JSON: {error}") from error
+    except (KeyError, TypeError) as error:
+        raise PinError(f"{lock_path} is not a flake.lock: it has no nodes, root or root inputs") from error
+    if not isinstance(nodes, dict) or not isinstance(inputs, dict):
+        raise PinError(f"{lock_path} is not a flake.lock: its nodes or root inputs are not objects")
+    return nodes, inputs
+
+
 def flake_problems(pins, flake=FLAKE):
-    """How flake.nix and the flake.lock beside it differ from the pins."""
+    """How flake.nix and the flake.lock beside it differ from the pins.
+
+    Raises PinError when one of the two cannot be read at all.
+    """
     flake = Path(flake)
     lock_path = flake.with_name("flake.lock")
     version = pins["emeet-pixyd"]["version"]
     problems = []
 
-    urls = re.findall(r'^\s*emeet-pixyd\.url\s*=\s*"([^"]*)";', flake.read_text(encoding="utf-8"), re.M)
+    urls = re.findall(r'^\s*emeet-pixyd\.url\s*=\s*"([^"]*)";', read(flake), re.M)
     wanted = f"github:{EMEET_PIXYD}/{version}"
     if urls != [wanted]:
         found = ", ".join(urls) or "no emeet-pixyd.url"
         problems.append(f"{flake.name} has {found}, the pins need {wanted}")
 
-    lock = json.loads(lock_path.read_text(encoding="utf-8"))
-    node = lock["nodes"].get(lock["nodes"][lock["root"]]["inputs"].get("emeet-pixyd"), {})
+    nodes, inputs = locked_inputs(lock_path)
+    node = nodes.get(inputs.get("emeet-pixyd"))
+    if not isinstance(node, dict):
+        node = {}
     owner, repo = EMEET_PIXYD.split("/")
     original = {"type": "github", "owner": owner, "repo": repo, "ref": version}
     if node.get("original") != original:
@@ -93,7 +120,9 @@ def flake_problems(pins, flake=FLAKE):
             f"{lock_path.name} locks emeet-pixyd from {node.get('original')}, the pins need"
             f" {original}: run `nix flake update emeet-pixyd` in {flake.parent.name}/"
         )
-    locked = node.get("locked", {})
+    locked = node.get("locked")
+    if not isinstance(locked, dict):
+        locked = {}
     if (locked.get("owner"), locked.get("repo")) != (owner, repo) or not re.fullmatch(
         COMMIT, str(locked.get("rev"))
     ):
