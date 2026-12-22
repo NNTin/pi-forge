@@ -5,6 +5,7 @@
 #   gh api [--paginate] PATH    -> $FAKE_GH_DIR/api/<PATH, / ? = & as _>.json
 #   gh run list ... --workflow W -> $FAKE_GH_DIR/api/run-list-W.json
 #   gh release download TAG -R REPO -p NAME -D DIR -> copies assets/NAME
+#   gh release view TAG --json body --jq .body -> the body of the release
 set -u
 printf '%s\n' "$*" >>"${FAKE_GH_LOG:-/dev/null}"
 : "${FAKE_GH_DIR:?}"
@@ -49,6 +50,12 @@ case "${1:-} ${2:-}" in
 	done
 	[[ -f "$FAKE_GH_DIR/assets/$name" ]] || { echo "no asset $name" >&2; exit 1; }
 	cp "$FAKE_GH_DIR/assets/$name" "$dir/"
+	;;
+"release view")
+	[[ $# -eq 7 && "$4 $5 $6 $7" == "--json body --jq .body" ]] || { echo "fake gh: unexpected release view: $*" >&2; exit 99; }
+	f="$FAKE_GH_DIR/api/repos_NNTin_pi-forge_releases_tags_$3.json"
+	[[ -f "$f" ]] || { echo "release not found" >&2; exit 1; }
+	jq -r '.body // ""' "$f"
 	;;
 *)
 	echo "fake gh: refusing unexpected call: gh $*" >&2

@@ -3,12 +3,14 @@
 # gh and curl are fakes (tests/fake-bin) that serve the v0.3.0 data in
 # tests/fixtures/v0.3.0 and refuse every call that could change anything, and
 # git runs on a temporary repository.
-# Needs: bash, git, jq, coreutils.
+# Needs: bash, git, jq, python3, coreutils.
 # Usage: bash tests/run.sh
 set -u
 
 here=$(cd "$(dirname "$0")" && pwd)
 scripts=$(cd "$here/../scripts" && pwd)
+# The pi-forge checkout this skill is part of: its notes script and common.md.
+root=$(cd "$here/../../.." && pwd)
 fixtures=$here/fixtures/v0.3.0
 PATH="$here/fake-bin:$PATH"
 export PATH
@@ -40,7 +42,9 @@ has() { if grep -qF -- "$1" <<<"$out"; then ok "$2"; else fail "$2: output lacks
 lacks() { if grep -qF -- "$1" <<<"$out"; then fail "$2: output has: $1"; else ok "$2"; fi; }
 
 # ------------------------------------------------------------ test repository
-# v0.2.1 -> (#30 website) -> (#31 manifest) = v0.3.0 -> (#32 skill) = main
+# v0.2.1 -> (#30 website) -> (#31 manifest) = v0.3.0 -> (#32 skill)
+#   -> (#33 notes for v0.3.1) = main -> (notes for v0.4.0) = V040_COMMIT
+# The first commit has this checkout's release-notes.py and releases/common.md.
 
 REPO_DIR=$tmp_root/repo
 git init -q -b main "$REPO_DIR"
@@ -75,7 +79,33 @@ commit_file() { # PATH SUBJECT
 	git -C "$REPO_DIR" add -A
 	git -C "$REPO_DIR" commit -q -m "$2"
 }
+# notes_md AO PIGEN EMEET: release notes as the skill's template has them.
+notes_md() {
+	cat <<-EOF
+	## Image changes
+
+	- Offer passwordless sudo ([#31](https://github.com/NNTin/pi-forge/pull/31)).
+
+	## Pinned revisions
+
+	- NNTin/ao [\`${1:0:7}\`](https://github.com/NNTin/ao/commit/$1)
+	- pi-gen [\`${2:0:7}\`](https://github.com/RPi-Distro/pi-gen/commit/$2)
+	- emeet-pixyd [\`$3\`](https://github.com/LarsArtmann/emeet-pixyd/releases/tag/$3)
+
+	## Misc (no image impact)
+
+	- An agent skill ([#32](https://github.com/NNTin/pi-forge/pull/32)).
+	EOF
+}
+commit_notes() { # TAG SUBJECT [TEXT]: writes releases/TAG.md and commits it
+	printf '%s\n' "${3:-$(notes_md "$AO_PIN" "$PIGEN_PIN" v0.7.0)}" >"$REPO_DIR/releases/$1.md"
+	git -C "$REPO_DIR" add -A
+	git -C "$REPO_DIR" commit -q -m "$2"
+}
 write_pins "$AO_PIN" "$PIGEN_PIN" v0.7.0 v0.7.0
+mkdir -p "$REPO_DIR/releases"
+cp "$root/image/release-notes.py" "$REPO_DIR/image/"
+cp "$root/releases/common.md" "$REPO_DIR/releases/"
 commit_file README.md "chore: initial"
 git -C "$REPO_DIR" tag -a v0.2.1 -m "pi-forge v0.2.1"
 commit_file site/build.py "fix: publish the old Imager URL again (#30)"
@@ -83,8 +113,21 @@ commit_file image/create-imager-manifest.py "feat: offer passwordless sudo (#31)
 RELEASE_COMMIT=$(git -C "$REPO_DIR" rev-parse HEAD)
 git -C "$REPO_DIR" tag -a v0.3.0 -m "pi-forge v0.3.0"
 commit_file skills/x/SKILL.md "feat: add an agent skill (#32)"
+commit_notes v0.3.1 "docs: release notes for v0.3.1 (#33)"
 MAIN=$(git -C "$REPO_DIR" rev-parse HEAD)
+commit_notes v0.4.0 "docs: release notes for v0.4.0"
+V040_COMMIT=$(git -C "$REPO_DIR" rev-parse HEAD)
+git -C "$REPO_DIR" update-ref refs/test/v0.4.0 "$V040_COMMIT"
+git -C "$REPO_DIR" reset -q --hard "$MAIN"
 git -C "$REPO_DIR" update-ref refs/remotes/origin/main "$MAIN"
+
+# compose TAG COMMIT OUT: the body the image workflow composes at COMMIT.
+compose() {
+	local d
+	d=$(mktemp -d "$tmp_root/compose.XXXXXX")
+	git -C "$REPO_DIR" archive "$2" releases image/release-notes.py | tar -x -C "$d"
+	python3 "$d/image/release-notes.py" compose "$d/releases" NNTin/pi-forge "$1" "$2" "$3"
+}
 
 # ------------------------------------------------------------ fake GitHub
 
@@ -111,13 +154,16 @@ new_github() {
 }
 # new_github_current: a release after v0.3.0 (v0.4.0), made from the v0.3.0
 # data as the workflow now writes it (pi-forge#26): SHA256SUMS with plain
-# names and an AO_REVISION line, manifests with image_download_sha256.
+# names and an AO_REVISION line, manifests with image_download_sha256; its
+# body is composed from releases/v0.4.0.md at V040_COMMIT (pi-forge#27).
 new_github_current() {
 	new_github
 	T=v0.4.0
 	jq '.tag_name = "v0.4.0" | .name = "pi-forge v0.4.0"' "$G/api/repos_NNTin_pi-forge_releases_tags_v0.3.0.json" >"$(REL)"
 	rm "$G/api/repos_NNTin_pi-forge_releases_tags_v0.3.0.json"
-	printf '{"sha":"%s"}\n' "$RELEASE_COMMIT" >"$G/api/repos_NNTin_pi-forge_commits_v0.4.0.json"
+	tag_at "$V040_COMMIT"
+	compose v0.4.0 "$V040_COMMIT" "$G/body.md"
+	set_body "$G/body.md"
 	local digests m
 	digests=$(jq '[.assets[] | {(.name): (.digest | ltrimstr("sha256:"))}] | add' "$(REL)")
 	for m in pi-forge.rpi-imager-manifest pi-forge-nixos.rpi-imager-manifest; do
@@ -130,6 +176,8 @@ new_github_current() {
 	printf '%s  AO_REVISION\n' "$(sha256sum "$G/assets/AO_REVISION" | cut -d' ' -f1)" >>"$G/assets/SHA256SUMS"
 	reseal pi-forge.rpi-imager-manifest pi-forge-nixos.rpi-imager-manifest
 }
+tag_at() { printf '{"sha":"%s"}\n' "$1" >"$G/api/repos_NNTin_pi-forge_commits_$T.json"; }
+set_body() { jq --rawfile b "$1" '.body = $b' "$(REL)" >"$G/r.json" && mv "$G/r.json" "$(REL)"; }
 set_main() { printf '{"sha":"%s","commit":{"committer":{"date":"2026-12-22T09:27:00Z"}}}\n' "$1" >"$G/api/repos_NNTin_pi-forge_commits_main.json"; }
 REL() { printf '%s' "$G/api/repos_NNTin_pi-forge_releases_tags_$T.json"; }
 edit_release() { jq "$1" "$(REL)" >"$G/r.json" && mv "$G/r.json" "$(REL)"; }
@@ -151,7 +199,7 @@ edit_manifest() { # NAME JQ
 	reseal "$1"
 }
 read_only_calls() {
-	if grep -vE '^(api (--paginate )?repos/[^ ]+|run list .*|release download .*|curl .*)$' "$FAKE_GH_LOG" ||
+	if grep -vE '^(api (--paginate )?repos/[^ ]+|run list .*|release (download|view) .*|curl .*)$' "$FAKE_GH_LOG" ||
 		grep -E -- ' (-X|--method|-f|-F|--field|--raw-field|--input)( |$)' "$FAKE_GH_LOG"; then
 		out=$(cat "$FAKE_GH_LOG")
 		fail "$1: a call that is not read-only"
@@ -174,6 +222,7 @@ has 'ok    pi-forge-nixos.rpi-imager-manifest: "pi-forge NixOS AO (Raspberry Pi 
 has "ok    AO_REVISION $AO_PIN equals the NNTin/ao pin" "verify-release: AO_REVISION vs pin"
 has "published: 2026-12-22 11:39 CET" "verify-release: time in Europe/Berlin"
 has 'ok    every image is listed once in the manifests' "verify-release: manifests cover the images"
+has "note  the body is not compared: notes up to v0.3.0 were edited by hand after publishing (pi-forge#27)" "verify-release: v0.3.0 body note"
 if grep -q 'img\.xz' <(grep '^release download' "$FAKE_GH_LOG"); then fail "verify-release: downloaded an image"; else ok "verify-release: downloads no image"; fi
 read_only_calls verify-release
 first=$out
@@ -259,8 +308,9 @@ has 'FAIL  pi-forge-nixos.rpi-imager-manifest: "pi-forge NixOS AO (Raspberry Pi 
 # A release after v0.3.0, in the format of pi-forge#26.
 
 new_github_current
-run verify-release v0.4.0 "$RELEASE_COMMIT"
+run verify-release v0.4.0 "$V040_COMMIT"
 expect_rc 0 "verify-release: a release after v0.3.0 passes"
+has "ok    the body equals the body composed from releases/v0.4.0.md at the tagged commit" "verify-release: body = composed body"
 has "format: after v0.3.0 (pi-forge#26)" "verify-release: current format"
 has "ok    SHA256SUMS AO_REVISION = API digest" "verify-release: AO_REVISION is in SHA256SUMS"
 has 'ok    pi-forge.rpi-imager-manifest: "pi-forge AO v0.4.0" -> v0.4.0/pi-forge-ao.img.xz, size and download hash match, passwordless_sudo' "verify-release: download hash = API digest"
@@ -306,6 +356,47 @@ has 'FAIL  pi-forge-nixos.rpi-imager-manifest: "pi-forge NixOS AO (Raspberry Pi 
 has 'FAIL  pi-forge-nixos.rpi-imager-manifest: "pi-forge NixOS EMEET (Raspberry Pi 3 Model B) v0.4.0" image_download_sha256 invalid, API digest 165ea19' "verify-release: null download hash"
 has 'FAIL  pi-forge-nixos.rpi-imager-manifest: "pi-forge NixOS EMEET (Raspberry Pi 4) v0.4.0" image_download_sha256 0000' "verify-release: wrong download hash"
 lacks "note" "verify-release: no legacy note after v0.3.0"
+
+# The body of a release after v0.3.0 (pi-forge#27).
+
+new_github_current
+sed -e 's/$/\r/' "$G/body.md" | head -c -2 >"$G/crlf.md"
+set_body "$G/crlf.md"
+run verify-release v0.4.0
+expect_rc 0 "verify-release: CRLF and no final newline in the body"
+
+new_github_current
+edit_release '.body |= sub("Offer passwordless sudo"; "Offer sudo")'
+run verify-release v0.4.0
+expect_rc 1 "verify-release: the body was changed"
+has "FAIL  the body differs from the body composed from releases/v0.4.0.md at the tagged commit:" "verify-release: reports the body"
+has "      -- Offer passwordless sudo" "verify-release: shows the composed line"
+has "      +- Offer sudo" "verify-release: shows the published line"
+
+new_github_current
+edit_release '.body = null'
+run verify-release v0.4.0
+expect_rc 1 "verify-release: an empty body"
+has "FAIL  the body differs" "verify-release: reports the empty body"
+
+new_github_current
+tag_at "$RELEASE_COMMIT"
+run verify-release v0.4.0
+expect_rc 1 "verify-release: no notes at the tagged commit"
+has "FAIL  cannot compose the body at the tagged commit: no release notes for v0.4.0: releases/v0.4.0.md does not exist at this commit" "verify-release: names the missing notes"
+
+new_github_current
+edit_release '.body |= sub("Offer passwordless sudo"; "Offer sudo")'
+jq -j .body "$(REL)" >"$G/corrected.md"
+run verify-release v0.4.0 --body "$G/corrected.md"
+expect_rc 0 "verify-release: --body after a correction"
+has "ok    the body equals $G/corrected.md" "verify-release: names the file"
+run verify-release v0.4.0 "$V040_COMMIT" --body "$G/body.md"
+expect_rc 1 "verify-release: --body that differs"
+run verify-release v0.4.0 --body "$G/missing.md"
+expect_rc 2 "verify-release: --body without a file"
+run verify-release v0.4.0 --notes x
+expect_rc 2 "verify-release: unknown option"
 
 # ------------------------------------------------------------ pins
 
@@ -370,6 +461,10 @@ new_github
 run preflight v0.3.1 origin/main
 expect_rc 0 "preflight: v0.3.1 at main"
 has "previous tag: v0.3.0" "preflight: previous tag"
+has "ok    releases/v0.3.1.md is valid at the commit" "preflight: the notes are valid"
+has "ok    releases/v0.3.1.md links the NNTin/ao pin" "preflight: AO pin in the notes"
+has "ok    releases/v0.3.1.md links the pi-gen pin" "preflight: pi-gen pin in the notes"
+has "ok    releases/v0.3.1.md links the emeet-pixyd pin" "preflight: emeet-pixyd pin in the notes"
 has "it is the head of main on GitHub (2026-12-22 10:27 CET)" "preflight: main's time in Europe/Berlin"
 read_only_calls preflight
 
@@ -385,6 +480,31 @@ jq '. + [{"tag_name":"v0.4.0","name":"pi-forge v0.4.0","draft":true,"prerelease"
 run preflight v0.4.0 origin/main
 expect_rc 1 "preflight: a draft release without a tag"
 has "a release for v0.4.0 already exists: pi-forge v0.4.0 draft=true" "preflight: reports the draft"
+
+new_github
+run preflight v0.3.2 origin/main
+expect_rc 1 "preflight: no notes for the tag"
+has "FAIL  no release notes for v0.3.2: releases/v0.3.2.md does not exist at this commit" "preflight: names the missing notes"
+
+# notes_at_main TEXT: main gets a commit with TEXT as releases/v0.3.1.md.
+notes_at_main() {
+	commit_notes v0.3.1 "test: other notes" "$1"
+	git -C "$REPO_DIR" update-ref refs/remotes/origin/main HEAD
+	set_main "$(git -C "$REPO_DIR" rev-parse HEAD)"
+}
+new_github
+notes_at_main "$(notes_md d0840767a9c52bdb46552341c6acfc6665e6530a "$PIGEN_PIN" v0.6.0)"
+run preflight v0.3.1 origin/main
+expect_rc 1 "preflight: the notes name other pins"
+has "FAIL  releases/v0.3.1.md does not link the NNTin/ao pin: https://github.com/NNTin/ao/commit/$AO_PIN" "preflight: wrong AO pin"
+has "ok    releases/v0.3.1.md links the pi-gen pin" "preflight: right pi-gen pin"
+has "FAIL  releases/v0.3.1.md does not link the emeet-pixyd pin: https://github.com/LarsArtmann/emeet-pixyd/releases/tag/v0.7.0" "preflight: wrong emeet-pixyd pin"
+notes_at_main "$(notes_md "$AO_PIN" "$PIGEN_PIN" v0.7.0 | sed '/^## Pinned/,/^## Misc/d')"
+run preflight v0.3.1 origin/main
+expect_rc 1 "preflight: invalid notes"
+has "FAIL  releases/v0.3.1.md: the section '## Pinned revisions' is missing" "preflight: reports the invalid notes"
+git -C "$REPO_DIR" reset -q --hard "$MAIN"
+git -C "$REPO_DIR" update-ref refs/remotes/origin/main "$MAIN"
 
 new_github
 run preflight v0.3 origin/main
@@ -490,59 +610,101 @@ expect_rc 0 "site-check: Pages run starts before the build's last update"
 has "ok    Pages run 51036315994 (workflow_run) deployed since the build started" "site-check: still finds that Pages run"
 
 # ------------------------------------------------------------ documented commands
-# Steps 8 and 9 of SKILL.md, as written, with TAG, COMMIT, <skill> and /tmp
-# replaced: the saved output must be found again and the diff must be empty.
+# Step 9 and the correction of published notes in SKILL.md, as written, with
+# TAG, COMMIT, <skill> and /tmp replaced.
 
 skill_md=$here/../SKILL.md
-step8=$(sed -n '/^### 8\./,/^### 9\./p' "$skill_md" | grep -F 'verify-release TAG COMMIT' | head -1)
-step9=$(sed -n '/^### 9\./,/^### 10\./p' "$skill_md" | grep -E '^(<skill>/scripts/verify-release|diff) ')
-before=$(grep -o '/tmp/[^ ]*' <<<"$step8")
-if [[ -n "$before" ]] && grep -qF -- "diff $before " <<<"$step9"; then
-	ok "SKILL.md: step 9 diffs against the file step 8 saves ($before)"
+# code_block HEADING N: the Nth sh block below the heading line HEADING.
+code_block() {
+	awk -v h="$1" -v n="$2" '
+		$0 == h { on = 1; next }
+		on && /^#+ / { exit }
+		on && /^```sh$/ { k++; inside = (k == n); next }
+		on && /^```$/ { inside = 0; next }
+		inside { print }' "$skill_md"
+}
+step9=$(code_block "### 9. Verify the release" 1)
+fetch=$(code_block "## Correcting the published notes" 1)
+correct=$(code_block "## Correcting the published notes" 2)
+saved=$(grep -o '/tmp/[^ ]*' <<<"$step9")
+if [[ "$step9" == "<skill>/scripts/verify-release TAG COMMIT | tee $saved" ]]; then
+	ok "SKILL.md: step 9 saves the verification through tee ($saved)"
 else
-	out="$step8"$'\n'"$step9"
-	fail "SKILL.md: step 9 does not diff against step 8's file"
+	out=$step9
+	fail "SKILL.md: step 9 is not one verify-release | tee command; update these tests"
 fi
-if grep -qF -- '| tee ' <<<"$step8"; then
-	ok "SKILL.md: step 8 saves its output through tee"
+if [[ "$(tail -1 <<<"$correct")" == "diff $saved "* ]] && grep -qF -- '--body ' <<<"$correct"; then
+	ok "SKILL.md: the correction diffs against step 9's file and verifies with --body"
 else
-	out=$step8
-	fail "SKILL.md: step 8 no longer uses tee; update the pipefail case below"
+	out=$correct
+	fail "SKILL.md: the correction does not diff against $saved or lacks --body"
 fi
 
-# run_documented COMMANDS: runs the commands like a careful shell session, with
-# errexit, nounset and pipefail, in the test repository; /tmp is replaced by
-# a fresh directory, $docs_tmp. Sets $out and $rc.
+# run_documented TAG COMMIT COMMANDS: runs the commands like a careful shell
+# session, with errexit, nounset and pipefail, in the test repository; /tmp
+# is replaced by a fresh directory, $docs_tmp. Sets $out and $rc.
 run_documented() {
 	docs_tmp=$(mktemp -d "$tmp_root/docs.XXXXXX")
 	local cmds
 	# Placeholders first, on the documented text only; then /tmp, then the
 	# skill path, so no replacement rewrites a path inserted earlier (the
 	# checkout itself may live under /tmp).
-	cmds=$(sed -e "s|TAG|v0.3.0|g" -e "s|COMMIT|$RELEASE_COMMIT|g" \
-		-e "s|/tmp/|$docs_tmp/|g" -e "s|<skill>|$here/..|g" <<<"$1")
+	cmds=$(sed -e "s|TAG|$1|g" -e "s|COMMIT|$2|g" \
+		-e "s|/tmp/|$docs_tmp/|g" -e "s|<skill>|$here/..|g" <<<"$3")
 	out=$(cd "$REPO_DIR" && bash -c "set -euo pipefail"$'\n'"$cmds" 2>&1)
 	rc=$?
 }
 
-new_github
-run_documented "$step8"$'\n'"$step9"
-expect_rc 0 "SKILL.md: steps 8 and 9 run as documented, diff empty"
-if [[ -s "$docs_tmp/pi-forge-v0.3.0-verify-before.txt" ]]; then
-	ok "SKILL.md: step 8 leaves the saved output at its fixed path"
+new_github_current
+run_documented v0.4.0 "$V040_COMMIT" "$step9"
+expect_rc 0 "SKILL.md: step 9 runs as documented"
+has "ok    the body equals the body composed from releases/v0.4.0.md" "SKILL.md: step 9 compares the body"
+
+# The correction, with the maintainer's edit in between. The fake gh refuses
+# `gh release edit`; it is replaced by an edit of the fake release.
+export FAKE_REL
+FAKE_REL=$(REL)
+edit='sed -i "s/Offer passwordless sudo/Offer passwordless sudo in Imager/" /tmp/pi-forge-TAG-notes.md'
+# shellcheck disable=SC2016 # expanded in the documented session
+fake_edit='fake_release_edit() { jq --rawfile b "$3" ".body = \$b" "$FAKE_REL" >"$FAKE_REL.new"; mv "$FAKE_REL.new" "$FAKE_REL"; }'
+correct_run=$(sed -e 's|^gh release edit |fake_release_edit |' -e '$s|$| \|\| true|' <<<"$correct")
+if grep -q '^gh release edit ' <<<"$correct" && [[ "$correct_run" == *"fake_release_edit TAG --notes-file /tmp/pi-forge-TAG-notes.md"* ]]; then
+	ok "SKILL.md: the correction edits the notes with --notes-file only"
 else
-	fail "SKILL.md: no saved output"
+	out=$correct
+	fail "SKILL.md: the correction's gh release edit changed; update these tests"
+fi
+run_documented v0.4.0 "$V040_COMMIT" "$step9"$'\n'"$fetch"$'\n'"$edit"$'\n'"$fake_edit"$'\n'"$correct_run"
+expect_rc 0 "SKILL.md: the correction runs as documented"
+if [[ "$(jq -r .body "$FAKE_REL")" == *"- Offer passwordless sudo in Imager ([#31]"* ]]; then
+	ok "SKILL.md: the corrected body is published"
+else
+	out=$(jq -r .body "$FAKE_REL")
+	fail "SKILL.md: the corrected body was not published"
+fi
+if grep -qF "All checks passed." "$docs_tmp/pi-forge-v0.4.0-verify-after.txt"; then
+	ok "SKILL.md: verify-release --body passes after the correction"
+else
+	out=$(cat "$docs_tmp/pi-forge-v0.4.0-verify-after.txt")
+	fail "SKILL.md: verify-release --body fails after the correction"
+fi
+diff_out=$(sed -n '/^[0-9]/,$p' <<<"$out")
+has "< ok    the body equals the body composed from releases/v0.4.0.md at the tagged commit" "SKILL.md: the diff shows the old body check"
+has "> ok    the body equals $docs_tmp/pi-forge-v0.4.0-notes.md" "SKILL.md: and the new one"
+if [[ $(grep -cvE '^([0-9,]+[acd][0-9,]+|---|[<>] ok    the body equals .*)$' <<<"$diff_out") -eq 0 ]]; then
+	ok "SKILL.md: the diff shows only the body check"
+else
+	out=$diff_out
+	fail "SKILL.md: the diff shows more than the body check"
 fi
 
-# A failing verify-release inside step 8's tee pipeline must fail the run.
-# Step 8 runs alone: step 9's second verify-release would fail too and hide a
-# missing pipefail.
+# A failing verify-release inside step 9's tee pipeline must fail the run.
 new_github
 edit_release '.prerelease = false'
-run_documented "$step8"
-expect_rc 1 "SKILL.md: a failing verify-release in step 8's pipeline fails the run"
+run_documented v0.3.0 "$RELEASE_COMMIT" "$step9"
+expect_rc 1 "SKILL.md: a failing verify-release in step 9's pipeline fails the run"
 has "FAIL  not marked as a prerelease" "SKILL.md: the failure comes from verify-release"
-if [[ -s "$docs_tmp/pi-forge-v0.3.0-verify-before.txt" ]]; then
+if [[ -s "$docs_tmp/pi-forge-v0.3.0-verify.txt" ]]; then
 	ok "SKILL.md: tee still saved the failing output"
 else
 	fail "SKILL.md: tee saved nothing"

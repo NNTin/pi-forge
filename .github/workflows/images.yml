@@ -20,8 +20,32 @@ permissions:
   contents: read
 
 jobs:
+  # Every build starts after this job, so a tag without its release notes
+  # fails in seconds instead of after the image builds (pi-forge#27). For a
+  # tag push it checks releases/<tag>.md at the tagged commit; for every
+  # other run, all notes files.
+  release-notes:
+    name: Check the release notes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check the release notes
+        env:
+          # The tag of a push that publishes a release (see `release`).
+          TAG: ${{ github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name || '' }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$TAG" ]]; then
+            python3 image/release-notes.py check releases "$GITHUB_REPOSITORY" "$TAG" "$(git rev-parse HEAD)"
+          else
+            python3 image/release-notes.py check releases
+          fi
+
   ao:
     name: Build NNTin AO ARM64 bundle
+    needs: release-notes
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
@@ -161,6 +185,7 @@ jobs:
   nixos-check:
     name: Test first boot and evaluate every NixOS image
     if: github.event_name != 'workflow_dispatch' || inputs.image_family != 'raspberry-pi-os'
+    needs: release-notes
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -209,6 +234,7 @@ jobs:
   nixos-plan:
     name: Select NixOS images
     if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.image_family != 'raspberry-pi-os')
+    needs: release-notes
     runs-on: ubuntu-24.04
     outputs:
       matrix: ${{ steps.select.outputs.matrix }}
@@ -286,7 +312,7 @@ jobs:
   release:
     name: Publish Raspberry Pi OS and NixOS prerelease
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [images, nixos-image]
+    needs: [release-notes, images, nixos-image]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -327,6 +353,14 @@ jobs:
           python3 image/release-checksums.py check release SHA256SUMS AO_REVISION pi-forge-ao.img.xz pi-forge-emeet.img.xz pi-forge-nixos-ao-rpi3.img.xz pi-forge-nixos-ao-rpi4.img.xz pi-forge-nixos-emeet-rpi3.img.xz pi-forge-nixos-emeet-rpi4.img.xz pi-forge-nixos.rpi-imager-manifest pi-forge.rpi-imager-manifest
           (cd release && sha256sum -c SHA256SUMS)
 
+      - name: Compose the release notes
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          # releases/<tag>.md followed by releases/common.md (pi-forge#27).
+          python3 image/release-notes.py compose releases "$GITHUB_REPOSITORY" "$TAG" "$(git rev-parse HEAD)" release-notes.md
+
       - name: Publish verified assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -334,24 +368,8 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          cat > release-notes.md <<'EOF'
-          - Raspberry Pi OS Lite 64-bit with NNTin AO.
-          - Raspberry Pi OS Lite 64-bit with emeet-pixyd (pi-forge EMEET). Its
-            camera page listens on the Pi only:
-            ssh -L 8090:127.0.0.1:8090 user@pi
-          - NixOS with NNTin AO for Raspberry Pi 3 Model B v1.2 and Pi 4.
-          - NixOS EMEET PIXY images for Raspberry Pi 3 Model B v1.2 and Pi 4.
-
-          For plain Raspberry Pi OS Lite, use Raspberry Pi's official image.
-
-          Verify SHA256SUMS before flashing. Open pi-forge.rpi-imager-manifest
-          for Raspberry Pi OS or pi-forge-nixos.rpi-imager-manifest for NixOS
-          in Raspberry Pi Imager, then select your board and image. Set the
-          hostname and credentials for each device. AO_REVISION records the
-          source revision used for the AO bundle.
-
-          These prerelease images still require hardware validation.
-          EOF
+          # A draft left by an earlier attempt is completed; a published
+          # release is never changed (see skills/pi-forge-release).
           if draft="$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null)"; then
             [[ "$draft" == true ]] || { echo "Release $TAG is already published" >&2; exit 1; }
             gh release upload "$TAG" release/* --clobber
@@ -359,4 +377,4 @@ jobs:
             gh release create "$TAG" release/* --verify-tag --draft --prerelease \
               --title "pi-forge $TAG" --notes-file release-notes.md
           fi
-          gh release edit "$TAG" --draft=false
+          gh release edit "$TAG" --draft=false --notes-file release-notes.md
