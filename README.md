@@ -107,8 +107,8 @@ pi-gen and the AO source commit. The Raspberry Pi OS build uses the official
 pi-gen ARM64 stages and an ARM64 GitHub-hosted runner.
 The AO bundle contains the fork-built daemon, ACP runtime and tmux. The
 workflow builds it once, for both OS families. The EMEET
-image uses the upstream ARM64 release of emeet-pixyd named, with its SHA-256,
-in `os/raspios/emeet-pixyd.pin`; its version must match `os/nixos/flake.nix`.
+image builds emeet-pixyd from the NNTin/emeet-pixyd commit (upstream plus a
+fix) in `os/raspios/emeet-pixyd.pin`, which must match `os/nixos/flake.nix`.
 
 The GitHub release includes exact source revisions. Verify the SHA-256 checksum
 before flashing. Each compressed image must be smaller than 2 GiB.

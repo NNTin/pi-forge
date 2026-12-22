@@ -19,6 +19,7 @@ AO_BRANCH=main
 PIGEN_REPO=RPi-Distro/pi-gen
 PIGEN_BRANCH=arm64
 EMEET_REPO=LarsArtmann/emeet-pixyd
+EMEET_FORK=NNTin/emeet-pixyd
 
 WORKFLOW=.github/workflows/images.yml
 EMEET_PIN=os/raspios/emeet-pixyd.pin
@@ -112,9 +113,8 @@ notes_script() {
 }
 
 emeet_pin_version() { file_at "$1" "$EMEET_PIN" | sed -n 's/^version=//p'; }
-emeet_pin_sha256() { file_at "$1" "$EMEET_PIN" | sed -n 's/^sha256=//p'; }
 flake_emeet_version() {
-	file_at "$1" "$FLAKE" | sed -n 's|.*emeet-pixyd\.url *= *"github:LarsArtmann/emeet-pixyd/\([^"]*\)".*|\1|p'
+	file_at "$1" "$FLAKE" | sed -n 's|.*emeet-pixyd\.url *= *"github:NNTin/emeet-pixyd/\([^"]*\)".*|\1|p'
 }
 
 # Releases up to v0.3.0 came before pi-forge#26: their SHA256SUMS names the

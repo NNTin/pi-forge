@@ -73,8 +73,8 @@ write_pins() { # AO PIGEN EMEET_PIN_VERSION FLAKE_VERSION
 	          ref: $2
 	          path: pi-gen
 	EOF
-	printf '# pin\nversion=%s\nsha256=df582d5b495326f2caea0870bcd4635587435c4f135c0492d92bad9071e4061d\n' "$3" >"$REPO_DIR/os/raspios/emeet-pixyd.pin"
-	printf '{\n  inputs = {\n    emeet-pixyd.url = "github:LarsArtmann/emeet-pixyd/%s";\n  };\n}\n' "$4" >"$REPO_DIR/os/nixos/flake.nix"
+	printf '# pin\nversion=%s\n' "$3" >"$REPO_DIR/os/raspios/emeet-pixyd.pin"
+	printf '{\n  inputs = {\n    emeet-pixyd.url = "github:NNTin/emeet-pixyd/%s";\n  };\n}\n' "$4" >"$REPO_DIR/os/nixos/flake.nix"
 }
 commit_file() { # PATH SUBJECT
 	mkdir -p "$(dirname "$REPO_DIR/$1")"
@@ -93,7 +93,7 @@ notes_md() {
 
 	- NNTin/ao [\`${1:0:7}\`](https://github.com/NNTin/ao/commit/$1)
 	- pi-gen [\`${2:0:7}\`](https://github.com/RPi-Distro/pi-gen/commit/$2)
-	- emeet-pixyd [\`$3\`](https://github.com/LarsArtmann/emeet-pixyd/releases/tag/$3)
+	- emeet-pixyd [\`$3\`](https://github.com/NNTin/emeet-pixyd/commit/$3)
 
 	## Misc (no image impact)
 
@@ -415,7 +415,7 @@ has "NNTin/ao main: ahead, 1 ahead, 0 behind" "pins: NNTin/ao comparison"
 has "d084076 2026-12-21 feat(nntin): run the AO host without a persistent volume" "pins: lists the newer AO commit"
 has "RPi-Distro/pi-gen arm64: identical, 0 ahead, 0 behind" "pins: pi-gen comparison"
 has "ok    os/raspios/emeet-pixyd.pin and os/nixos/flake.nix both use v0.7.0" "pins: emeet pin matches the flake"
-has "latest release: v0.7.0, published 2026-12-14 (the pin)" "pins: emeet latest release"
+has "latest release: v0.7.0, published 2026-12-14" "pins: emeet latest release"
 read_only_calls pins
 
 new_github
@@ -423,7 +423,7 @@ jq '.tag_name = "v0.8.0"' "$fixtures/api/emeet-latest.json" >"$G/api/repos_LarsA
 run pins v0.3.0
 expect_rc 0 "pins: newer emeet-pixyd release"
 has "latest release: v0.8.0" "pins: shows the newer release"
-has "A bump changes the version and sha256" "pins: explains a bump"
+has "A bump rebases the fork and changes the commit" "pins: explains a bump"
 
 new_github
 write_pins "$AO_PIN" "$PIGEN_PIN" v0.7.0 v0.6.0
@@ -438,7 +438,7 @@ real=$(cd "$here" && git rev-parse --show-toplevel 2>/dev/null) || real=
 if [[ -n "$real" && -f "$real/.github/workflows/images.yml" ]]; then
 	# shellcheck source-path=SCRIPTDIR source=../scripts/common.sh
 	out=$(cd "$real" && . "$scripts/common.sh" && for r in NNTin/ao RPi-Distro/pi-gen; do workflow_ref HEAD "$r"; done; emeet_pin_version HEAD; flake_emeet_version HEAD)
-	if [[ $(grep -cE '^[0-9a-f]{40}$' <<<"$out") -eq 2 && $(sed -n 3p <<<"$out") == "$(sed -n 4p <<<"$out")" && -n "$(sed -n 3p <<<"$out")" ]]; then
+	if [[ $(grep -cE '^[0-9a-f]{40}$' <<<"$out") -eq 4 && $(sed -n 3p <<<"$out") == "$(sed -n 4p <<<"$out")" ]]; then
 		ok "pins: parses this repository's images.yml, pin file and flake.nix"
 	else
 		fail "pins: cannot parse this repository's pins"
@@ -512,7 +512,7 @@ run preflight v0.3.1 origin/main
 expect_rc 1 "preflight: the notes name other pins"
 has "FAIL  releases/v0.3.1.md does not link the NNTin/ao pin: https://github.com/NNTin/ao/commit/$AO_PIN" "preflight: wrong AO pin"
 has "ok    releases/v0.3.1.md links the pi-gen pin" "preflight: right pi-gen pin"
-has "FAIL  releases/v0.3.1.md does not link the emeet-pixyd pin: https://github.com/LarsArtmann/emeet-pixyd/releases/tag/v0.7.0" "preflight: wrong emeet-pixyd pin"
+has "FAIL  releases/v0.3.1.md does not link the emeet-pixyd pin: https://github.com/NNTin/emeet-pixyd/commit/v0.7.0" "preflight: wrong emeet-pixyd pin"
 notes_at_main "$(notes_md "$AO_PIN" "$PIGEN_PIN" v0.7.0 | sed '/^## Pinned/,/^## Misc/d')"
 run preflight v0.3.1 origin/main
 expect_rc 1 "preflight: invalid notes"
