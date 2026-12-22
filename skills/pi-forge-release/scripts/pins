@@ -44,21 +44,19 @@ compare_git "NNTin/ao" "$AO_REPO" "$(workflow_ref "$commit" "$AO_REPO")" "$AO_BR
 compare_git "pi-gen" "$PIGEN_REPO" "$(workflow_ref "$commit" "$PIGEN_REPO")" "$PIGEN_BRANCH"
 
 version=$(emeet_pin_version "$commit")
-sha=$(emeet_pin_sha256 "$commit")
 flake_version=$(flake_emeet_version "$commit")
-printf 'emeet-pixyd: %s (sha256 %s)\n' "${version:-?}" "${sha:-?}"
-printf '  https://github.com/%s/releases/tag/%s\n' "$EMEET_REPO" "$version"
+printf 'emeet-pixyd: %s\n' "${version:-?}"
+printf '  https://github.com/%s/commit/%s\n' "$EMEET_FORK" "$version"
 if [[ -n "$version" && "$version" == "$flake_version" ]]; then
 	pass "$EMEET_PIN and $FLAKE both use $version"
 else
 	fail "$EMEET_PIN has ${version:-nothing}, $FLAKE has ${flake_version:-nothing}; they must match"
 fi
 latest=$(gh api "repos/$EMEET_REPO/releases/latest") || die "cannot read the latest $EMEET_REPO release"
-jq -r --arg v "$version" '
+jq -r '
 	"  latest release: \(.tag_name), published \(.published_at[0:10])" +
-	(if .tag_name == $v then " (the pin)" else
 		"\n  https://github.com/LarsArtmann/emeet-pixyd/releases/tag/\(.tag_name)" +
-		"\n  A bump changes the version and sha256 (from that release'"'"'s checksums.txt) in " +
-		"os/raspios/emeet-pixyd.pin and the version in os/nixos/flake.nix (and flake.lock)." end)' <<<"$latest"
+		"\n  A bump rebases the fork and changes the commit in " +
+		"os/raspios/emeet-pixyd.pin and os/nixos/flake.nix (and flake.lock)."' <<<"$latest"
 
 finish

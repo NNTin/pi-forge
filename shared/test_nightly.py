@@ -351,7 +351,9 @@ class SourceStepTest(FakeGhTest):
         outputs, result = self.select("schedule", "refs/heads/main")
         self.assertEqual((outputs["branch"], outputs["publish"]), ("trunk", "false"))
         self.assertIn("Only a run on trunk publishes the nightly", result.stdout)
-        self.assertNotIn("main", WORKFLOW.read_text(encoding="utf-8").split("\njobs:\n", 1)[1])
+        # main.buildVersion is a Go symbol of emeet-pixyd, not the branch.
+        jobs = WORKFLOW.read_text(encoding="utf-8").split("\njobs:\n", 1)[1]
+        self.assertNotIn("main", jobs.replace("main.buildVersion", ""))
 
     def test_a_nightly_of_the_same_commit_is_not_built_again(self):
         self.published_nightly(COMMIT)

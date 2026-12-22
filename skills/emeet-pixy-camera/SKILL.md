@@ -6,7 +6,7 @@ description: Connect this Linux development machine over SSH to Raspberry Pis ru
 # EMEET PIXY camera on a pi-forge Pi
 
 The pi-forge EMEET images run [emeet-pixyd](https://github.com/LarsArtmann/emeet-pixyd)
-v0.7.0 as the locked service account `pixy`. The daemon listens on the Pi's
+v0.7.0 plus a stream fix as the locked service account `pixy`. The daemon listens on the Pi's
 `127.0.0.1:8090` only and has no authentication. This skill reaches it from this
 machine over SSH with a key of its own.
 
