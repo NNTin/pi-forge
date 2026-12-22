@@ -13,6 +13,8 @@ or larger microSD card.
   release.
 - **pi-forge EMEET**: Raspberry Pi OS Lite with emeet-pixyd for the EMEET PIXY
   camera, without AO (see [EMEET camera](#emeet-camera-on-raspberry-pi-os)).
+- **pi-forge NixOS AO**: NixOS with the same NNTin AO host bundle and a
+  local-only systemd service (see [NixOS images](#nixos-images)).
 - **pi-forge NixOS EMEET**: NixOS with emeet-pixyd (see
   [NixOS images](#nixos-images)).
 - **Raspberry Pi OS Lite (64-bit)**: the plain OS. pi-forge does not build it;
@@ -37,9 +39,10 @@ each supported model.
    Apply and restart Imager if prompted. Alternatively launch
    `rpi-imager --repo https://nntin.xyz/pi-forge/imager/pi-forge-combined.rpi-imager-manifest`.
 2. Select your Pi model and an image from the OS list: pi-forge AO, pi-forge
-   EMEET, pi-forge NixOS EMEET or Raspberry Pi OS Lite (64-bit). pi-forge
-   entries carry the release version in their name. Do **not** select the downloaded `.img.xz`
-   using **Use custom**: this bypasses the metadata needed for customization.
+   EMEET, pi-forge NixOS AO, pi-forge NixOS EMEET or Raspberry Pi OS Lite
+   (64-bit). pi-forge entries carry the release version in their name. Do
+   **not** select the downloaded `.img.xz` using **Use custom**: this bypasses
+   the metadata needed for customization.
 3. Configure a unique hostname and user, Wi-Fi, and SSH with your public key
    in Imager's customization screens before writing. Pi 3 Model B requires
    2.4 GHz Wi-Fi. Protect the card and any customized configuration.
@@ -53,11 +56,14 @@ and verifies its decompressed SHA-256. First boot still needs hardware testing.
 
 Push a `v*` tag to run the **Build Raspberry Pi images** workflow
 (`.github/workflows/images.yml`) and publish a prerelease with both OS families:
-the compressed pi-forge AO, pi-forge EMEET and NixOS EMEET images, an Imager
-manifest for each family and SHA-256 checksums. Pull requests build and
-validate the AO and EMEET images and test the NixOS configurations, but do not build NixOS SD images or publish. The
-workflow pins pi-gen and the AO source commit. The Raspberry Pi OS build uses the official pi-gen ARM64 stages and an ARM64 GitHub-hosted runner.
-The AO bundle contains the fork-built daemon, ACP runtime and tmux. The EMEET
+the compressed pi-forge AO, pi-forge EMEET, NixOS AO and NixOS EMEET images, an
+Imager manifest for each family and SHA-256 checksums. Pull requests build and
+validate the Raspberry Pi OS AO and EMEET images and test the NixOS
+configurations, but do not build NixOS SD images or publish. The workflow pins
+pi-gen and the AO source commit. The Raspberry Pi OS build uses the official
+pi-gen ARM64 stages and an ARM64 GitHub-hosted runner.
+The AO bundle contains the fork-built daemon, ACP runtime and tmux. The
+workflow builds it once, for both OS families. The EMEET
 image uses the upstream ARM64 release of emeet-pixyd named, with its SHA-256,
 in `image/emeet-pixyd.pin`; its version must match `nixos/flake.nix`.
 
@@ -66,7 +72,7 @@ before flashing. Each compressed image must be smaller than 2 GiB.
 
 ## AO usage
 
-The AO service runs as the unprivileged `ao` system account with its data in
+This applies to pi-forge AO and pi-forge NixOS AO. The AO service runs as the unprivileged `ao` system account with its data in
 `/var/lib/ao`. Check it with `sudo systemctl status ao` and inspect logs with
 `sudo journalctl -u ao`. The binary is `/opt/ao-host/resources/daemon/ao`.
 Remote listener activation, Authentik and Cloudflare setup are not automated
@@ -103,14 +109,29 @@ The image has not been tested with a real camera or Raspberry Pi.
 
 ## NixOS images
 
-The **Build Raspberry Pi images** workflow builds board-specific NixOS EMEET
-images for Pi 3 Model B v1.2 and Pi 4. They bundle
+The **Build Raspberry Pi images** workflow builds board-specific NixOS AO and
+NixOS EMEET images for Pi 3 Model B v1.2 and Pi 4. The AO images bundle the
+NNTin AO host, the EMEET images
 [emeet-pixyd](https://github.com/LarsArtmann/emeet-pixyd) for the EMEET PIXY
 camera. The NixOS Base configurations are only evaluated and used by the
-first-boot test. A manual run builds the Raspberry Pi OS image by default;
-choose the `nixos` or `both` image family to build both NixOS images. The images
-and checksums are available in the workflow artifacts after verification. Tagged
-releases also include the NixOS images and their Imager manifest.
+first-boot test. A manual run builds the Raspberry Pi OS images by default;
+choose the `nixos` or `both` image family to build the four NixOS images. The
+images and checksums are available in the workflow artifacts after
+verification. Tagged releases also include the NixOS images and their Imager
+manifest.
+
+The bundled AO programs, and the agent tools AO downloads into
+`/var/lib/ao/.local/bin`, are built for a standard Linux loader, which the AO
+images provide with [nix-ld](https://github.com/nix-community/nix-ld). Not every
+agent tool has been tried. The bundle is at `/opt/ao-host`.
+
+The flake's `ao-host` input is a placeholder: every configuration evaluates, but
+an `ao` image only builds with the bundle from the workflow's `ao` job, in a
+directory holding `ao-host-linux-arm64.tar.gz` and `ao-revision`:
+
+```sh
+nix build './nixos#images.rpi4-ao' --override-input ao-host path:/path/to/bundle
+```
 
 1. Download and extract the workflow artifacts for your board. Keep the
    `.img.xz` files compressed and verify their checksums.
@@ -125,14 +146,15 @@ releases also include the NixOS images and their Imager manifest.
    `pi-forge-nixos.rpi-imager-manifest`. Select the board and its image from
    the OS list to get the customization screens.
 4. Set the hostname, username, local password and Wi-Fi network. For SSH,
-   select public-key authentication and provide your public key. Reserve the
-   username `pixy` for the camera service on the EMEET image.
+   select public-key authentication and provide your public key. Do not use the
+   username `ao` on the AO image or `pixy` on the EMEET image: they are the
+   service accounts.
 
 On first boot, NixOS applies the hostname and user settings, imports the
 Wi-Fi connection into NetworkManager and generates the device's SSH host keys.
 SSH accepts public keys only and is limited to directly attached networks and
 any extra CIDRs in `allowed-subnets` on the firmware partition. The EMEET web
-UI uses the same network allowlist. Imager's Raspberry Pi OS hardware,
+UI uses the same network allowlist. The AO images do not open AO's port 3001. Imager's Raspberry Pi OS hardware,
 Raspberry Pi Connect and regional settings are configured separately in NixOS.
 Keep the customized card private because the firmware partition holds the
 Imager settings.
@@ -143,5 +165,10 @@ The test gives a NixOS VM an Imager-style FAT partition and checks the hostname,
 SSH login, and NetworkManager Wi-Fi profile before and after a reboot.
 `nix build --print-build-logs ./nixos#checks.x86_64-linux.emeet-pixyd-user`
 boots a VM without a camera and checks that only the `pixy` service account
-runs emeet-pixyd, also after another user logs in. The image workflow also
-checks the board-specific SD images before upload.
+runs emeet-pixyd, also after another user logs in.
+`checks.x86_64-linux.ao-service` evaluates the AO service and firewall of the
+AO images, and `checks.x86_64-linux.ao-service-vm` starts that service in a VM
+with a stand-in for the ARM64 daemon. The image workflow also checks the
+board-specific SD images before upload; for the AO images it runs the bundled
+daemon, Node and tmux inside the image. The NixOS images have not been tested on
+a Raspberry Pi.

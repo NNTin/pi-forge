@@ -119,6 +119,47 @@ class ManifestTest(unittest.TestCase):
                     self.assertEqual(entry["extract_sha256"], hashlib.sha256(data).hexdigest())
                     self.assertEqual(entry["image_download_size"], path.stat().st_size)
 
+    def test_nixos_manifest_offers_ao_next_to_emeet_for_both_boards(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for variant in ("ao", "emeet"):
+                for board in ("rpi3", "rpi4"):
+                    (root / f"pi-forge-nixos-{variant}-{board}.img.xz").write_bytes(
+                        lzma.compress(f"{board} {variant}".encode())
+                    )
+            subprocess.run(
+                [sys.executable, str(SCRIPT), "--nixos", directory, "NNTin/pi-forge", "v0.4.0"],
+                check=True,
+            )
+            manifest = json.loads((root / "pi-forge-nixos.rpi-imager-manifest").read_text())
+            base = "https://github.com/NNTin/pi-forge/releases/download/v0.4.0"
+            self.assertEqual(
+                [
+                    (entry["name"], entry["description"], entry["url"], entry["devices"])
+                    for entry in manifest["os_list"]
+                ],
+                [
+                    (
+                        f"pi-forge NixOS {label} ({model}) v0.4.0",
+                        description,
+                        f"{base}/pi-forge-nixos-{variant}-{board}.img.xz",
+                        [tag],
+                    )
+                    for variant, label, description in (
+                        ("ao", "AO", "64-bit NixOS with NNTin AO"),
+                        ("emeet", "EMEET", "64-bit NixOS with emeet-pixyd"),
+                    )
+                    for board, model, tag in (
+                        ("rpi3", "Raspberry Pi 3 Model B", "pi3-64bit"),
+                        ("rpi4", "Raspberry Pi 4", "pi4-64bit"),
+                    )
+                ],
+            )
+            self.assertEqual(
+                [device["tags"] for device in manifest["imager"]["devices"]],
+                [["pi3-64bit"], ["pi4-64bit"]],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -43,6 +43,14 @@ EMEET_NOTE = (
     "<code>http://localhost:8090</code>."
     "</p>"
 )
+# The same for the NixOS AO images, which releases up to v0.3.x do not have.
+NIXOS_AO_PREFIX = "pi-forge-nixos-ao-"
+NIXOS_AO_NOTE = (
+    '<p class="fineprint">'
+    "The pi-forge NixOS AO images run the same AO host on NixOS, as the "
+    "<code>ao</code> service account. Choose another user name in Imager."
+    "</p>"
+)
 
 
 def select_release(pages):
@@ -345,6 +353,9 @@ def build_site(release, manifest_paths, sums_path, official_list, output):
         "release_url": release["html_url"],
         "images_html": image_links,
         "emeet_html": EMEET_NOTE if EMEET_IMAGE in images else "",
+        "nixos_ao_html": NIXOS_AO_NOTE if any(
+            name.startswith(NIXOS_AO_PREFIX) for name in images
+        ) else "",
         "sums_url": assets[CHECKSUMS]["browser_download_url"],
     }
 
@@ -353,7 +364,7 @@ def build_site(release, manifest_paths, sums_path, official_list, output):
     for key, value in values.items():
         page = page.replace(
             "{{" + key + "}}",
-            value if key in ("images_html", "emeet_html")
+            value if key in ("images_html", "emeet_html", "nixos_ao_html")
             else html.escape(value, quote=True)
         )
 

@@ -1,5 +1,17 @@
 {
   "nodes": {
+    "ao-host": {
+      "flake": false,
+      "locked": {
+        "path": "./ao-host",
+        "type": "path"
+      },
+      "original": {
+        "path": "./ao-host",
+        "type": "path"
+      },
+      "parent": []
+    },
     "argononed": {
       "flake": false,
       "locked": {
@@ -155,6 +167,7 @@
     },
     "root": {
       "inputs": {
+        "ao-host": "ao-host",
         "emeet-pixyd": "emeet-pixyd",
         "nixos-raspberrypi": "nixos-raspberrypi"
       }
