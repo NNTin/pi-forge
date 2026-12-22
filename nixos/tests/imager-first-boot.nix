@@ -7,7 +7,9 @@ in
 {
   name = "pi-forge-imager-first-boot";
   requiredFeatures.kvm = false;
-  globalTimeout = 20 * 60;
+  # The script takes about a minute. A reply lost on the driver's console
+  # cannot be bounded by a timeout inside the VM, so this limit catches it.
+  globalTimeout = 5 * 60;
 
   node.specialArgs = {
     inherit nixos-raspberrypi;
@@ -104,10 +106,19 @@ in
         pi.copy_from_host(str(key), "/run/imager-key")
         pi.copy_from_host(str(known_hosts), "/run/imager-known-hosts")
         pi.succeed("chmod 600 /run/imager-key")
+        # -n: the remote command reads no input, and the backdoor shell's stdin
+        # is the driver's console, so keep ssh off it.
+        # ConnectTimeout and ServerAlive* make ssh give up on a dead connection
+        # within about 25 seconds; timeout= ends the whole call with exit code
+        # 124. With LogLevel=VERBOSE, ssh's last step before exiting logs
+        # "Transferred: ..." to the serial log, so a hang shows which side stopped.
         assert pi.succeed(
-            "ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes "
+            "ssh -n -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes "
             "-o UserKnownHostsFile=/run/imager-known-hosts -i /run/imager-key "
-            "imager-test@127.0.0.1 'sudo -n true && id -un'"
+            "-o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 "
+            "-o LogLevel=VERBOSE "
+            "imager-test@127.0.0.1 'sudo -n true && id -un'",
+            timeout=60,
         ).strip() == "imager-test"
 
     pi.start()
