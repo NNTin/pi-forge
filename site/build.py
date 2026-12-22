@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
 import argparse
 import hashlib
-import html
 import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import tempfile
 import urllib.parse
@@ -32,27 +30,6 @@ OFFICIAL_LIST_URL = (
 )
 OFFICIAL_HOST = "downloads.raspberrypi.com"
 OFFICIAL_ENTRY = "Raspberry Pi OS Lite (64-bit)"
-# Releases up to v0.2.x have no such image, so the page only explains it when
-# the release does.
-EMEET_IMAGE = "pi-forge-emeet.img.xz"
-EMEET_NOTE = (
-    '<p class="fineprint">'
-    "The pi-forge EMEET image (Raspberry Pi OS with emeet-pixyd) serves its "
-    "camera page on the Pi only. Forward it with "
-    "<code>ssh -L 8090:127.0.0.1:8090 user@pi</code> and open "
-    "<code>http://localhost:8090</code>."
-    "</p>"
-)
-# The same for the NixOS AO images, which releases up to v0.3.x do not have.
-NIXOS_AO_PREFIX = "pi-forge-nixos-ao-"
-NIXOS_AO_NOTE = (
-    '<p class="fineprint">'
-    "The pi-forge NixOS AO images run the same AO host on NixOS, as the "
-    "<code>ao</code> service account. Choose another user name in Imager."
-    "</p>"
-)
-
-
 def select_release(pages):
     releases = [
         release for page in pages for release in page
@@ -222,6 +199,16 @@ def is_unmodified_image(name):
         or name.startswith("pi-forge-nixos-base-")
     )
 
+def website_group(name):
+    # The website lists images by purpose and names them itself.
+    match = re.fullmatch(
+        r"pi-forge(?:-nixos)?-(ao|emeet)(?:-rpi[34])?\.img\.xz", name
+    )
+    if not match:
+        raise ValueError(f"No website group for image: {name}")
+
+    return match[1]
+
 def add_version(entry, version):
     if version in entry["name"].split():
         return entry
@@ -330,66 +317,38 @@ def build_site(release, manifest_paths, sums_path, official_list, output):
     published = {entry["url"] for entry in entries}
     combined_manifest["os_list"] = [*entries, lite_entry]
 
-    # Generate download links for every published image.
-    image_links = "\n".join(
-        (
-            '<article class="card">'
-            f'<p class="card-label">{i:02d} / PI-FORGE IMAGE</p>'
-            f'<h3>{html.escape(name.removesuffix(".img.xz").replace("pi-forge-", "pi-forge ").title())}</h3>'
-            f'<p>Raspberry Pi image: {html.escape(name)}</p>'
-            f'<a href="{html.escape(asset["browser_download_url"], quote=True)}">'
-            'Download image <span aria-hidden="true">↗</span></a>'
-            '</article>'
-        )
-        for i, (name, asset) in enumerate(sorted(
-            (name, asset) for name, asset in images.items()
-            if asset["browser_download_url"] in published
-        ), 1)
-    )
-
-    values = {
+    # What the Astro pages show: only images that this release really offers.
+    website = {
         "version": release["tag_name"],
-        "status": "Prerelease" if release["prerelease"] else "Release",
+        "prerelease": release["prerelease"],
         "release_url": release["html_url"],
-        "images_html": image_links,
-        "emeet_html": EMEET_NOTE if EMEET_IMAGE in images else "",
-        "nixos_ao_html": NIXOS_AO_NOTE if any(
-            name.startswith(NIXOS_AO_PREFIX) for name in images
-        ) else "",
-        "sums_url": assets[CHECKSUMS]["browser_download_url"],
+        "checksums_url": assets[CHECKSUMS]["browser_download_url"],
+        "images": [
+            *(
+                {
+                    "id": name,
+                    "group": website_group(name),
+                    "url": asset["browser_download_url"],
+                }
+                for name, asset in sorted(images.items())
+                if asset["browser_download_url"] in published
+            ),
+            {"id": "raspios-lite", "group": "plain", "url": lite_entry["url"]},
+        ],
     }
 
-    page = (SITE_DIR / "index.html").read_text(encoding="utf-8")
-
-    for key, value in values.items():
-        page = page.replace(
-            "{{" + key + "}}",
-            value if key in ("images_html", "emeet_html", "nixos_ao_html")
-            else html.escape(value, quote=True)
-        )
-
-    if re.search(r"\{\{[a-z_]+\}\}", page):
-        raise ValueError(
-            "Website template contains an unresolved placeholder"
-        )
-
-    output.mkdir(parents=True, exist_ok=True)
-
-    (output / "index.html").write_text(page, encoding="utf-8")
-
-    shutil.copyfile(
-        SITE_DIR / "style.css",
-        output / "style.css"
-    )
-
     # Publish the combined manifest at the stable URL and its alias.
-    imager_dir = output / "imager"
-    imager_dir.mkdir(exist_ok=True)
+    imager_dir = output / "public" / "imager"
+    imager_dir.mkdir(parents=True, exist_ok=True)
 
     content = json.dumps(combined_manifest, indent=2) + "\n"
 
     for name in (MANIFEST, MANIFEST_ALIAS):
         (imager_dir / name).write_text(content, encoding="utf-8")
+
+    (output / "release.json").write_text(
+        json.dumps(website, indent=2) + "\n", encoding="utf-8"
+    )
 
 def main():
     parser = argparse.ArgumentParser()

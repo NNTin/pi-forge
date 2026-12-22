@@ -1,0 +1,15 @@
+{
+  "name": "pi-forge-site",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "^24.0.0"
+  },
+  "scripts": {
+    "build": "ASTRO_TELEMETRY_DISABLED=1 astro build"
+  },
+  "dependencies": {
+    "@astrojs/mdx": "^8.2.1",
+    "astro": "^7.5.3"
+  }
+}

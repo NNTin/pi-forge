@@ -1,0 +1,76 @@
+---
+layout: ../layouts/Page.astro
+title: pi-forge — Raspberry Pi images
+description: Raspberry Pi images with NNTin AO or EMEET PIXY camera support.
+---
+import release from 'virtual:release';
+import CopyUrl from '../components/CopyUrl.astro';
+import Images from '../components/Images.astro';
+
+# pi-forge
+
+pi-forge provides Raspberry Pi images with the NNTin AO host or EMEET PIXY camera support.
+
+<CopyUrl
+  url="https://nntin.xyz/pi-forge/imager/pi-forge-combined.rpi-imager-manifest"
+  label="Copy"
+  copied="Copied."
+  selected="Selected. Copy it with your keyboard."
+/>
+
+1. **Set the repository.** In Raspberry Pi Imager 2.x, open App Options, then Content Repository, and enter the URL above.
+2. **Choose** your Pi and an image.
+3. **Enter your settings** and write. Do not name your user `ao` (AO images) or `pixy` (EMEET images).
+
+[Detailed guide](guide/)
+
+## Images
+
+<Images
+  group="ao"
+  title="AO host"
+  names={{
+    'pi-forge-ao.img.xz': 'Raspberry Pi OS + AO, Raspberry Pi 3 and 4',
+    'pi-forge-nixos-ao-rpi3.img.xz': 'NixOS + AO, Raspberry Pi 3',
+    'pi-forge-nixos-ao-rpi4.img.xz': 'NixOS + AO, Raspberry Pi 4',
+  }}
+/>
+
+<Images
+  group="emeet"
+  title="EMEET PIXY camera"
+  names={{
+    'pi-forge-emeet.img.xz': 'Raspberry Pi OS + EMEET, Raspberry Pi 3 and 4',
+    'pi-forge-nixos-emeet-rpi3.img.xz': 'NixOS + EMEET, Raspberry Pi 3',
+    'pi-forge-nixos-emeet-rpi4.img.xz': 'NixOS + EMEET, Raspberry Pi 4',
+  }}
+>
+  [How to open the camera page](guide/#camera)
+</Images>
+
+<Images
+  group="plain"
+  title="Plain OS"
+  names={{ 'raspios-lite': 'Raspberry Pi OS Lite (64-bit)' }}
+>
+  Raspberry Pi's official image, not built by pi-forge.
+</Images>
+
+Imager downloads the image for you. For manual downloads, use the links above;
+<a href={release.checksums_url}>SHA-256 checksums</a> cover the pi-forge images.
+
+## Supported models
+
+Raspberry Pi 3 Model B v1.2 and Pi 4, with a 32 GB or larger microSD card.
+<a href={release.release_url}>{release.version}</a> is a {release.prerelease ? 'prerelease' : 'release'}.
+Hardware support and first boot still need testing.
+
+## Disclaimer
+
+[NNTin/ao](https://github.com/NNTin/ao) is based on
+[OrchestratorInc/agent-orchestrator](https://github.com/OrchestratorInc/agent-orchestrator),
+is for personal use and adds Authentik.
+
+**Never expose AO without authentication.**
+
+[Source on GitHub](https://github.com/NNTin/pi-forge)

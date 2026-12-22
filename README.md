@@ -52,6 +52,25 @@ newest published pi-forge release, including prereleases, and refreshes the
 official Raspberry Pi OS Lite entry weekly. Imager downloads the selected image
 and verifies its decompressed SHA-256. First boot still needs hardware testing.
 
+## Website
+
+`site/` holds the website. `site/build.py` verifies the newest published release
+and writes the Imager manifests and `release.json`. [Astro](https://astro.build)
+renders the MDX pages in `site/src/pages/`, which hold the page text, from that
+file. With Node (version in `site/.nvmrc`) and a signed-in `gh`, run from the
+repository root:
+
+```sh
+(cd site && npm ci)
+python3 -m unittest discover -s site -p 'test_*.py'
+python3 site/build.py site/generated
+(cd site && npm run build)
+```
+
+The result is in `public/` and is served under `/pi-forge/`. One test measures
+the pages at 320 px width in Chrome or Chromium (set `CHROME` if it is not on
+`PATH`); without a browser it is skipped, except in CI, where it fails.
+
 ## Building and releases
 
 Push a `v*` tag to run the **Build Raspberry Pi images** workflow

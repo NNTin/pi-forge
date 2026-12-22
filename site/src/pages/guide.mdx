@@ -1,0 +1,89 @@
+---
+layout: ../layouts/Page.astro
+title: pi-forge — Setup guide
+description: Flash a pi-forge image with Raspberry Pi Imager and reach the EMEET PIXY camera page.
+---
+import CopyUrl from '../components/CopyUrl.astro';
+import When from '../components/When.astro';
+
+[← pi-forge](../)
+
+# Setup guide
+
+## Flash with Raspberry Pi Imager
+
+1. Install a current Raspberry Pi Imager 2.x.
+2. Open **App Options**, then **Content Repository**, choose a custom URL and paste:
+
+   <CopyUrl
+     url="https://nntin.xyz/pi-forge/imager/pi-forge-combined.rpi-imager-manifest"
+     label="Copy"
+     copied="Copied."
+     selected="Selected. Copy it with your keyboard."
+   />
+
+   Apply, and restart Imager if it asks. The URL stays the same for new releases.
+3. Select your Pi model, then an image from the list. Do not use **Use custom**
+   for a downloaded `.img.xz`: that skips the settings screens.
+4. Set a unique hostname, a username, a password and your Wi-Fi network.
+   The Pi 3 Model B needs 2.4 GHz Wi-Fi.
+5. Enable SSH with your public key.
+6. Write the card, eject it safely and boot the Pi.
+
+Do not use the username `ao` on an AO image or `pixy` on an EMEET image: they are
+service accounts. The images contain no device credentials, but your written card
+holds your settings, so keep it private.
+
+<When image="pi-forge-nixos-">
+
+On NixOS images, SSH accepts public keys only, from the Pi's own network. To
+allow other networks, list them in `allowed-subnets` on the boot partition.
+
+</When>
+
+<When group="ao">
+
+## AO
+
+AO runs as the `ao` service account and listens on the Pi only. Remote access and
+authentication are not set up. **Never expose AO without authentication.**
+
+```sh
+sudo systemctl status ao
+sudo journalctl -u ao
+```
+
+Back up `/var/lib/ao` before you flash the card again.
+
+</When>
+
+<When group="emeet">
+
+<h2 id="camera">EMEET PIXY camera page</h2>
+
+Open an SSH tunnel from your computer, with your username and the Pi's hostname
+in place of `user` and `pi`:
+
+```sh
+ssh -L 8090:127.0.0.1:8090 user@pi
+```
+
+Keep it open and browse to `http://localhost:8090`. The page has no login.
+
+<When image="pi-forge-emeet">
+
+On the Raspberry Pi OS + EMEET image, the page is reachable only through this
+SSH tunnel.
+
+</When>
+
+<When image="pi-forge-nixos-emeet-">
+
+The NixOS + EMEET images also serve the page on the local network over HTTPS
+without a login, at `https://pi.local` (your hostname in place of `pi`). Anyone on
+an allowed network can view and control the camera. The browser warns about the
+device's self-signed certificate.
+
+</When>
+
+</When>

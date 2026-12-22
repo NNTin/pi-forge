@@ -1,0 +1,20 @@
+---
+import '../style.css';
+
+// All page text is in the MDX files.
+const { title, description } = Astro.props.frontmatter;
+---
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content={description}>
+  <title>{title}</title>
+</head>
+<body>
+  <main>
+    <slot />
+  </main>
+</body>
+</html>

@@ -1,0 +1,9 @@
+---
+import release from 'virtual:release';
+
+// Shows its content only if the release has a matching image.
+const { group, image: prefix } = Astro.props;
+const found = release.images.some((image) =>
+  group ? image.group === group : image.id.startsWith(prefix));
+---
+{found && <slot />}
