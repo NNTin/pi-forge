@@ -113,5 +113,8 @@ Imager settings.
 Run the first-boot test from the repository root with
 `nix build --print-build-logs ./nixos#checks.x86_64-linux.imager-first-boot`.
 The test gives a NixOS VM an Imager-style FAT partition and checks the hostname,
-SSH login, and NetworkManager Wi-Fi profile before and after a reboot. The
-image workflow also checks the board-specific SD images before upload.
+SSH login, and NetworkManager Wi-Fi profile before and after a reboot.
+`nix build --print-build-logs ./nixos#checks.x86_64-linux.emeet-pixyd-user`
+boots a VM without a camera and checks that only the `pixy` service account
+runs emeet-pixyd, also after another user logs in. The image workflow also
+checks the board-specific SD images before upload.
