@@ -2,6 +2,8 @@
 # Check a built Raspberry Pi OS image before it is published. Run as root.
 #
 #   verify-image.sh IMAGE.img.xz ao|emeet
+#
+# The checks that the NixOS images pass too are in shared/image-checks.sh.
 set -euo pipefail
 
 if [[ $# != 2 || ( "$2" != ao && "$2" != emeet ) ]]; then
@@ -12,46 +14,42 @@ fi
 image="$(realpath "$1")"
 variant="$2"
 script_dir="$(dirname "$(realpath "$0")")"
-work="$(mktemp -d)"
-loop=""
-mounted=()
-cleanup() {
-	# Newest first: some mounts are inside the root filesystem.
-	for ((i = ${#mounted[@]} - 1; i >= 0; i--)); do umount "${mounted[i]}"; done
-	if [[ -n "$loop" ]]; then losetup -d "$loop"; fi
-	rm -f "$work/image.img"
-	rmdir "$work/root" "$work"
-}
-trap cleanup EXIT
-fail() { echo "FAIL: $*" >&2; exit 1; }
+# shellcheck source-path=SCRIPTDIR source=../../shared/image-checks.sh
+. "$script_dir/../../shared/image-checks.sh"
 
-mkdir "$work/root"
-xz -dc "$image" > "$work/image.img"
-loop="$(losetup --find --show --partscan "$work/image.img")"
-udevadm settle
-mount -o ro,noload "${loop}p2" "$work/root"
-mounted+=("$work/root")
+check_image_size "$image"
+open_image "$image"
 root="$work/root"
+mount_at "$root" -o ro,noload "${loop}p2"
 
-test -f "$root/etc/os-release"
-if find "$root/etc/ssh" -maxdepth 1 -name 'ssh_host_*_key*' -print -quit | grep -q .; then
-	fail "Image contains SSH host keys"
-fi
-echo "ok: no SSH host keys"
+[[ -f "$root/etc/os-release" ]] || fail "no /etc/os-release: this is not a Raspberry Pi OS root"
+check_no_device_identity "$root"
+
+# require_no_account NAME: the image has no account of that name.
+require_no_account() {
+	! grep -q "^$1:" "$root/etc/passwd" || fail "the $1 account is in the $variant image"
+}
 
 check_ao() {
-	test -x "$root/opt/ao-host/resources/daemon/ao"
-	test -x "$root/opt/ao-host/resources/acp-runtime/node/bin/node"
-	test -x "$root/opt/ao-host/resources/tmux/bin/tmux"
-	test -s "$root/opt/ao-host/REVISION"
-	test -L "$root/etc/systemd/system/multi-user.target.wants/ao.service"
-	grep -q '^ao:' "$root/etc/passwd"
+	check_ao_bundle "$root/opt/ao-host"
+	[[ -L "$root/etc/systemd/system/multi-user.target.wants/ao.service" ]] || fail "ao.service is not enabled"
+	grep -q '^ao:' "$root/etc/passwd" || fail "the ao account is missing"
+	echo "ok: ao.service is enabled and the ao account exists"
+}
 
+check_no_ao() {
+	require_absent "AO file in the $variant image" "$root" opt/ao-host var/lib/ao \
+		etc/systemd/system/ao.service etc/systemd/system/multi-user.target.wants/ao.service
+	require_no_account ao
+	echo "ok: no AO files or ao account"
+}
+
+check_no_emeet() {
 	local stray
 	stray="$(find "$root" -xdev -name '*emeet*' -print -quit)"
-	[[ -z "$stray" ]] || fail "emeet-pixyd file in the AO image: ${stray#"$root"}"
-	! grep -q '^pixy:' "$root/etc/passwd" || fail "the pixy account is in the AO image"
-	[[ ! -e "$root/var/lib/systemd/linger/pixy" ]] || fail "pixy lingers in the AO image"
+	[[ -z "$stray" ]] || fail "emeet-pixyd file in the $variant image: ${stray#"$root"}"
+	require_no_account pixy
+	require_absent "pixy lingers in the $variant image" "$root" var/lib/systemd/linger/pixy
 	echo "ok: no emeet-pixyd files or pixy account"
 }
 
@@ -60,15 +58,7 @@ check_emeet() {
 	local binary="$root/usr/bin/emeet-pixyd"
 	local unit=/etc/systemd/user/emeet-pixyd.service
 	local version
-	# shellcheck source=emeet-pixyd.pin
-	. "$script_dir/emeet-pixyd.pin"
-
-	for path in opt/ao-host var/lib/ao etc/systemd/system/ao.service \
-		etc/systemd/system/multi-user.target.wants/ao.service; do
-		[[ ! -e "$root/$path" && ! -L "$root/$path" ]] || fail "AO file in the EMEET image: /$path"
-	done
-	! grep -q '^ao:' "$root/etc/passwd" || fail "the ao account is in the EMEET image"
-	echo "ok: no AO files or ao account"
+	version="$(pin emeet-pixyd.version)" || fail "cannot read the pinned emeet-pixyd version"
 
 	[[ -f "$binary" && -x "$binary" ]] || fail "/usr/bin/emeet-pixyd is missing or not executable"
 	[[ "$(file -b "$binary")" == *"ARM aarch64"* ]] || fail "/usr/bin/emeet-pixyd is not an ARM64 binary"
@@ -113,14 +103,7 @@ check_emeet() {
 	echo "ok: unit enabled, ConditionUser=pixy, web page on 127.0.0.1:8090 only"
 
 	# The last checks run programs from the image; the runner is ARM64 too.
-	mount -t proc proc "$root/proc"
-	mounted+=("$root/proc")
-	mount --bind /dev "$root/dev"
-	mounted+=("$root/dev")
-	mount -t tmpfs tmpfs "$root/run"
-	mounted+=("$root/run")
-	mount -t tmpfs tmpfs "$root/tmp"
-	mounted+=("$root/tmp")
+	mount_runtime "$root"
 	mkdir -m 700 "$root/tmp/runtime"
 	in_image() { chroot "$root" env -i PATH=/usr/bin:/bin HOME=/tmp XDG_RUNTIME_DIR=/tmp/runtime "$@"; }
 
@@ -134,5 +117,5 @@ check_emeet() {
 	echo "ok: started in the image: $reported"
 }
 
-"check_$variant"
+check_components "$variant"
 echo "$variant image contents verified"

@@ -1,0 +1,31 @@
+{
+  "ao": {
+    "description": "NNTin AO host",
+    "user": "ao",
+    "group": "ao",
+    "home": "/var/lib/ao",
+    "port": 3001,
+    "path": [
+      "/var/lib/ao/.local/bin",
+      "/var/lib/ao/.ao/bin",
+      "/opt/ao-host/resources/acp-runtime/node/bin",
+      "/opt/ao-host/resources/tmux/bin"
+    ],
+    "exec_start": "/opt/ao-host/resources/daemon/ao daemon",
+    "type": "simple",
+    "restart": "on-failure",
+    "restart_sec": 5,
+    "after": ["network-online.target"],
+    "wants": ["network-online.target"],
+    "wanted_by": ["multi-user.target"]
+  },
+  "emeet-pixyd": {
+    "user": "pixy",
+    "groups": ["video", "audio"],
+    "listen_address": "127.0.0.1",
+    "port": 8090,
+    "auto": "off",
+    "update_check": false,
+    "wanted_by": ["default.target"]
+  }
+}

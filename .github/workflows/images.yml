@@ -149,11 +149,18 @@ jobs:
       - name: Check out pi-forge
         uses: actions/checkout@v7
 
+      - name: Read the pinned NNTin AO revision
+        id: pins
+        run: |
+          set -euo pipefail
+          revision=$(python3 shared/pins.py get ao.revision)
+          echo "revision=$revision" >>"$GITHUB_OUTPUT"
+
       - name: Check out pinned NNTin AO
         uses: actions/checkout@v7
         with:
           repository: NNTin/ao
-          ref: 1746bc5f95e11ccb17cfc4fc1bb9b6c57bd5d832
+          ref: ${{ steps.pins.outputs.revision }}
           path: ao
 
       - uses: actions/setup-node@v7
@@ -208,16 +215,23 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Test Imager manifest generation
+      - name: Run the unit tests
         run: |
-          python3 -m unittest discover -s os/raspios -p 'test_*.py'
-          python3 -m unittest discover -s shared -p 'test_*.py'
+          pip install pyyaml
+          python3 shared/run-tests.py
+
+      - name: Read the pinned pi-gen revision
+        id: pins
+        run: |
+          set -euo pipefail
+          revision=$(python3 shared/pins.py get pi-gen.revision)
+          echo "revision=$revision" >>"$GITHUB_OUTPUT"
 
       - name: Check out pinned pi-gen
         uses: actions/checkout@v7
         with:
           repository: RPi-Distro/pi-gen
-          ref: ac7da68984dee90bee0e581a3dd2af067ec824bd
+          ref: ${{ steps.pins.outputs.revision }}
           path: pi-gen
 
       - uses: actions/download-artifact@v8
@@ -228,7 +242,8 @@ jobs:
       - name: Download the pinned emeet-pixyd release
         run: |
           set -euo pipefail
-          . os/raspios/emeet-pixyd.pin
+          version=$(python3 shared/pins.py get emeet-pixyd.version)
+          sha256=$(python3 shared/pins.py get emeet-pixyd.linux_arm64_sha256)
           curl -fsSL --retry 3 -o emeet-pixyd.tar.gz \
             "https://github.com/LarsArtmann/emeet-pixyd/releases/download/${version}/emeet-pixyd_linux_arm64.tar.gz"
           echo "${sha256}  emeet-pixyd.tar.gz" | sha256sum -c -
@@ -244,12 +259,13 @@ jobs:
           mkdir -p pi-gen/stage-ao/00-ao/files
           cp ao-artifact/ao/frontend/dist-host/ao-host-linux-arm64.tar.gz pi-gen/stage-ao/00-ao/files/
           cp ao-artifact/ao-revision pi-gen/stage-ao/00-ao/files/
-          cp os/raspios/ao.service pi-gen/stage-ao/00-ao/files/
+          python3 os/raspios/render-unit.py ao pi-gen/stage-ao/00-ao/files/ao.service
           chmod +x pi-gen/stage-ao/prerun.sh pi-gen/stage-ao/00-ao/01-run.sh
           cp -a os/raspios/stage-emeet pi-gen/stage-emeet
           mkdir -p pi-gen/stage-emeet/00-emeet/files
           tar -xzf emeet-pixyd.tar.gz -C pi-gen/stage-emeet/00-emeet/files emeet-pixyd LICENSE
-          cp os/raspios/emeet-pixyd.service os/raspios/70-emeet-pixy.rules pi-gen/stage-emeet/00-emeet/files/
+          python3 os/raspios/render-unit.py emeet-pixyd pi-gen/stage-emeet/00-emeet/files/emeet-pixyd.service
+          cp os/raspios/70-emeet-pixy.rules pi-gen/stage-emeet/00-emeet/files/
           chmod +x pi-gen/stage-emeet/prerun.sh pi-gen/stage-emeet/00-emeet/01-run.sh
 
       - name: Build the AO and EMEET images
@@ -264,8 +280,6 @@ jobs:
           mkdir release
           for variant in ao emeet; do
             image="pi-gen/deploy/pi-forge-${variant}.img.xz"
-            test -s "$image"
-            test "$(stat -c %s "$image")" -lt 2147483648
             sudo bash os/raspios/verify-image.sh "$image" "$variant"
             cp "$image" release/
           done
@@ -290,11 +304,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Test the first-boot tools and Imager manifest
+      - name: Run the unit tests
         run: |
           pip install pyyaml
-          python3 -m unittest discover -s os/nixos/tests -p 'test_*.py'
-          python3 -m unittest discover -s shared -p 'test_imager_manifest.py'
+          python3 shared/run-tests.py
+
+      - name: Check the pins against the flake and its lock
+        run: python3 shared/pins.py check
 
       - uses: cachix/install-nix-action@v32
         with:
@@ -325,6 +341,10 @@ jobs:
           nix build --print-build-logs --no-link
           .#checks.x86_64-linux.ao-service
           .#checks.x86_64-linux.ao-host-placeholder
+
+      - name: Check that NixOS has the EMEET udev rules of Raspberry Pi OS
+        working-directory: os/nixos
+        run: nix build --print-build-logs --no-link .#checks.x86_64-linux.emeet-udev-rules
 
       - name: Check in a NixOS VM that the AO service starts
         working-directory: os/nixos
@@ -397,7 +417,6 @@ jobs:
           raw="$(find -L os/nixos/result -name '*.img' | head -1)"
           test -s "$raw"
           xz -T0 -6 -c "$raw" > "release/pi-forge-nixos-${variant}-${board}.img.xz"
-          test "$(stat -c %s "release/pi-forge-nixos-${variant}-${board}.img.xz")" -lt 2147483648
           sudo bash os/nixos/verify-image.sh "release/pi-forge-nixos-${variant}-${board}.img.xz" "$variant"
           python3 shared/release-checksums.py write release "${board}-${variant}.sha256" "pi-forge-nixos-${variant}-${board}.img.xz"
           python3 shared/release-checksums.py check release "${board}-${variant}.sha256"

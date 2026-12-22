@@ -102,16 +102,47 @@ Push a `v*` tag to run the **Build Raspberry Pi images** workflow
 the compressed pi-forge AO, pi-forge EMEET, NixOS AO and NixOS EMEET images, an
 Imager manifest for each family and SHA-256 checksums. Pull requests build and
 validate the Raspberry Pi OS AO and EMEET images and test the NixOS
-configurations, but do not build NixOS SD images or publish. The workflow pins
-pi-gen and the AO source commit. The Raspberry Pi OS build uses the official
-pi-gen ARM64 stages and an ARM64 GitHub-hosted runner.
-The AO bundle contains the fork-built daemon, ACP runtime and tmux. The
-workflow builds it once, for both OS families. The EMEET
-image uses the upstream ARM64 release of emeet-pixyd named, with its SHA-256,
-in `os/raspios/emeet-pixyd.pin`; its version must match `os/nixos/flake.nix`.
+configurations, but do not build NixOS SD images or publish. The Raspberry Pi
+OS build uses the official pi-gen ARM64 stages and an ARM64 GitHub-hosted
+runner. The AO bundle contains the fork-built daemon, ACP runtime and tmux. The
+workflow builds it once, for both OS families.
 
 The GitHub release includes exact source revisions. Verify the SHA-256 checksum
 before flashing. Each compressed image must be smaller than 2 GiB.
+
+### Shared code
+
+`os/raspios/` and `os/nixos/` hold what one operating system needs, `shared/`
+what both need:
+
+- **Pins.** `shared/pins.json` holds the NNTin/ao commit of the AO bundle, the
+  pi-gen commit, and the emeet-pixyd release with the SHA-256 of its ARM64
+  archive. The workflow and the scripts read it with
+  `python3 shared/pins.py get NAME.FIELD`, for example `get ao.revision`. Nix
+  cannot read a flake input from a file, so the emeet-pixyd release is also in
+  `os/nixos/flake.nix` and `flake.lock`; `python3 shared/pins.py check` fails
+  when they differ, and CI runs it.
+- **Service settings.** `shared/services.json` holds what both operating
+  systems set for the AO and emeet-pixyd services: accounts, port, listen
+  address, `PATH`, `ExecStart`, restart policy and when they start. The NixOS
+  modules read it with `builtins.fromJSON`. The workflow renders the Raspberry
+  Pi OS units from it with `os/raspios/render-unit.py` and the templates
+  `os/raspios/*.service.in`, which hold what only Raspberry Pi OS sets.
+- **Image checks.** `os/raspios/verify-image.sh` and
+  `os/nixos/verify-image.sh` check a built image as root. Both source
+  `shared/image-checks.sh` for the checks every image must pass: under 2 GiB,
+  no credentials, SSH host keys or machine ID, AO only in the AO images and
+  emeet-pixyd only in the EMEET images.
+- **Udev rules.** `os/raspios/70-emeet-pixy.rules` is a copy of the rules that
+  emeet-pixyd's NixOS module sets on the NixOS images. The flake check
+  `emeet-udev-rules` fails when the two differ.
+
+Run the unit tests of `shared/` and `os/` with one command; the NixOS tests
+need PyYAML:
+
+```sh
+python3 shared/run-tests.py
+```
 
 ### Nightly prerelease
 

@@ -7,6 +7,9 @@
 }:
 let
   cfg = config.hardware.emeet-pixy;
+  # The settings that the Raspberry Pi OS EMEET image uses too
+  # (os/raspios/emeet-pixyd.service.in).
+  settings = (builtins.fromJSON (builtins.readFile ../../../shared/services.json)).emeet-pixyd;
   tlsDir = "/var/lib/pi-forge/tls";
 in
 {
@@ -19,25 +22,23 @@ in
     hardware.emeet-pixy = {
       enable = true;
       package = emeet-pixyd.packages.${pkgs.stdenv.hostPlatform.system}.emeet-pixyd;
-      user = "pixy";
+      user = settings.user;
+      port = settings.port;
       # No call software runs on the Pi, so call detection has nothing to see:
       # the camera is controlled through the API and keeps its mode.
-      auto = "off";
+      auto = settings.auto;
       # The appliance makes no outbound connections of its own.
-      updateCheck = false;
+      updateCheck = settings.update_check;
     };
 
     # Service account: no password, no login. Do not use this name for the login
     # user in Imager.
-    users.users.pixy = {
+    users.users.${settings.user} = {
       isNormalUser = true;
       description = "emeet-pixyd service account";
       hashedPassword = "!";
       shell = "${pkgs.shadow}/bin/nologin";
-      extraGroups = [
-        "video"
-        "audio"
-      ];
+      extraGroups = settings.groups;
       linger = true;
     };
 
@@ -49,7 +50,7 @@ in
     };
 
     systemd.user.services.emeet-pixyd = {
-      wantedBy = lib.mkForce [ "default.target" ];
+      wantedBy = lib.mkForce settings.wanted_by;
       partOf = lib.mkForce [ ];
       # User units are global: without this, every other account with a user
       # manager (such as an SSH login) starts a daemon of its own, which cannot
@@ -57,7 +58,8 @@ in
       unitConfig.ConditionUser = cfg.user;
     };
 
-    # The daemon binds 127.0.0.1 only and has no authentication. nginx makes it
+    # The daemon binds loopback only (settings.listen_address; emeet-pixyd's
+    # module offers no other address) and has no authentication. nginx makes it
     # reachable over HTTPS for the LAN allowlist (see base.nix): anyone on an
     # allowed network can view the camera and control it. A deliberate choice
     # for a home network; add authentication before widening the allowlist.
@@ -82,7 +84,7 @@ in
         sslCertificate = "${tlsDir}/cert.pem";
         sslCertificateKey = "${tlsDir}/key.pem";
         locations."/" = {
-          proxyPass = "http://127.0.0.1:${toString cfg.port}";
+          proxyPass = "http://${settings.listen_address}:${toString cfg.port}";
           proxyWebsockets = true;
           recommendedProxySettings = true;
           # The live preview and UI updates are long-lived streams.

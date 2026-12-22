@@ -7,7 +7,8 @@
 # NNTin AO host only in the ao variant and the emeet-pixyd daemon only in the
 # emeet variant. The image's root has no /etc and no system profile: NixOS
 # creates them at boot from the system in the Nix store, so the root is checked
-# through the store.
+# through the store. The checks that the Raspberry Pi OS images pass too are in
+# shared/image-checks.sh.
 set -euo pipefail
 
 if [[ $# != 2 || ( "$2" != base && "$2" != ao && "$2" != emeet ) ]]; then
@@ -18,29 +19,15 @@ fi
 image="$(realpath "$1")"
 variant="$2"
 script_dir="$(dirname "$(realpath "$0")")"
-work="$(mktemp -d)"
-loop=""
-mounted=()
-cleanup() {
-	# Newest first: some mounts are inside others.
-	for ((i = ${#mounted[@]} - 1; i >= 0; i--)); do umount "${mounted[i]}" || true; done
-	if [[ -n "$loop" ]]; then losetup -d "$loop" || true; fi
-	rm -rf "$work/image.img" "$work/upper" "$work/overlay"
-	rmdir "$work/merged" "$work/boot" "$work/root" "$work" 2>/dev/null || true
-}
-trap cleanup EXIT
-fail() { echo "FAIL: $*" >&2; exit 1; }
+# shellcheck source-path=SCRIPTDIR source=../../shared/image-checks.sh
+. "$script_dir/../../shared/image-checks.sh"
 
-mkdir "$work/boot" "$work/root"
-xz -dc "$image" >"$work/image.img"
-loop="$(losetup --find --show --partscan "$work/image.img")"
-udevadm settle
-mount -o ro "${loop}p1" "$work/boot"
-mounted+=("$work/boot")
-mount -o ro,noload "${loop}p2" "$work/root"
-mounted+=("$work/root")
+check_image_size "$image"
+open_image "$image"
 boot="$work/boot"
 root="$work/root"
+mount_at "$boot" -o ro "${loop}p1"
+mount_at "$root" -o ro,noload "${loop}p2"
 
 [[ "$(blkid -s LABEL -o value "${loop}p1")" == FIRMWARE ]] || fail "the firmware partition is not labelled FIRMWARE (cloud-init looks for it)"
 [[ -s "$boot/meta-data" ]] || fail "meta-data is missing: cloud-init's NoCloud datasource needs it"
@@ -53,30 +40,29 @@ done
 [[ -f "$root/nix-path-registration" ]] || fail "no Nix store registration: this is not a NixOS SD image root"
 ls -d "$root"/nix/store/*-nixos-system-* >/dev/null 2>&1 || fail "no NixOS system in the store"
 
-credential="$(find "$root" -xdev \( -name 'ssh_host_*_key*' -o -name authorized_keys -o -name '*.nmconnection' \) -print -quit)"
-[[ -z "$credential" ]] || fail "credential or connection file in the image: ${credential#"$root"}"
+check_no_device_identity "$root"
 [[ ! -e "$root/var/lib/pi-forge" ]] || fail "device state (certificates, Wi-Fi hash) is part of the image"
-
-has_pixyd() { compgen -G "$root/nix/store/*-emeet-pixyd-*" >/dev/null; }
-if [[ "$variant" == emeet ]]; then
-	has_pixyd || fail "emeet-pixyd is missing from the emeet image"
-else
-	! has_pixyd || fail "emeet-pixyd is present in the $variant image"
-fi
-
 # AO's data and identity are created on the device, never in an image.
 [[ ! -e "$root/var/lib/ao" ]] || fail "AO data is part of the image"
 
+check_emeet() {
+	compgen -G "$root/nix/store/*-emeet-pixyd-*" >/dev/null || fail "emeet-pixyd is missing from the emeet image"
+	echo "ok: emeet-pixyd is in the store"
+}
+
+check_no_emeet() {
+	require_absent "emeet-pixyd is present in the $variant image" "$root" 'nix/store/*-emeet-pixyd-*'
+	echo "ok: no emeet-pixyd"
+}
+
 check_no_ao() {
-	local found
-	found="$(find "$root/nix/store" -maxdepth 1 \( -name '*-pi-forge-ao-host' -o -name '*-unit-ao.service' \) -print -quit)"
-	[[ -z "$found" ]] || fail "AO is present in the $variant image: ${found#"$root"}"
-	[[ ! -e "$root/opt/ao-host" && ! -L "$root/opt/ao-host" ]] || fail "/opt/ao-host is in the $variant image"
+	require_absent "AO is present in the $variant image" "$root" \
+		'nix/store/*-pi-forge-ao-host' 'nix/store/*-unit-ao.service' opt/ao-host
 	echo "ok: no AO bundle or service"
 }
 
 check_ao() {
-	local bundles systems bundle system path pinned revision ldso opt unit line output
+	local bundles systems bundle system path ldso opt unit line output
 	local merged="$work/merged"
 	local environment=()
 	shopt -s nullglob
@@ -86,33 +72,16 @@ check_ao() {
 
 	[[ ${#bundles[@]} == 1 ]] || fail "expected one AO bundle in the store, found ${#bundles[@]}"
 	bundle="${bundles[0]}"
-	for path in resources/daemon/ao resources/acp-runtime/node/bin/node resources/tmux/bin/tmux; do
-		[[ -f "$bundle/$path" && -x "$bundle/$path" ]] || fail "the AO bundle lacks an executable $path"
-	done
-	[[ -s "$bundle/REVISION" ]] || fail "the AO bundle has no REVISION"
-	pinned="$(awk '/repository: NNTin\/ao$/ { found = 1 } found && $1 == "ref:" { print $2; exit }' \
-		"$script_dir/../../.github/workflows/images.yml")"
-	[[ "$pinned" =~ ^[0-9a-f]{40}$ ]] || fail "cannot read the pinned NNTin/ao commit from images.yml"
-	revision="$(<"$bundle/REVISION")"
-	[[ "$revision" == "$pinned" ]] || fail "the AO bundle is from $revision, but images.yml pins $pinned"
-	echo "ok: AO bundle present, REVISION is the pinned commit $pinned"
+	check_ao_bundle "$bundle"
 
 	# The last checks run programs from the image; the runner is ARM64 too. Work
 	# on an overlay, and there create what a boot would create.
 	[[ ${#systems[@]} == 1 ]] || fail "expected one NixOS system in the store, found ${#systems[@]}"
 	system="${systems[0]#"$root"}"
-	mkdir "$work/upper" "$work/overlay" "$merged"
-	mount -t overlay overlay -o "lowerdir=$root,upperdir=$work/upper,workdir=$work/overlay" "$merged"
-	mounted+=("$merged")
-	mkdir -p "$merged"/{proc,dev,run,tmp,lib,opt}
-	mount -t proc proc "$merged/proc"
-	mounted+=("$merged/proc")
-	mount --bind /dev "$merged/dev"
-	mounted+=("$merged/dev")
-	mount -t tmpfs tmpfs "$merged/run"
-	mounted+=("$merged/run")
-	mount -t tmpfs tmpfs "$merged/tmp"
-	mounted+=("$merged/tmp")
+	mkdir "$work/upper" "$work/overlay"
+	mount_at "$merged" -t overlay overlay -o "lowerdir=$root,upperdir=$work/upper,workdir=$work/overlay"
+	mount_runtime "$merged"
+	mkdir -p "$merged"/{lib,opt}
 	ln -s "$system" "$merged/run/current-system"
 	# Inside the chroot, the store's absolute symlinks stay in the image.
 	in_image() { chroot "$merged" "$system/sw/bin/env" -i "$@"; }
@@ -139,7 +108,7 @@ check_ao() {
 	done
 	mapfile -t environment < <(sed -n 's/^Environment="\(.*\)"$/\1/p' <<<"$unit")
 	for path in NIX_LD NIX_LD_LIBRARY_PATH; do
-		printf '%s\n' "${environment[@]}" | grep -q "^$path=." || fail "ao.service does not set $path"
+		grep -q "^$path=." < <(printf '%s\n' "${environment[@]}") || fail "ao.service does not set $path"
 	done
 	echo "ok: ao.service is enabled, runs as ao and sets NIX_LD and NIX_LD_LIBRARY_PATH"
 
@@ -152,9 +121,5 @@ check_ao() {
 	done
 }
 
-if [[ "$variant" == ao ]]; then
-	check_ao
-else
-	check_no_ao
-fi
+check_components "$variant"
 echo "$variant image contents verified"
