@@ -96,8 +96,9 @@ for name in "${small[@]}"; do
 	if [[ -z "$(digest_of "$name")" ]]; then
 		continue
 	fi
-	gh release download "$tag" -R "$REPO" -p "$name" -D "$tmp/dl" >/dev/null 2>&1 || {
-		fail "could not download $name"
+	# A stalled download would otherwise hang the whole check.
+	timeout 60 gh release download "$tag" -R "$REPO" -p "$name" -D "$tmp/dl" >/dev/null 2>&1 || {
+		fail "could not download $name (failed or took over 60 s; run again)"
 		continue
 	}
 	got=$(sha256sum "$tmp/dl/$name" | cut -d' ' -f1)

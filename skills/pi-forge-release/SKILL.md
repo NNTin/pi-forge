@@ -145,8 +145,12 @@ fails, stop and report (see [Failures](#failures)).
 ### 8. Verify the release
 
 ```sh
-<skill>/scripts/verify-release TAG COMMIT | tee "$(mktemp)"      # keep the file name
+<skill>/scripts/verify-release TAG COMMIT | tee /tmp/pi-forge-TAG-verify-before.txt
 ```
+
+Use these fixed paths outside the repository (with `TAG` replaced, for example
+`/tmp/pi-forge-v0.4.0-verify-before.txt`): step 9 compares against this file,
+and shell variables do not carry over between commands.
 
 It checks, without downloading the ~7.5 GB of images, that the release is a
 published prerelease named `pi-forge TAG`, that the tag points at `COMMIT`, the
@@ -157,17 +161,19 @@ each image's download size. Any `FAIL`: stop and report.
 
 ### 9. Replace the release notes
 
-Write the notes to a file outside the repository (`mktemp`), in the order of
-the [template](#release-notes). Check each line's summary against its PR
-before publishing. Then:
+Write the notes to `/tmp/pi-forge-TAG-notes.md` (outside the repository), in
+the order of the [template](#release-notes). Check each line's summary against
+its PR before publishing. Then:
 
 ```sh
-gh release edit TAG --notes-file NOTES_FILE
+gh release edit TAG --notes-file /tmp/pi-forge-TAG-notes.md
+<skill>/scripts/verify-release TAG COMMIT > /tmp/pi-forge-TAG-verify-after.txt
+diff /tmp/pi-forge-TAG-verify-before.txt /tmp/pi-forge-TAG-verify-after.txt
 ```
 
-Pass no other option. Run `verify-release TAG COMMIT` again and `diff` its
-output with the saved one: there must be no difference (the notes are not part
-of it), so the assets and the prerelease flag did not change.
+Pass no other option to `gh release edit`. The `diff` must print nothing (the
+notes are not part of the output), so the assets and the prerelease flag did
+not change. If it shows a difference, stop and report it.
 
 This is the current flow: the workflow publishes with its generic body and the
 notes are replaced afterwards. [pi-forge#27](https://github.com/NNTin/pi-forge/issues/27)
