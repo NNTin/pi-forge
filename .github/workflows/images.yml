@@ -106,6 +106,9 @@ jobs:
         run: |
           set -euo pipefail
           cp image/config pi-gen/config
+          # Stage2 (Lite) is built as the base of stage-ao but not exported:
+          # Raspberry Pi already publishes that image.
+          rm pi-gen/stage2/EXPORT_IMAGE
           cp -a image/stage-ao pi-gen/stage-ao
           mkdir -p pi-gen/stage-ao/00-ao/files
           cp ao-artifact/ao/frontend/dist-host/ao-host-linux-arm64.tar.gz pi-gen/stage-ao/00-ao/files/
@@ -113,7 +116,7 @@ jobs:
           cp image/ao.service pi-gen/stage-ao/00-ao/files/
           chmod +x pi-gen/stage-ao/prerun.sh pi-gen/stage-ao/00-ao/01-run.sh
 
-      - name: Build base and AO images
+      - name: Build the AO image
         working-directory: pi-gen
         run: ./build-docker.sh
 
@@ -123,15 +126,13 @@ jobs:
         run: |
           set -euo pipefail
           mkdir release
-          for variant in lite ao; do
-            image="pi-gen/deploy/pi-forge-${variant}.img.xz"
-            test -s "$image"
-            test "$(stat -c %s "$image")" -lt 2147483648
-            sudo bash image/verify-image.sh "$image" "$variant"
-            cp "$image" release/
-          done
+          image=pi-gen/deploy/pi-forge-ao.img.xz
+          test -s "$image"
+          test "$(stat -c %s "$image")" -lt 2147483648
+          sudo bash image/verify-image.sh "$image" ao
+          cp "$image" release/
           python3 image/create-imager-manifest.py release "$GITHUB_REPOSITORY" "$MANIFEST_TAG"
-          (cd release && sha256sum pi-forge-lite.img.xz pi-forge-ao.img.xz pi-forge.rpi-imager-manifest > SHA256SUMS)
+          (cd release && sha256sum pi-forge-ao.img.xz pi-forge.rpi-imager-manifest > SHA256SUMS)
           cp ao-artifact/ao-revision release/AO_REVISION
 
       - uses: actions/upload-artifact@v7
@@ -184,7 +185,7 @@ jobs:
       - id: select
         run: |
           set -euo pipefail
-          images=(rpi3-base rpi3-emeet rpi4-base rpi4-emeet)
+          images=(rpi3-emeet rpi4-emeet)
           echo "matrix=$(printf '%s\n' "${images[@]}" | jq -R . | jq -sc '{image: unique}')" >> "$GITHUB_OUTPUT"
 
   nixos-image:
@@ -273,12 +274,10 @@ jobs:
             cd release
             sha256sum -c SHA256SUMS
             for board in rpi3 rpi4; do
-              for variant in base emeet; do
-                test -s "pi-forge-nixos-${variant}-${board}.img.xz"
-                sha256sum -c "${board}-${variant}.sha256"
-                cat "${board}-${variant}.sha256" >> SHA256SUMS
-                rm "${board}-${variant}.sha256"
-              done
+              test -s "pi-forge-nixos-emeet-${board}.img.xz"
+              sha256sum -c "${board}-emeet.sha256"
+              cat "${board}-emeet.sha256" >> SHA256SUMS
+              rm "${board}-emeet.sha256"
             done
           )
           python3 image/create-imager-manifest.py --nixos release "$GITHUB_REPOSITORY" "$TAG"
@@ -292,8 +291,10 @@ jobs:
         run: |
           set -euo pipefail
           cat > release-notes.md <<'EOF'
-          - Raspberry Pi OS Lite 64-bit Base and NNTin AO images.
-          - NixOS Base and EMEET PIXY images for Raspberry Pi 3 Model B v1.2 and Pi 4.
+          - Raspberry Pi OS Lite 64-bit with NNTin AO.
+          - NixOS EMEET PIXY images for Raspberry Pi 3 Model B v1.2 and Pi 4.
+
+          For plain Raspberry Pi OS Lite, use Raspberry Pi's official image.
 
           Verify SHA256SUMS before flashing. Open pi-forge.rpi-imager-manifest
           for Raspberry Pi OS or pi-forge-nixos.rpi-imager-manifest for NixOS

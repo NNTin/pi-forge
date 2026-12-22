@@ -9,6 +9,8 @@ import re
 import shutil
 import subprocess
 import tempfile
+import urllib.parse
+import urllib.request
 
 MANIFEST = "pi-forge-combined.rpi-imager-manifest"
 # The README used this name before; people may still have it saved in Imager.
@@ -23,6 +25,13 @@ IMAGE_SUFFIX = ".img.xz"
 SITE_DIR = Path(__file__).resolve().parent
 # Releases up to v0.2.1 still contain images for this unsupported board.
 UNSUPPORTED_DEVICE = "pi5-64bit"
+SUPPORTED_DEVICES = ("pi3-64bit", "pi4-64bit")
+# Raspberry Pi OS Lite is not built here: publish Raspberry Pi's own entry.
+OFFICIAL_LIST_URL = (
+    "https://downloads.raspberrypi.com/os_list_imagingutility_v4.json"
+)
+OFFICIAL_HOST = "downloads.raspberrypi.com"
+OFFICIAL_ENTRY = "Raspberry Pi OS Lite (64-bit)"
 
 
 def select_release(pages):
@@ -187,10 +196,68 @@ def drop_unsupported_device(manifest):
 
     manifest["os_list"] = entries
 
-def build_site(release, manifest_paths, sums_path, output):
+def is_unmodified_image(name):
+    # Releases up to v0.2.1 also contain these; upstream offers them.
+    return (
+        name == "pi-forge-lite.img.xz"
+        or name.startswith("pi-forge-nixos-base-")
+    )
+
+def add_version(entry, version):
+    if version in entry["name"].split():
+        return entry
+
+    return {**entry, "name": f"{entry['name']} {version}"}
+
+def download_official_list():
+    with urllib.request.urlopen(OFFICIAL_LIST_URL, timeout=30) as response:
+        return json.load(response)
+
+def find_entry(entries, name):
+    for entry in entries:
+        if entry.get("name") == name:
+            return entry
+
+        found = find_entry(entry.get("subitems", []), name)
+        if found:
+            return found
+
+    return None
+
+def official_lite_entry(official_list):
+    entry = find_entry(official_list["os_list"], OFFICIAL_ENTRY)
+
+    if entry is None:
+        raise ValueError(f"Official list has no entry: {OFFICIAL_ENTRY}")
+
+    url = urllib.parse.urlsplit(entry.get("url", ""))
+    if url.scheme != "https" or url.netloc != OFFICIAL_HOST:
+        raise ValueError(f"Official entry url is not on https://{OFFICIAL_HOST}")
+
+    if entry.get("init_format") != "cloudinit-rpi":
+        raise ValueError("Official entry init_format is not cloudinit-rpi")
+
+    if not re.fullmatch(r"[0-9a-f]{64}", entry.get("extract_sha256", "")):
+        raise ValueError("Official entry extract_sha256 is invalid")
+
+    for key in ("extract_size", "image_download_size"):
+        size = entry.get(key)
+        if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
+            raise ValueError(f"Official entry {key} is not a positive integer")
+
+    devices = [
+        tag for tag in entry.get("devices", []) if tag in SUPPORTED_DEVICES
+    ]
+    if not devices:
+        raise ValueError("Official entry supports neither Pi 3 nor Pi 4")
+
+    return {**entry, "devices": devices}
+
+def build_site(release, manifest_paths, sums_path, official_list, output):
     images, assets = verify_release(
         release, manifest_paths, sums_path
     )
+    lite_entry = official_lite_entry(official_list)
 
     # Build one combined Raspberry Pi Imager manifest.
     combined_manifest = {
@@ -231,7 +298,18 @@ def build_site(release, manifest_paths, sums_path, output):
 
     # Every release asset is verified above; filter only what is published.
     drop_unsupported_device(combined_manifest)
-    published = {entry["url"] for entry in combined_manifest["os_list"]}
+    unmodified = {
+        asset["browser_download_url"]
+        for name, asset in images.items()
+        if is_unmodified_image(name)
+    }
+    entries = [
+        add_version(entry, release["tag_name"])
+        for entry in combined_manifest["os_list"]
+        if entry["url"] not in unmodified
+    ]
+    published = {entry["url"] for entry in entries}
+    combined_manifest["os_list"] = [*entries, lite_entry]
 
     # Generate download links for every published image.
     image_links = "\n".join(
@@ -344,6 +422,7 @@ def main():
             release,
             manifest_paths,
             root / CHECKSUMS,
+            download_official_list(),
             args.output,
         )
 

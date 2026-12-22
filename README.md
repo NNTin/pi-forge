@@ -1,16 +1,25 @@
 # pi-forge
 
-Public Raspberry Pi OS Lite 64-bit images for Raspberry Pi 3 Model B v1.2
-and Pi 4, with a 32 GB or larger microSD card.
+Public 64-bit images for Raspberry Pi 3 Model B v1.2 and Pi 4, with a 32 GB
+or larger microSD card.
 
 > **Disclaimer:** [NNTin/ao](https://github.com/NNTin/ao) is based on
 > [OrchestratorInc/agent-orchestrator](https://github.com/OrchestratorInc/agent-orchestrator),
 > is meant for NNTin's personal use, and adds Authentik. It is not an official
 > Orchestrator release.
 
-- **Base**: Raspberry Pi OS Lite without AO.
-- **AO**: the same OS with the NNTin AO ARM64 host bundle and a local-only
-  systemd service. The AO source revision is recorded in the release.
+- **pi-forge AO**: Raspberry Pi OS Lite with the NNTin AO ARM64 host bundle and
+  a local-only systemd service. The AO source revision is recorded in the
+  release.
+- **pi-forge NixOS EMEET**: NixOS with emeet-pixyd (see
+  [NixOS images](#nixos-images)).
+- **Raspberry Pi OS Lite (64-bit)**: the plain OS. pi-forge does not build it;
+  the Imager repository lists Raspberry Pi's official entry, which downloads
+  straight from Raspberry Pi.
+
+pi-forge does not publish a plain NixOS image. The official one is described in
+the [NixOS wiki](https://wiki.nixos.org/wiki/NixOS_on_ARM/Raspberry_Pi); it has
+no cloud-init, so it ignores the Wi-Fi, user and SSH settings from Imager.
 
 The images contain no device credentials, Wi-Fi configuration, SSH private
 keys or tunnel credentials. Configure a unique username, Wi-Fi and SSH public
@@ -25,27 +34,27 @@ each supported model.
    `https://nntin.xyz/pi-forge/imager/pi-forge-combined.rpi-imager-manifest`.
    Apply and restart Imager if prompted. Alternatively launch
    `rpi-imager --repo https://nntin.xyz/pi-forge/imager/pi-forge-combined.rpi-imager-manifest`.
-2. Select your Pi model and either pi-forge Lite or pi-forge AO from the OS
-   list. Do **not** select the downloaded `.img.xz` using **Use custom**:
-   this bypasses the metadata needed for customization.
+2. Select your Pi model and an image from the OS list: pi-forge AO, pi-forge
+   NixOS EMEET or Raspberry Pi OS Lite (64-bit). pi-forge entries carry the
+   release version in their name. Do **not** select the downloaded `.img.xz`
+   using **Use custom**: this bypasses the metadata needed for customization.
 3. Configure a unique hostname and user, Wi-Fi, and SSH with your public key
    in Imager's customization screens before writing. Pi 3 Model B requires
    2.4 GHz Wi-Fi. Protect the card and any customized configuration.
 
 The [pi-forge website](https://nntin.xyz/pi-forge/) updates the manifest to the
-newest published Raspberry Pi OS release, including prereleases. Imager
-downloads the matching release image and verifies its decompressed SHA-256.
-First boot still needs hardware testing.
+newest published pi-forge release, including prereleases, and refreshes the
+official Raspberry Pi OS Lite entry weekly. Imager downloads the selected image
+and verifies its decompressed SHA-256. First boot still needs hardware testing.
 
 ## Building and releases
 
 Push a `v*` tag to run the **Build Raspberry Pi images** workflow
 (`.github/workflows/images.yml`) and publish a prerelease with both OS families:
-the compressed Raspberry Pi OS and NixOS images, an Imager manifest for each
-family and SHA-256 checksums. Pull requests build and validate the Raspberry Pi
-OS images and test the NixOS configurations, but do not build NixOS SD images or
-publish. The workflow pins pi-gen and the AO source commit. The Raspberry Pi OS
-build uses the official pi-gen ARM64 stages and an ARM64 GitHub-hosted runner.
+the compressed pi-forge AO and NixOS EMEET images, an Imager manifest for each
+family and SHA-256 checksums. Pull requests build and validate the AO image and
+test the NixOS configurations, but do not build NixOS SD images or publish. The
+workflow pins pi-gen and the AO source commit. The Raspberry Pi OS build uses the official pi-gen ARM64 stages and an ARM64 GitHub-hosted runner.
 The AO bundle contains the fork-built daemon, ACP runtime and tmux.
 
 The GitHub release includes exact source revisions. Verify the SHA-256 checksum
@@ -65,14 +74,15 @@ overwrites the card and therefore destroys its data.
 
 Remote provisioning is future work.
 
-## NixOS test images
+## NixOS images
 
-The **Build Raspberry Pi images** workflow has board-specific NixOS Base and
-EMEET variants for Pi 3 Model B v1.2 and Pi 4. The EMEET image bundles
+The **Build Raspberry Pi images** workflow builds board-specific NixOS EMEET
+images for Pi 3 Model B v1.2 and Pi 4. They bundle
 [emeet-pixyd](https://github.com/LarsArtmann/emeet-pixyd) for the EMEET PIXY
-camera. A manual run builds Raspberry Pi OS images by default; choose the
-`nixos` or `both` image family to build all four NixOS images. The images and
-checksums are available in the workflow artifacts after verification. Tagged
+camera. The NixOS Base configurations are only evaluated and used by the
+first-boot test. A manual run builds the Raspberry Pi OS image by default;
+choose the `nixos` or `both` image family to build both NixOS images. The images
+and checksums are available in the workflow artifacts after verification. Tagged
 releases also include the NixOS images and their Imager manifest.
 
 1. Download and extract the workflow artifacts for your board. Keep the
@@ -85,7 +95,7 @@ releases also include the NixOS images and their Imager manifest.
 
 3. In Raspberry Pi Imager 2.1 or later, open **App Options → Content
    Repository → Use custom file** and choose the generated
-   `pi-forge-nixos.rpi-imager-manifest`. Select the board and variant from
+   `pi-forge-nixos.rpi-imager-manifest`. Select the board and its image from
    the OS list to get the customization screens.
 4. Set the hostname, username, local password and Wi-Fi network. For SSH,
    select public-key authentication and provide your public key. Reserve the
