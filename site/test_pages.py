@@ -24,6 +24,10 @@ DISCLAIMER = (
     "is for personal use and adds Authentik."
 )
 AO_WARNING = "Never expose AO without authentication."
+USE_CUSTOM_WARNING = (
+    "Do not use Use custom for a downloaded .img.xz: "
+    "that skips the settings screens."
+)
 # The images of a release, per source manifest.
 ALL_IMAGES = {
     "pi-forge.rpi-imager-manifest": (
@@ -257,6 +261,11 @@ class BuiltPagesTest(unittest.TestCase):
                 text = pages[""].plain_text()
                 self.assertIn(DISCLAIMER, text)
                 self.assertIn(AO_WARNING, text)
+
+    def test_warns_that_use_custom_skips_the_settings(self):
+        for release, pages in self.pages.items():
+            with self.subTest(release=release):
+                self.assertIn(USE_CUSTOM_WARNING, pages[""].plain_text())
 
     def test_the_front_page_has_at_most_200_words(self):
         for release, pages in self.pages.items():

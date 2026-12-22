@@ -17,26 +17,29 @@ on:
 permissions:
   contents: read
 
+# One run at a time, from build to deployment, so that an older build cannot
+# finish later and win. A run that will be skipped gets a group of its own, so
+# that it cannot replace a waiting run. Its condition is the one on `build`.
+concurrency:
+  group: >-
+    ${{ (github.event_name != 'workflow_run' ||
+    (github.event.workflow_run.conclusion == 'success' &&
+    github.event.workflow_run.event == 'push'))
+    && 'pages' || format('pages-skipped-{0}', github.run_id) }}
+  cancel-in-progress: false
+
 jobs:
-  deploy:
+  # Runs third-party npm packages, so it has no publishing rights.
+  build:
     # Image builds matter only for tags: releases created with GITHUB_TOKEN do
     # not start the release event.
     if: >-
       github.event_name != 'workflow_run' ||
       (github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push')
-    # On the job, so that a skipped run cannot cancel a waiting deployment.
-    concurrency:
-      group: pages
-      cancel-in-progress: false
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -56,9 +59,25 @@ jobs:
       - name: Build website
         working-directory: site
         run: npm run build
-      - uses: actions/configure-pages@v6
       - uses: actions/upload-pages-artifact@v5
         with:
+          # With the attempt in the name, "Re-run failed jobs" cannot deploy
+          # the older build of a previous attempt.
+          name: github-pages-${{ github.run_attempt }}
           path: public
+
+  # Holds the publishing rights, so it runs no repository or npm code.
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
       - id: deployment
         uses: actions/deploy-pages@v5
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}
