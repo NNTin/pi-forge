@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# check-skills [tools|scripts|shellcheck|tests]...
+#
+# Checks the agent skills in skills/ offline, as the "Test agent skills"
+# workflow does. Run it from anywhere in the checkout; with no argument it
+# runs tools, shellcheck and tests, in that order.
+#
+#   - tools: fail unless this machine has what the skills' tests need.
+#   - scripts: list the skills' shell scripts, every file under skills/ that
+#     ends in .sh or starts with a sh or bash shebang.
+#   - shellcheck: run shellcheck -x on those scripts and on this one.
+#   - tests: run every skills/*/tests/run.sh, each with its own shebang.
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/../.." && pwd)
+
+die() { printf 'check-skills: %s\n' "$*" >&2; exit 1; }
+
+check_tools() {
+	local missing=() c
+	# emeet-pixy-camera: sh, a real ssh for ssh -G, ssh-keygen, perl.
+	# pi-forge-release: bash, git, jq, python3 and coreutils.
+	for c in sh bash git jq perl python3 ssh ssh-keygen awk sed grep cmp \
+		mktemp stat sha256sum sort timeout date tar hostname id; do
+		command -v "$c" >/dev/null || missing+=("$c")
+	done
+	((${#missing[@]} == 0)) || die "missing: ${missing[*]}"
+
+	[[ "$(printf '1.10\n1.9\n' | sort -V | head -n 1)" == 1.9 ]] ||
+		die "sort -V does not sort versions (GNU coreutils sort needed)"
+	timeout 5 true || die "timeout does not run a command (GNU coreutils timeout needed)"
+	# The release tests expect times in Europe/Berlin; without tzdata, date
+	# silently prints UTC.
+	[[ "$(TZ=Europe/Berlin date -d 2026-01-01T00:00:00Z +%Z)" == CET ]] ||
+		die "date -d cannot show Europe/Berlin time (GNU date and tzdata needed)"
+	# The fake tunnel of emeet-pixy-camera.
+	perl -MIO::Socket::INET -MPOSIX -e 1 ||
+		die "perl lacks IO::Socket::INET or POSIX"
+	[[ -r /proc/net/tcp ]] || die "no /proc/net/tcp (the camera's tunnel script reads it)"
+	printf 'All tools the skill tests need are present.\n'
+}
+
+list_scripts() {
+	local f first shebang='^#!.*/(env[[:space:]]+)?(ba)?sh([[:space:]]|$)'
+	while IFS= read -r -d '' f; do
+		first=
+		IFS= read -r first <"$f" || true
+		if [[ "$f" == *.sh || "$first" =~ $shebang ]]; then
+			printf '%s\n' "${f#"$root"/}"
+		fi
+	done < <(find "$root/skills" -type f -print0 | LC_ALL=C sort -z)
+}
+
+run_shellcheck() {
+	local scripts
+	command -v shellcheck >/dev/null || die "shellcheck not found"
+	mapfile -t scripts < <(list_scripts)
+	((${#scripts[@]} > 0)) || die "no shell scripts found under skills/"
+	shellcheck --version
+	printf 'shellcheck -x on %d skill scripts and this one:\n' "${#scripts[@]}"
+	printf '  %s\n' "${scripts[@]}"
+	(cd "$root" && shellcheck -x "${scripts[@]}" .github/scripts/check-skills)
+	printf 'shellcheck: clean.\n'
+}
+
+run_tests() {
+	local tests=() t failed=()
+	shopt -s nullglob
+	tests=("$root"/skills/*/tests/run.sh)
+	shopt -u nullglob
+	((${#tests[@]} > 0)) || die "no skills/*/tests/run.sh found"
+	for t in "${tests[@]}"; do
+		t=${t#"$root"/}
+		printf '\n=== %s\n' "$t"
+		if [[ ! -x "$root/$t" ]]; then
+			printf '%s is not executable\n' "$t"
+			failed+=("$t")
+		elif ! (cd "$root" && "./$t"); then
+			failed+=("$t")
+		fi
+	done
+	printf '\n'
+	((${#failed[@]} == 0)) || die "failed: ${failed[*]}"
+	printf 'All %d skill test suites passed.\n' "${#tests[@]}"
+}
+
+(($# > 0)) || set -- tools shellcheck tests
+for cmd in "$@"; do
+	case "$cmd" in
+	tools) check_tools ;;
+	scripts) list_scripts ;;
+	shellcheck) run_shellcheck ;;
+	tests) run_tests ;;
+	*) die "unknown check: $cmd (expected tools, scripts, shellcheck or tests)" ;;
+	esac
+done
