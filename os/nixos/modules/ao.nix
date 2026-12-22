@@ -1,5 +1,5 @@
-# The NNTin AO host, as on the Raspberry Pi OS AO image (image/ao.service and
-# image/stage-ao).
+# The NNTin AO host, as on the Raspberry Pi OS AO image (os/raspios/ao.service
+# and os/raspios/stage-ao).
 {
   config,
   pkgs,

@@ -225,7 +225,7 @@ class WorkflowChecksumTest(unittest.TestCase):
     def workspace(self, name):
         path = self.root / name
         path.mkdir()
-        (path / "image").symlink_to(HERE)
+        (path / "shared").symlink_to(HERE)
         return path
 
     def run_step(self, cwd, job, step, expressions=None, **env):
@@ -253,8 +253,8 @@ class WorkflowChecksumTest(unittest.TestCase):
 
     def nixos_job(self, image):
         ws = self.workspace(f"nixos-{image}")
-        (ws / "nixos/result/sd-image").mkdir(parents=True)
-        (ws / "nixos/result/sd-image/nixos.img").write_bytes(f"nixos {image}".encode())
+        (ws / "os/nixos/result/sd-image").mkdir(parents=True)
+        (ws / "os/nixos/result/sd-image/nixos.img").write_bytes(f"nixos {image}".encode())
         result = self.run_step(ws, "nixos-image", "Compress, verify and checksum", {"matrix.image": image})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return ws / "release"

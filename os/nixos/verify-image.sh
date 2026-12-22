@@ -91,7 +91,7 @@ check_ao() {
 	done
 	[[ -s "$bundle/REVISION" ]] || fail "the AO bundle has no REVISION"
 	pinned="$(awk '/repository: NNTin\/ao$/ { found = 1 } found && $1 == "ref:" { print $2; exit }' \
-		"$script_dir/../.github/workflows/images.yml")"
+		"$script_dir/../../.github/workflows/images.yml")"
 	[[ "$pinned" =~ ^[0-9a-f]{40}$ ]] || fail "cannot read the pinned NNTin/ao commit from images.yml"
 	revision="$(<"$bundle/REVISION")"
 	[[ "$revision" == "$pinned" ]] || fail "the AO bundle is from $revision, but images.yml pins $pinned"

@@ -1,5 +1,5 @@
 # The emeet-pixyd release in the pi-forge EMEET image. The version must equal
-# the one in nixos/flake.nix; take the SHA-256 of the ARM64 archive from that
+# the one in os/nixos/flake.nix; take the SHA-256 of the ARM64 archive from that
 # release's checksums.txt.
 version=v0.7.0
 sha256=df582d5b495326f2caea0870bcd4635587435c4f135c0492d92bad9071e4061d

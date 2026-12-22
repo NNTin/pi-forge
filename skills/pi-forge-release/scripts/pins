@@ -4,7 +4,7 @@
 # compares each with upstream, read-only:
 #   NNTin/ao   ref: in images.yml   vs NNTin/ao main
 #   pi-gen     ref: in images.yml   vs RPi-Distro/pi-gen arm64
-#   emeet-pixyd image/emeet-pixyd.pin (must equal nixos/flake.nix) vs the
+#   emeet-pixyd os/raspios/emeet-pixyd.pin (must equal os/nixos/flake.nix) vs the
 #              latest emeet-pixyd release
 # Show the result to the maintainer and ask whether to keep or bump each pin.
 # Exit status: 0 pins read, 1 the emeet-pixyd pin and flake.nix differ or a
@@ -59,6 +59,6 @@ jq -r --arg v "$version" '
 	(if .tag_name == $v then " (the pin)" else
 		"\n  https://github.com/LarsArtmann/emeet-pixyd/releases/tag/\(.tag_name)" +
 		"\n  A bump changes the version and sha256 (from that release'"'"'s checksums.txt) in " +
-		"image/emeet-pixyd.pin and the version in nixos/flake.nix (and flake.lock)." end)' <<<"$latest"
+		"os/raspios/emeet-pixyd.pin and the version in os/nixos/flake.nix (and flake.lock)." end)' <<<"$latest"
 
 finish

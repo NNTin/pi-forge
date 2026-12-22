@@ -44,12 +44,15 @@ lacks() { if grep -qF -- "$1" <<<"$out"; then fail "$2: output has: $1"; else ok
 # ------------------------------------------------------------ test repository
 # v0.2.1 -> (#30 website) -> (#31 manifest) = v0.3.0 -> (#32 skill)
 #   -> (#33 notes for v0.3.1) = main -> (notes for v0.4.0) = V040_COMMIT
+# and, also on top of main, (#34 pi-gen config) -> (#35 checksums) = LAYOUT_COMMIT.
+# #31 is in image/, the layout up to pi-forge#45; #34 and #35 are in os/ and
+# shared/, the layout since.
 # The first commit has this checkout's release-notes.py and releases/common.md.
 
 REPO_DIR=$tmp_root/repo
 git init -q -b main "$REPO_DIR"
 write_pins() { # AO PIGEN EMEET_PIN_VERSION FLAKE_VERSION
-	mkdir -p "$REPO_DIR/.github/workflows" "$REPO_DIR/image" "$REPO_DIR/nixos"
+	mkdir -p "$REPO_DIR/.github/workflows" "$REPO_DIR/os/raspios" "$REPO_DIR/os/nixos" "$REPO_DIR/shared"
 	cat >"$REPO_DIR/.github/workflows/images.yml" <<-EOF
 	jobs:
 	  ao:
@@ -70,8 +73,8 @@ write_pins() { # AO PIGEN EMEET_PIN_VERSION FLAKE_VERSION
 	          ref: $2
 	          path: pi-gen
 	EOF
-	printf '# pin\nversion=%s\nsha256=df582d5b495326f2caea0870bcd4635587435c4f135c0492d92bad9071e4061d\n' "$3" >"$REPO_DIR/image/emeet-pixyd.pin"
-	printf '{\n  inputs = {\n    emeet-pixyd.url = "github:LarsArtmann/emeet-pixyd/%s";\n  };\n}\n' "$4" >"$REPO_DIR/nixos/flake.nix"
+	printf '# pin\nversion=%s\nsha256=df582d5b495326f2caea0870bcd4635587435c4f135c0492d92bad9071e4061d\n' "$3" >"$REPO_DIR/os/raspios/emeet-pixyd.pin"
+	printf '{\n  inputs = {\n    emeet-pixyd.url = "github:LarsArtmann/emeet-pixyd/%s";\n  };\n}\n' "$4" >"$REPO_DIR/os/nixos/flake.nix"
 }
 commit_file() { # PATH SUBJECT
 	mkdir -p "$(dirname "$REPO_DIR/$1")"
@@ -104,7 +107,7 @@ commit_notes() { # TAG SUBJECT [TEXT]: writes releases/TAG.md and commits it
 }
 write_pins "$AO_PIN" "$PIGEN_PIN" v0.7.0 v0.7.0
 mkdir -p "$REPO_DIR/releases"
-cp "$root/image/release-notes.py" "$REPO_DIR/image/"
+cp "$root/shared/release-notes.py" "$REPO_DIR/shared/"
 cp "$root/releases/common.md" "$REPO_DIR/releases/"
 commit_file README.md "chore: initial"
 git -C "$REPO_DIR" tag -a v0.2.1 -m "pi-forge v0.2.1"
@@ -119,14 +122,19 @@ commit_notes v0.4.0 "docs: release notes for v0.4.0"
 V040_COMMIT=$(git -C "$REPO_DIR" rev-parse HEAD)
 git -C "$REPO_DIR" update-ref refs/test/v0.4.0 "$V040_COMMIT"
 git -C "$REPO_DIR" reset -q --hard "$MAIN"
+commit_file os/raspios/config "feat: a larger root partition (#34)"
+commit_file shared/release-checksums.py "fix: sort SHA256SUMS (#35)"
+LAYOUT_COMMIT=$(git -C "$REPO_DIR" rev-parse HEAD)
+git -C "$REPO_DIR" update-ref refs/test/layout "$LAYOUT_COMMIT"
+git -C "$REPO_DIR" reset -q --hard "$MAIN"
 git -C "$REPO_DIR" update-ref refs/remotes/origin/main "$MAIN"
 
 # compose TAG COMMIT OUT: the body the image workflow composes at COMMIT.
 compose() {
 	local d
 	d=$(mktemp -d "$tmp_root/compose.XXXXXX")
-	git -C "$REPO_DIR" archive "$2" releases image/release-notes.py | tar -x -C "$d"
-	python3 "$d/image/release-notes.py" compose "$d/releases" NNTin/pi-forge "$1" "$2" "$3"
+	git -C "$REPO_DIR" archive "$2" releases shared/release-notes.py | tar -x -C "$d"
+	python3 "$d/shared/release-notes.py" compose "$d/releases" NNTin/pi-forge "$1" "$2" "$3"
 }
 
 # ------------------------------------------------------------ fake GitHub
@@ -406,7 +414,7 @@ expect_rc 0 "pins: v0.3.0"
 has "NNTin/ao main: ahead, 1 ahead, 0 behind" "pins: NNTin/ao comparison"
 has "d084076 2026-12-21 feat(nntin): run the AO host without a persistent volume" "pins: lists the newer AO commit"
 has "RPi-Distro/pi-gen arm64: identical, 0 ahead, 0 behind" "pins: pi-gen comparison"
-has "ok    image/emeet-pixyd.pin and nixos/flake.nix both use v0.7.0" "pins: emeet pin matches the flake"
+has "ok    os/raspios/emeet-pixyd.pin and os/nixos/flake.nix both use v0.7.0" "pins: emeet pin matches the flake"
 has "latest release: v0.7.0, published 2026-12-14 (the pin)" "pins: emeet latest release"
 read_only_calls pins
 
@@ -422,7 +430,7 @@ write_pins "$AO_PIN" "$PIGEN_PIN" v0.7.0 v0.6.0
 git -C "$REPO_DIR" add -A && git -C "$REPO_DIR" commit -q -m "test: flake mismatch"
 run pins HEAD
 expect_rc 1 "pins: pin file and flake differ"
-has "FAIL  image/emeet-pixyd.pin has v0.7.0, nixos/flake.nix has v0.6.0" "pins: reports the mismatch"
+has "FAIL  os/raspios/emeet-pixyd.pin has v0.7.0, os/nixos/flake.nix has v0.6.0" "pins: reports the mismatch"
 git -C "$REPO_DIR" reset -q --hard "$MAIN"
 
 # The parser also reads the real workflow of this repository.
@@ -451,6 +459,12 @@ if [[ "$(grep -n '(#30)' <<<"$out" | cut -d: -f1)" -lt "$(grep -n '(#31)' <<<"$o
 run changes v0.3.0
 expect_rc 3 "changes: only misc since v0.3.0"
 has "no release is warranted" "changes: says no release is warranted"
+
+run changes v0.3.0 "$LAYOUT_COMMIT"
+expect_rc 0 "changes: v0.3.0..LAYOUT_COMMIT has image changes"
+has "feat: a larger root partition (#34)  [hint: image]" "changes: os/ change is image"
+has "fix: sort SHA256SUMS (#35)  [hint: image]" "changes: shared/ change is image"
+has "4 change(s) since v0.3.0, 2 with image paths." "changes: summary in the os/ and shared/ layout"
 
 run changes v0.0.1
 expect_rc 2 "changes: unknown tag"

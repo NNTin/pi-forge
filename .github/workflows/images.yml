@@ -135,9 +135,9 @@ jobs:
         run: |
           set -euo pipefail
           if [[ -n "$TAG" ]]; then
-            python3 image/release-notes.py check releases "$GITHUB_REPOSITORY" "$TAG" "$(git rev-parse HEAD)"
+            python3 shared/release-notes.py check releases "$GITHUB_REPOSITORY" "$TAG" "$(git rev-parse HEAD)"
           else
-            python3 image/release-notes.py check releases
+            python3 shared/release-notes.py check releases
           fi
 
   ao:
@@ -209,7 +209,9 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Test Imager manifest generation
-        run: python3 -m unittest discover -s image -p 'test_*.py'
+        run: |
+          python3 -m unittest discover -s os/raspios -p 'test_*.py'
+          python3 -m unittest discover -s shared -p 'test_*.py'
 
       - name: Check out pinned pi-gen
         uses: actions/checkout@v7
@@ -226,7 +228,7 @@ jobs:
       - name: Download the pinned emeet-pixyd release
         run: |
           set -euo pipefail
-          . image/emeet-pixyd.pin
+          . os/raspios/emeet-pixyd.pin
           curl -fsSL --retry 3 -o emeet-pixyd.tar.gz \
             "https://github.com/LarsArtmann/emeet-pixyd/releases/download/${version}/emeet-pixyd_linux_arm64.tar.gz"
           echo "${sha256}  emeet-pixyd.tar.gz" | sha256sum -c -
@@ -234,20 +236,20 @@ jobs:
       - name: Prepare image stages
         run: |
           set -euo pipefail
-          cp image/config pi-gen/config
+          cp os/raspios/config pi-gen/config
           # Stage2 (Lite) is built as the base of stage-ao and stage-emeet but
           # not exported: Raspberry Pi already publishes that image.
           rm pi-gen/stage2/EXPORT_IMAGE
-          cp -a image/stage-ao pi-gen/stage-ao
+          cp -a os/raspios/stage-ao pi-gen/stage-ao
           mkdir -p pi-gen/stage-ao/00-ao/files
           cp ao-artifact/ao/frontend/dist-host/ao-host-linux-arm64.tar.gz pi-gen/stage-ao/00-ao/files/
           cp ao-artifact/ao-revision pi-gen/stage-ao/00-ao/files/
-          cp image/ao.service pi-gen/stage-ao/00-ao/files/
+          cp os/raspios/ao.service pi-gen/stage-ao/00-ao/files/
           chmod +x pi-gen/stage-ao/prerun.sh pi-gen/stage-ao/00-ao/01-run.sh
-          cp -a image/stage-emeet pi-gen/stage-emeet
+          cp -a os/raspios/stage-emeet pi-gen/stage-emeet
           mkdir -p pi-gen/stage-emeet/00-emeet/files
           tar -xzf emeet-pixyd.tar.gz -C pi-gen/stage-emeet/00-emeet/files emeet-pixyd LICENSE
-          cp image/emeet-pixyd.service image/70-emeet-pixy.rules pi-gen/stage-emeet/00-emeet/files/
+          cp os/raspios/emeet-pixyd.service os/raspios/70-emeet-pixy.rules pi-gen/stage-emeet/00-emeet/files/
           chmod +x pi-gen/stage-emeet/prerun.sh pi-gen/stage-emeet/00-emeet/01-run.sh
 
       - name: Build the AO and EMEET images
@@ -264,13 +266,13 @@ jobs:
             image="pi-gen/deploy/pi-forge-${variant}.img.xz"
             test -s "$image"
             test "$(stat -c %s "$image")" -lt 2147483648
-            sudo bash image/verify-image.sh "$image" "$variant"
+            sudo bash os/raspios/verify-image.sh "$image" "$variant"
             cp "$image" release/
           done
-          python3 image/create-imager-manifest.py release "$GITHUB_REPOSITORY" "$MANIFEST_TAG"
+          python3 shared/create-imager-manifest.py release "$GITHUB_REPOSITORY" "$MANIFEST_TAG"
           cp ao-artifact/ao-revision release/AO_REVISION
-          python3 image/release-checksums.py write release SHA256SUMS pi-forge-ao.img.xz pi-forge-emeet.img.xz pi-forge.rpi-imager-manifest AO_REVISION
-          python3 image/release-checksums.py check release SHA256SUMS
+          python3 shared/release-checksums.py write release SHA256SUMS pi-forge-ao.img.xz pi-forge-emeet.img.xz pi-forge.rpi-imager-manifest AO_REVISION
+          python3 shared/release-checksums.py check release SHA256SUMS
 
       - uses: actions/upload-artifact@v7
         with:
@@ -291,8 +293,8 @@ jobs:
       - name: Test the first-boot tools and Imager manifest
         run: |
           pip install pyyaml
-          python3 -m unittest discover -s nixos/tests -p 'test_*.py'
-          python3 -m unittest discover -s image -p 'test_imager_manifest.py'
+          python3 -m unittest discover -s os/nixos/tests -p 'test_*.py'
+          python3 -m unittest discover -s shared -p 'test_imager_manifest.py'
 
       - uses: cachix/install-nix-action@v32
         with:
@@ -301,7 +303,7 @@ jobs:
             accept-flake-config = true
 
       - name: Evaluate all six image configurations
-        working-directory: nixos
+        working-directory: os/nixos
         run: |
           set -euo pipefail
           for image in rpi3-base rpi3-ao rpi3-emeet rpi4-base rpi4-ao rpi4-emeet; do
@@ -310,22 +312,22 @@ jobs:
           done
 
       - name: Boot a NixOS VM with Raspberry Pi Imager settings
-        working-directory: nixos
+        working-directory: os/nixos
         run: nix build --print-build-logs --no-link .#checks.x86_64-linux.imager-first-boot
 
       - name: Check in a NixOS VM that only the service account runs emeet-pixyd
-        working-directory: nixos
+        working-directory: os/nixos
         run: nix build --print-build-logs --no-link .#checks.x86_64-linux.emeet-pixyd-user
 
       - name: Check the AO service settings and the missing-bundle message
-        working-directory: nixos
+        working-directory: os/nixos
         run: >-
           nix build --print-build-logs --no-link
           .#checks.x86_64-linux.ao-service
           .#checks.x86_64-linux.ao-host-placeholder
 
       - name: Check in a NixOS VM that the AO service starts
-        working-directory: nixos
+        working-directory: os/nixos
         run: nix build --print-build-logs --no-link .#checks.x86_64-linux.ao-service-vm
 
   nixos-plan:
@@ -373,14 +375,14 @@ jobs:
           path: ao-artifact
 
       - name: Build the SD image
-        working-directory: nixos
+        working-directory: os/nixos
         run: |
           set -euo pipefail
           override=()
           if [[ "${{ matrix.image }}" == *-ao ]]; then
             mkdir "$RUNNER_TEMP/ao-host"
-            cp ../ao-artifact/ao/frontend/dist-host/ao-host-linux-arm64.tar.gz \
-              ../ao-artifact/ao-revision "$RUNNER_TEMP/ao-host/"
+            cp ../../ao-artifact/ao/frontend/dist-host/ao-host-linux-arm64.tar.gz \
+              ../../ao-artifact/ao-revision "$RUNNER_TEMP/ao-host/"
             override=(--override-input ao-host "path:$RUNNER_TEMP/ao-host")
           fi
           nix build --print-build-logs --out-link result ".#images.${{ matrix.image }}" "${override[@]}"
@@ -392,13 +394,13 @@ jobs:
           variant="${name#*-}"
           board="${name%%-*}"
           mkdir release
-          raw="$(find -L nixos/result -name '*.img' | head -1)"
+          raw="$(find -L os/nixos/result -name '*.img' | head -1)"
           test -s "$raw"
           xz -T0 -6 -c "$raw" > "release/pi-forge-nixos-${variant}-${board}.img.xz"
           test "$(stat -c %s "release/pi-forge-nixos-${variant}-${board}.img.xz")" -lt 2147483648
-          sudo bash nixos/verify-image.sh "release/pi-forge-nixos-${variant}-${board}.img.xz" "$variant"
-          python3 image/release-checksums.py write release "${board}-${variant}.sha256" "pi-forge-nixos-${variant}-${board}.img.xz"
-          python3 image/release-checksums.py check release "${board}-${variant}.sha256"
+          sudo bash os/nixos/verify-image.sh "release/pi-forge-nixos-${variant}-${board}.img.xz" "$variant"
+          python3 shared/release-checksums.py write release "${board}-${variant}.sha256" "pi-forge-nixos-${variant}-${board}.img.xz"
+          python3 shared/release-checksums.py check release "${board}-${variant}.sha256"
           ls -l release
 
       - uses: actions/upload-artifact@v7
@@ -453,11 +455,11 @@ jobs:
           # Every downloaded file must match the line its build job wrote
           # before the NixOS manifest describes it; the last check also
           # requires exactly these release assets.
-          python3 image/release-checksums.py merge release SHA256SUMS rpi3-ao.sha256 rpi3-emeet.sha256 rpi4-ao.sha256 rpi4-emeet.sha256
-          python3 image/release-checksums.py check release SHA256SUMS
-          python3 image/create-imager-manifest.py --nixos release "$GITHUB_REPOSITORY" "$TAG"
-          python3 image/release-checksums.py write --append release SHA256SUMS pi-forge-nixos.rpi-imager-manifest
-          python3 image/release-checksums.py check release SHA256SUMS AO_REVISION pi-forge-ao.img.xz pi-forge-emeet.img.xz pi-forge-nixos-ao-rpi3.img.xz pi-forge-nixos-ao-rpi4.img.xz pi-forge-nixos-emeet-rpi3.img.xz pi-forge-nixos-emeet-rpi4.img.xz pi-forge-nixos.rpi-imager-manifest pi-forge.rpi-imager-manifest
+          python3 shared/release-checksums.py merge release SHA256SUMS rpi3-ao.sha256 rpi3-emeet.sha256 rpi4-ao.sha256 rpi4-emeet.sha256
+          python3 shared/release-checksums.py check release SHA256SUMS
+          python3 shared/create-imager-manifest.py --nixos release "$GITHUB_REPOSITORY" "$TAG"
+          python3 shared/release-checksums.py write --append release SHA256SUMS pi-forge-nixos.rpi-imager-manifest
+          python3 shared/release-checksums.py check release SHA256SUMS AO_REVISION pi-forge-ao.img.xz pi-forge-emeet.img.xz pi-forge-nixos-ao-rpi3.img.xz pi-forge-nixos-ao-rpi4.img.xz pi-forge-nixos-emeet-rpi3.img.xz pi-forge-nixos-emeet-rpi4.img.xz pi-forge-nixos.rpi-imager-manifest pi-forge.rpi-imager-manifest
           (cd release && sha256sum -c SHA256SUMS)
 
       - name: Compose the release notes
@@ -467,7 +469,7 @@ jobs:
         run: |
           set -euo pipefail
           # releases/<tag>.md followed by releases/common.md (pi-forge#27).
-          python3 image/release-notes.py compose releases "$GITHUB_REPOSITORY" "$TAG" "$(git rev-parse HEAD)" release-notes.md
+          python3 shared/release-notes.py compose releases "$GITHUB_REPOSITORY" "$TAG" "$(git rev-parse HEAD)" release-notes.md
 
       - name: Publish verified assets
         if: needs.source.outputs.kind == 'tag'
@@ -509,7 +511,7 @@ jobs:
           fi
           # No releases/nightly.md: the notes name the commit, the date and
           # the commits since $since, followed by releases/common.md.
-          python3 image/release-notes.py nightly releases release-notes.md \
+          python3 shared/release-notes.py nightly releases release-notes.md \
             --repo "$GITHUB_REPOSITORY" --branch "$BRANCH" --commit "$COMMIT" --date "$DATE" "${since_args[@]}"
 
       - name: Replace the nightly prerelease
