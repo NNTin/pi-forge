@@ -107,9 +107,31 @@ new_github() {
 	cp "$fixtures/api/runs-pages.json" "$G/api/run-list-pages.yml.json"
 	export FAKE_GH_DIR=$G FAKE_CURL_DIR=$G/site FAKE_GH_LOG=$G/calls
 	: >"$FAKE_GH_LOG"
+	T=v0.3.0
+}
+# new_github_current: a release after v0.3.0 (v0.4.0), made from the v0.3.0
+# data as the workflow now writes it (pi-forge#26): SHA256SUMS with plain
+# names and an AO_REVISION line, manifests with image_download_sha256.
+new_github_current() {
+	new_github
+	T=v0.4.0
+	jq '.tag_name = "v0.4.0" | .name = "pi-forge v0.4.0"' "$G/api/repos_NNTin_pi-forge_releases_tags_v0.3.0.json" >"$(REL)"
+	rm "$G/api/repos_NNTin_pi-forge_releases_tags_v0.3.0.json"
+	printf '{"sha":"%s"}\n' "$RELEASE_COMMIT" >"$G/api/repos_NNTin_pi-forge_commits_v0.4.0.json"
+	local digests m
+	digests=$(jq '[.assets[] | {(.name): (.digest | ltrimstr("sha256:"))}] | add' "$(REL)")
+	for m in pi-forge.rpi-imager-manifest pi-forge-nixos.rpi-imager-manifest; do
+		jq --argjson d "$digests" '.os_list |= map(
+			.url |= sub("/v0.3.0/"; "/v0.4.0/") | .name |= sub(" v0.3.0$"; " v0.4.0")
+			| .image_download_sha256 = $d[.url | split("/") | last])' "$G/assets/$m" >"$G/m.json"
+		mv "$G/m.json" "$G/assets/$m"
+	done
+	sed -i 's|  \./|  |' "$G/assets/SHA256SUMS"
+	printf '%s  AO_REVISION\n' "$(sha256sum "$G/assets/AO_REVISION" | cut -d' ' -f1)" >>"$G/assets/SHA256SUMS"
+	reseal pi-forge.rpi-imager-manifest pi-forge-nixos.rpi-imager-manifest
 }
 set_main() { printf '{"sha":"%s","commit":{"committer":{"date":"2026-12-22T09:27:00Z"}}}\n' "$1" >"$G/api/repos_NNTin_pi-forge_commits_main.json"; }
-REL() { printf '%s' "$G/api/repos_NNTin_pi-forge_releases_tags_v0.3.0.json"; }
+REL() { printf '%s' "$G/api/repos_NNTin_pi-forge_releases_tags_$T.json"; }
 edit_release() { jq "$1" "$(REL)" >"$G/r.json" && mv "$G/r.json" "$(REL)"; }
 # reseal NAME...: after changing small assets, recompute their SHA256SUMS lines
 # and the API digest and size of them and of SHA256SUMS, as GitHub would.
@@ -145,7 +167,10 @@ run verify-release v0.3.0 "$RELEASE_COMMIT"
 expect_rc 0 "verify-release: v0.3.0 passes"
 has "ok    the 10 expected assets, no others" "verify-release: asset set"
 has 'ok    SHA256SUMS pi-forge-nixos-ao-rpi3.img.xz = API digest' "verify-release: ./ names are normalised"
-has "AO_REVISION is not in SHA256SUMS (pi-forge#26)" "verify-release: AO_REVISION note"
+has "format: up to v0.3.0, before pi-forge#26" "verify-release: v0.3.0 is checked in its own format"
+has "note  AO_REVISION is not in SHA256SUMS (up to v0.3.0, pi-forge#26)" "verify-release: AO_REVISION note"
+has "note  manifests up to v0.3.0 carry no image_download_sha256" "verify-release: download hash note"
+has 'ok    pi-forge-nixos.rpi-imager-manifest: "pi-forge NixOS AO (Raspberry Pi 4) v0.3.0" -> v0.3.0/pi-forge-nixos-ao-rpi4.img.xz, size matches, passwordless_sudo' "verify-release: v0.3.0 entries without a download hash"
 has "ok    AO_REVISION $AO_PIN equals the NNTin/ao pin" "verify-release: AO_REVISION vs pin"
 has "published: 2026-12-22 11:39 CET" "verify-release: time in Europe/Berlin"
 has 'ok    every image is listed once in the manifests' "verify-release: manifests cover the images"
@@ -216,6 +241,71 @@ has "FAIL  v0.3.0 points at $RELEASE_COMMIT" "verify-release: reports the tagged
 new_github
 run verify-release v9.9.9
 expect_rc 2 "verify-release: no such release"
+
+new_github
+sed -i 's|  \./pi-forge-nixos-ao-rpi3|  ././pi-forge-nixos-ao-rpi3|' "$G/assets/SHA256SUMS"
+reseal
+run verify-release v0.3.0
+expect_rc 1 "verify-release: v0.3.0 takes one ./ only"
+has 'FAIL  SHA256SUMS: not "<sha256>  <asset name>": ffa6c179b7dcca10a3f75d504e9b551e91817fb20d9e50ce36ae6b6f261a82cf  ././pi-forge-nixos-ao-rpi3.img.xz' "verify-release: names the line"
+has "FAIL  SHA256SUMS does not list pi-forge-nixos-ao-rpi3.img.xz" "verify-release: the image is then unlisted"
+
+new_github
+edit_manifest pi-forge-nixos.rpi-imager-manifest '.os_list[0].image_download_sha256 = "'"$(printf '0%.0s' {1..64})"'"'
+run verify-release v0.3.0
+expect_rc 1 "verify-release: v0.3.0 checks a download hash that is there"
+has 'FAIL  pi-forge-nixos.rpi-imager-manifest: "pi-forge NixOS AO (Raspberry Pi 3 Model B) v0.3.0" image_download_sha256 0000' "verify-release: v0.3.0 wrong download hash"
+
+# A release after v0.3.0, in the format of pi-forge#26.
+
+new_github_current
+run verify-release v0.4.0 "$RELEASE_COMMIT"
+expect_rc 0 "verify-release: a release after v0.3.0 passes"
+has "format: after v0.3.0 (pi-forge#26)" "verify-release: current format"
+has "ok    SHA256SUMS AO_REVISION = API digest" "verify-release: AO_REVISION is in SHA256SUMS"
+has 'ok    pi-forge.rpi-imager-manifest: "pi-forge AO v0.4.0" -> v0.4.0/pi-forge-ao.img.xz, size and download hash match, passwordless_sudo' "verify-release: download hash = API digest"
+has 'ok    every image is listed once in the manifests' "verify-release: current manifests cover the images"
+lacks "note" "verify-release: no notes for the current format"
+read_only_calls "verify-release v0.4.0"
+
+new_github_current
+sed -i 's|  pi-forge-nixos-ao-rpi3|  ./pi-forge-nixos-ao-rpi3|' "$G/assets/SHA256SUMS"
+reseal
+run verify-release v0.4.0
+expect_rc 1 "verify-release: ./ names after v0.3.0"
+has 'FAIL  SHA256SUMS: not "<sha256>  <asset name>": ffa6c179b7dcca10a3f75d504e9b551e91817fb20d9e50ce36ae6b6f261a82cf  ./pi-forge-nixos-ao-rpi3.img.xz' "verify-release: rejects ./"
+has "FAIL  SHA256SUMS does not list pi-forge-nixos-ao-rpi3.img.xz" "verify-release: and reports the image unlisted"
+
+new_github_current
+sed -i 's|  pi-forge-ao.img.xz| *pi-forge-ao.img.xz|' "$G/assets/SHA256SUMS"
+reseal
+run verify-release v0.4.0
+expect_rc 1 "verify-release: binary marker after v0.3.0"
+has 'FAIL  SHA256SUMS: not "<sha256>  <asset name>": c3c5dd626c3c0a770702f0394b47c6714c3a0a15edae42e2ad5b86fc331e8498 *pi-forge-ao.img.xz' "verify-release: rejects *"
+
+new_github_current
+sed -i '/  AO_REVISION$/d' "$G/assets/SHA256SUMS"
+reseal
+run verify-release v0.4.0
+expect_rc 1 "verify-release: AO_REVISION missing from SHA256SUMS after v0.3.0"
+has "FAIL  SHA256SUMS does not list AO_REVISION" "verify-release: reports AO_REVISION unlisted"
+lacks "note  AO_REVISION" "verify-release: no legacy note"
+
+new_github_current
+printf '%s  SHA256SUMS\n' "$(printf '0%.0s' {1..64})" >>"$G/assets/SHA256SUMS"
+reseal
+run verify-release v0.4.0
+expect_rc 1 "verify-release: SHA256SUMS lists itself"
+has "FAIL  SHA256SUMS lists SHA256SUMS, which is not an asset" "verify-release: reports the self line"
+
+new_github_current
+edit_manifest pi-forge-nixos.rpi-imager-manifest 'del(.os_list[1].image_download_sha256) | .os_list[2].image_download_sha256 = null | .os_list[3].image_download_sha256 = "'"$(printf '0%.0s' {1..64})"'"'
+run verify-release v0.4.0
+expect_rc 1 "verify-release: download hashes after v0.3.0"
+has 'FAIL  pi-forge-nixos.rpi-imager-manifest: "pi-forge NixOS AO (Raspberry Pi 4) v0.4.0" has no image_download_sha256' "verify-release: missing download hash"
+has 'FAIL  pi-forge-nixos.rpi-imager-manifest: "pi-forge NixOS EMEET (Raspberry Pi 3 Model B) v0.4.0" image_download_sha256 invalid, API digest 165ea19' "verify-release: null download hash"
+has 'FAIL  pi-forge-nixos.rpi-imager-manifest: "pi-forge NixOS EMEET (Raspberry Pi 4) v0.4.0" image_download_sha256 0000' "verify-release: wrong download hash"
+lacks "note" "verify-release: no legacy note after v0.3.0"
 
 # ------------------------------------------------------------ pins
 

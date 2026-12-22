@@ -90,10 +90,14 @@ flake_emeet_version() {
 	file_at "$1" "$FLAKE" | sed -n 's|.*emeet-pixyd\.url *= *"github:LarsArtmann/emeet-pixyd/\([^"]*\)".*|\1|p'
 }
 
-# strip_dot_slash NAME: SHA256SUMS names NixOS images ./name and the rest name
-# (pi-forge#26); sha256sum's binary marker * is stripped too.
-strip_dot_slash() {
-	local n=$1
-	n=${n#\*}
-	printf '%s' "${n#./}"
+# Releases up to v0.3.0 came before pi-forge#26: their SHA256SUMS names the
+# NixOS images ./name and does not list AO_REVISION, and their manifests carry
+# no image_download_sha256. Every later release has plain names, lists every
+# asset but itself and gives each image's download hash. site/build.py makes
+# the same distinction.
+LAST_LEGACY_RELEASE=v0.3.0
+
+# is_legacy_release TAG: TAG is a semver tag up to LAST_LEGACY_RELEASE.
+is_legacy_release() {
+	is_semver_tag "$1" && printf '%s\n' "$1" "$LAST_LEGACY_RELEASE" | sort -V -C
 }

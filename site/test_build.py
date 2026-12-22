@@ -45,6 +45,9 @@ def official_list(*entries):
     }
 
 
+DELETE = object()
+
+
 class WebsiteBuildTest(unittest.TestCase):
     IMAGE_FORMATS = {
         "pi-forge-lite.img.xz": "cloudinit-rpi",
@@ -97,6 +100,9 @@ class WebsiteBuildTest(unittest.TestCase):
         self.manifest_paths = {}
         self.devices = []
         self.official_list = official_list(official_entry())
+        # A release after v0.3.0; use_legacy_release() makes it v0.3.0.
+        self.legacy = False
+        self.assets["AO_REVISION"] = self.asset("AO_REVISION", b"0" * 40 + b"\n")
 
         for manifest_name, image_names in self.MANIFEST_IMAGES.items():
             self.entries[manifest_name] = []
@@ -145,6 +151,7 @@ class WebsiteBuildTest(unittest.TestCase):
             "image_download_size": len(data),
             "extract_size": 1024,
             "extract_sha256": "a" * 64,
+            "image_download_sha256": hashlib.sha256(data).hexdigest(),
             **metadata,
         })
 
@@ -224,28 +231,72 @@ class WebsiteBuildTest(unittest.TestCase):
                 manifest_name, manifest
             )
 
-        checksum_names = (
-            *(
-                name for name in self.assets
-                if name.endswith(build.IMAGE_SUFFIX)
-            ),
-            *build.MANIFESTS,
-        )
+        if self.legacy:
+            # v0.3.0: images and manifests only, NixOS images as ./name.
+            checksum_names = (
+                *(
+                    name for name in self.assets
+                    if name.endswith(build.IMAGE_SUFFIX)
+                ),
+                *build.MANIFESTS,
+            )
+        else:
+            checksum_names = [
+                name for name in self.assets if name != build.CHECKSUMS
+            ]
 
-        sums = "".join(
+        def listed_name(name):
+            if self.legacy and name.startswith("pi-forge-nixos-"):
+                return "./" + name
+            return name
+
+        self.write_sums("".join(
             (
                 f"{self.assets[name]['digest'].removeprefix('sha256:')}"
-                f"  {name}\n"
+                f"  {listed_name(name)}\n"
             )
             for name in checksum_names
-        ).encode()
+        ))
 
+    def write_sums(self, text):
+        sums = text.encode()
         self.sums_path = self.root / build.CHECKSUMS
         self.sums_path.write_bytes(sums)
 
         self.assets[build.CHECKSUMS] = self.asset(
             build.CHECKSUMS, sums
         )
+
+        if hasattr(self, "release"):
+            self.release["assets"] = list(self.assets.values())
+
+    def sums_text(self):
+        return self.sums_path.read_text(encoding="utf-8")
+
+    def use_legacy_release(self):
+        # v0.3.0, published before pi-forge#26.
+        self.legacy = True
+        self.release["tag_name"] = "v0.3.0"
+        for entries in self.entries.values():
+            for entry in entries:
+                del entry["image_download_sha256"]
+        self.write_fixture()
+        self.release["assets"] = list(self.assets.values())
+
+    def edit_entry(self, manifest_name, index, **changes):
+        entry = self.entries[manifest_name][index]
+        for key, value in changes.items():
+            if value is DELETE:
+                entry.pop(key, None)
+            else:
+                entry[key] = value
+        self.write_fixture()
+        self.release["assets"] = list(self.assets.values())
+
+    def assert_rejected(self, message):
+        with self.assertRaisesRegex(ValueError, message):
+            self.build()
+        self.assertFalse((self.root / "public").exists())
 
     def test_selects_newest_published_including_prereleases(self):
         older = dict(
@@ -678,6 +729,23 @@ class WebsiteBuildTest(unittest.TestCase):
 
         # Remove an image that is still referenced by its manifest.
         self.release["assets"].remove(self.assets[image_name])
+        sums = self.sums_text()
+
+        with self.assertRaisesRegex(
+            ValueError, f"SHA256SUMS lists no release asset: {image_name}"
+        ):
+            build.verify_release(
+                self.release,
+                self.manifest_paths,
+                self.sums_path,
+            )
+
+        # Without its SHA256SUMS line, the manifest entry is what is wrong.
+        self.write_sums("".join(
+            line + "\n" for line in sums.splitlines()
+            if not line.endswith(f"  {image_name}")
+        ))
+        self.release["assets"].remove(self.assets[image_name])
 
         with self.assertRaisesRegex(
             ValueError, "invalid or duplicated"
@@ -688,8 +756,8 @@ class WebsiteBuildTest(unittest.TestCase):
                 self.sums_path,
             )
 
-        # Restore the image.
-        self.release["assets"].append(self.assets[image_name])
+        # Restore the image and its SHA256SUMS line.
+        self.write_sums(sums)
 
         # Change the advertised image size.
         self.assets[image_name]["size"] += 1
@@ -702,6 +770,151 @@ class WebsiteBuildTest(unittest.TestCase):
                 self.manifest_paths,
                 self.sums_path,
             )
+
+    # SHA256SUMS and download hashes before and after pi-forge#26.
+
+    NIXOS = "pi-forge-nixos.rpi-imager-manifest"
+
+    def test_only_releases_up_to_v0_3_0_are_legacy(self):
+        for tag in ("v0.3.0", "v0.2.1", "v0.1.0"):
+            with self.subTest(tag=tag):
+                self.assertTrue(build.is_legacy_release(tag))
+        for tag in ("v0.3.1", "v0.4.0", "v0.10.0", "v1.0.0", "v1", "v0.3.0-rc1", "v00.3.0"):
+            with self.subTest(tag=tag):
+                self.assertFalse(build.is_legacy_release(tag))
+
+    def test_a_current_release_lists_every_asset_with_plain_names(self):
+        names = [line.split("  ")[1] for line in self.sums_text().splitlines()]
+        self.assertIn("AO_REVISION", names)
+        self.assertFalse([name for name in names if name.startswith("./")])
+        self.build()
+
+    def test_a_current_release_rejects_other_name_formats(self):
+        original = self.sums_text()
+        for old, new in (
+            ("  pi-forge-nixos-emeet-rpi3", "  ./pi-forge-nixos-emeet-rpi3"),
+            ("  pi-forge-ao", " *pi-forge-ao"),
+            ("  pi-forge-ao", " pi-forge-ao"),
+        ):
+            with self.subTest(new=new):
+                self.write_sums(original.replace(old, new, 1))
+                self.assert_rejected("Invalid SHA256SUMS entry")
+
+    def test_a_current_release_must_list_ao_revision(self):
+        self.write_sums("".join(
+            line + "\n" for line in self.sums_text().splitlines()
+            if not line.endswith("  AO_REVISION")
+        ))
+        self.assert_rejected("Checksum mismatch: AO_REVISION")
+
+    def test_a_current_release_checks_ao_revision_against_its_digest(self):
+        self.assets["AO_REVISION"]["digest"] = "sha256:" + "1" * 64
+        self.assert_rejected("Checksum mismatch: AO_REVISION")
+        self.assets["AO_REVISION"]["digest"] = "md5:x"
+        self.assert_rejected("no valid SHA-256 digest: AO_REVISION")
+
+    def test_a_current_release_lists_only_release_assets(self):
+        for name in ("pi-forge-missing.img.xz", build.CHECKSUMS):
+            with self.subTest(name=name):
+                self.write_sums(self.sums_text() + "c" * 64 + f"  {name}\n")
+                self.assert_rejected(f"SHA256SUMS lists no release asset: {name}")
+                self.write_fixture()
+
+    def test_a_current_release_rejects_duplicate_lines(self):
+        first = self.sums_text().splitlines()[0]
+        self.write_sums(self.sums_text() + first + "\n")
+        self.assert_rejected("Duplicate SHA256SUMS entry")
+
+    def test_a_current_release_needs_each_download_hash(self):
+        url = self.entries[self.NIXOS][1]["url"]
+        name = url.rsplit("/", 1)[1]
+        for value in (DELETE, None, "", "0" * 64, self.assets[name]["digest"]):
+            with self.subTest(value=value):
+                self.edit_entry(self.NIXOS, 1, image_download_sha256=value)
+                self.assert_rejected(f"Invalid manifest metadata: {name}")
+
+    def test_publishes_the_download_hashes_unchanged(self):
+        combined, _ = self.published(self.build())
+        for entry in combined["os_list"][:-1]:
+            name = entry["url"].rsplit("/", 1)[1]
+            self.assertEqual(
+                "sha256:" + entry["image_download_sha256"],
+                self.assets[name]["digest"],
+            )
+
+    def test_v0_3_0_builds_without_ao_revision_line_or_download_hashes(self):
+        self.use_legacy_release()
+        lines = self.sums_text().splitlines()
+        self.assertIn("  ./pi-forge-nixos-emeet-rpi3.img.xz", "\n".join(lines))
+        self.assertFalse([line for line in lines if line.endswith("AO_REVISION")])
+        combined, website = self.published(self.build())
+        self.assertEqual(website["version"], "v0.3.0")
+        self.assertFalse(
+            [entry for entry in combined["os_list"] if "image_download_sha256" in entry]
+        )
+
+    def test_v0_3_0_still_checks_images_and_manifests(self):
+        self.use_legacy_release()
+        name = "pi-forge-nixos-emeet-rpi4.img.xz"
+        self.assets[name]["digest"] = "sha256:" + "0" * 64
+        self.assert_rejected(f"Checksum mismatch: {name}")
+
+    def test_v0_3_0_rejects_other_name_formats(self):
+        self.use_legacy_release()
+        original = self.sums_text()
+        for old, new in (
+            ("  ./pi-forge-nixos-emeet-rpi3", "  ././pi-forge-nixos-emeet-rpi3"),
+            ("  ./pi-forge-nixos-emeet-rpi3", "  ../pi-forge-nixos-emeet-rpi3"),
+            ("  pi-forge-ao", "  sub/pi-forge-ao"),
+        ):
+            with self.subTest(new=new):
+                self.write_sums(original.replace(old, new, 1))
+                self.assert_rejected("Invalid SHA256SUMS entry")
+
+    def test_v0_3_0_checks_a_download_hash_when_given(self):
+        self.use_legacy_release()
+        url = self.entries[self.NIXOS][1]["url"]
+        name = url.rsplit("/", 1)[1]
+        self.edit_entry(self.NIXOS, 1, image_download_sha256="0" * 64)
+        self.assert_rejected(f"Invalid manifest metadata: {name}")
+        digest = self.assets[name]["digest"].removeprefix("sha256:")
+        self.edit_entry(self.NIXOS, 1, image_download_sha256=digest)
+        self.build()
+
+
+class PublishedV030Test(unittest.TestCase):
+    """The real v0.3.0 SHA256SUMS, manifests and API digests, as the release
+    skill's tests keep them; the site builds from it until the next release."""
+
+    FIXTURES = (
+        Path(__file__).resolve().parent.parent
+        / "skills/pi-forge-release/tests/fixtures/v0.3.0"
+    )
+
+    def setUp(self):
+        self.release = json.loads(
+            (self.FIXTURES / "api/release.json").read_text(encoding="utf-8")
+        )
+        # The fixture keeps name, size and digest of each asset.
+        for asset in self.release["assets"]:
+            asset["state"] = "uploaded"
+            asset["browser_download_url"] = (
+                "https://github.com/NNTin/pi-forge/releases/download/v0.3.0/"
+                + asset["name"]
+            )
+        self.manifests = {
+            name: self.FIXTURES / "assets" / name for name in build.MANIFESTS
+        }
+        self.sums = self.FIXTURES / "assets" / build.CHECKSUMS
+
+    def test_v0_3_0_verifies(self):
+        images, _ = build.verify_release(self.release, self.manifests, self.sums)
+        self.assertEqual(len(images), 6)
+
+    def test_its_format_is_rejected_for_a_later_release(self):
+        self.release["tag_name"] = "v0.3.1"
+        with self.assertRaisesRegex(ValueError, r"Invalid SHA256SUMS entry: \S+  \./"):
+            build.verify_release(self.release, self.manifests, self.sums)
 
 
 if __name__ == "__main__":

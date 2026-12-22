@@ -36,6 +36,7 @@ class ManifestTest(unittest.TestCase):
             self.assertEqual(entry["extract_size"], len(data))
             self.assertEqual(entry["extract_sha256"], hashlib.sha256(data).hexdigest())
             self.assertEqual(entry["image_download_size"], (root / filename).stat().st_size)
+            self.assertEqual(entry["image_download_sha256"], hashlib.sha256((root / filename).read_bytes()).hexdigest())
             self.assertEqual(entry["url"], f"https://github.com/NNTin/pi-forge/releases/download/v0.1.1/{filename}")
             self.assertEqual(set(entry["devices"]), {"pi3-64bit", "pi4-64bit"})
             self.assertEqual(
@@ -68,6 +69,7 @@ class ManifestTest(unittest.TestCase):
                 self.assertEqual(entry["extract_size"], len(data))
                 self.assertEqual(entry["extract_sha256"], hashlib.sha256(data).hexdigest())
                 self.assertEqual(entry["image_download_size"], (root / filename).stat().st_size)
+                self.assertEqual(entry["image_download_sha256"], hashlib.sha256((root / filename).read_bytes()).hexdigest())
                 self.assertEqual(entry["devices"], ["pi3-64bit", "pi4-64bit"])
 
     def test_missing_image_fails(self):
@@ -121,6 +123,7 @@ class ManifestTest(unittest.TestCase):
                     self.assertEqual(entry["extract_size"], len(data))
                     self.assertEqual(entry["extract_sha256"], hashlib.sha256(data).hexdigest())
                     self.assertEqual(entry["image_download_size"], path.stat().st_size)
+                    self.assertEqual(entry["image_download_sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
 
     def test_nixos_manifest_offers_ao_next_to_emeet_for_both_boards(self):
         with tempfile.TemporaryDirectory() as directory:
