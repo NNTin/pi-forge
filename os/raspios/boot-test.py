@@ -626,10 +626,13 @@ def check_emeet(guest):
     service = SERVICES["emeet-pixyd"]
     account = service["user"]
     uid = guest.output(f"id -u {account}")
-    cgroup = f"0::/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/emeet-pixyd.service"
+    manager = f"user@{uid}.service"
+    cgroup = f"0::/user.slice/user-{uid}.slice/{manager}/app.slice/emeet-pixyd.service"
     url = f"http://{service['listen_address']}:{service['port']}/api/stream"
 
     def started():
+        if unit_properties(guest, manager, "ActiveState").get("ActiveState") == "failed":
+            raise Failure(f"{manager}, the user manager of {account}, failed")
         listed = guest.run("ps -C emeet-pixyd -o user= -o pid=").stdout
         processes = [line.split() for line in listed.splitlines()]
         if len(processes) != 1 or processes[0][0] != account:
@@ -643,7 +646,12 @@ def check_emeet(guest):
         return True
 
     # The user manager of a lingering account starts beside the boot.
-    wait_until(started, what="emeet-pixyd did not start", timeout=guest.limits.service, poll=guest.limits.poll)
+    try:
+        wait_until(started, what="emeet-pixyd did not start", timeout=guest.limits.service, poll=guest.limits.poll)
+    except Failure as failure:
+        # The login user is in the adm group: the status has the journal.
+        status = guest.run(f"systemctl status {manager} --no-pager --full --lines=40")
+        raise Failure(f"{failure}\n{output_of(status)}") from None
     say(f"ok: one emeet-pixyd runs, as {account}, in emeet-pixyd.service of the user manager of {account}")
     say(f"ok: it answers on {url}: 503, no camera device")
 

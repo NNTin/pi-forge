@@ -88,6 +88,8 @@ def healthy_guest(sudo):
         answer(r"^/opt/ao-host/resources/daemon/ao version$", f"0.16.1 commit {REVISION[:12]} built 2026-12-23T00:15:03Z\n"),
         # emeet
         answer(r"^id -u pixy$", "999\n"),
+        answer(r"^systemctl show user@999\.service -p ActiveState$", "ActiveState=active\n"),
+        answer(r"^systemctl status user@999\.service ", "user@999.service - User Manager for UID 999\n"),
         answer(r"^ps -C emeet-pixyd ", "pixy         740\n"),
         answer(r"^cat /proc/740/cgroup$", PIXY_CGROUP),
         answer(r"(?s)^python3 -c .* http://127\.0\.0\.1:8090/api/stream$",
@@ -605,11 +607,26 @@ class BootTest(FakeMachineCase):
 
     def test_emeet_pixyd_that_does_not_start_fails_within_the_limit(self):
         started = time.monotonic()
-        self.assert_fails(
+        message = self.assert_fails(
             "emeet-pixyd did not start within 0.5 s: expected one emeet-pixyd process, of pixy, found: []",
             variant="emeet", guest=[answer(r"^ps -C emeet-pixyd ", code=1)],
         )
         self.assertLess(time.monotonic() - started, 10)
+        # With the status of the user manager, which has its journal.
+        self.assertTrue(message.endswith("\nuser@999.service - User Manager for UID 999"), message)
+
+    def test_a_user_manager_that_failed_fails_at_once(self):
+        started = time.monotonic()
+        message = self.assert_fails(
+            "user@999.service, the user manager of pixy, failed\n",
+            variant="emeet", limits=boot_test.Limits(poll=0.05),
+            guest=[
+                answer(r"^systemctl show user@999\.service ", "ActiveState=failed\n"),
+                answer(r"^systemctl status user@999\.service ", "Active: failed (Result: timeout)\n", code=3),
+            ],
+        )
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertIn("Active: failed (Result: timeout)", message)
 
     def test_emeet_pixyd_of_a_login_user_fails(self):
         self.assert_fails(
