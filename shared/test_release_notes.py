@@ -12,7 +12,9 @@ import sys
 import tempfile
 import unittest
 
-from test_release_checksums import RELEASE_ASSETS, WORKFLOW, step_script
+from test_release_checksums import RELEASE_ASSETS
+import workflow_steps
+from workflow_steps import IMAGES as WORKFLOW, step_script
 
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE / "release-notes.py"
@@ -247,10 +249,7 @@ esac
 
 def job_block(job):
     """The lines of a job in images.yml."""
-    lines = WORKFLOW.read_text(encoding="utf-8").splitlines()
-    start = lines.index(f"  {job}:")
-    end = next((i for i in range(start + 1, len(lines)) if re.match(r"  \S", lines[i])), len(lines))
-    return "\n".join(lines[start:end])
+    return workflow_steps.job_block(WORKFLOW, job)
 
 
 class WorkflowNotesTest(unittest.TestCase):
@@ -287,8 +286,8 @@ class WorkflowNotesTest(unittest.TestCase):
         subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "test"], check=True)
         return subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
 
-    def run_step(self, job, step, **env):
-        script = step_script(job, step)
+    def run_step(self, step, **env):
+        script = step_script(WORKFLOW, step)
         self.assertNotIn("${{", script, "an expression the test does not substitute")
         return subprocess.run(
             ["bash", "-c", script], cwd=self.ws, env={**self.env, **env},
@@ -315,11 +314,15 @@ class WorkflowNotesTest(unittest.TestCase):
             "TAG: ${{ needs.source.outputs.kind == 'tag' && needs.source.outputs.tag || '' }}",
             gate,
         )
-        # The jobs without other needs of their own start the builds.
-        for job in ("ao", "nixos-check", "nixos-plan"):
+        self.assertIn("\n    needs: [source, release-notes]\n", job_block("ao"))
+        # The jobs of each OS run when the AO bundle job was skipped, so
+        # their condition names the result of the check.
+        for job in ("raspios", "nixos"):
             with self.subTest(job=job):
-                self.assertIn("\n    needs: release-notes\n", job_block(job))
-        self.assertIn("\n    needs: [source, release-notes, images, nixos-image]\n", job_block("release"))
+                block = job_block(job)
+                self.assertIn("\n    needs: [source, release-notes, ao]\n", block)
+                self.assertIn("\n      !cancelled() && needs.release-notes.result == 'success' &&\n", block)
+        self.assertIn("\n    needs: [source, release-notes, ao, raspios, nixos]\n", job_block("release"))
         # No job, now or added later, starts before the check, except the
         # one that decides what the run builds, which builds nothing.
         jobs = re.findall(r"^  ([\w-]+):$", WORKFLOW.read_text(encoding="utf-8").split("\njobs:\n", 1)[1], re.M)
@@ -329,18 +332,18 @@ class WorkflowNotesTest(unittest.TestCase):
             with self.subTest(job=job):
                 needs = re.search(r"\n    needs: (.+)", job_block(job))
                 self.assertTrue(needs, "no needs")
-                self.assertNotEqual(needs[1], "source")
+                self.assertIn("release-notes", needs[1])
 
     def test_a_tag_with_valid_notes_passes(self):
-        result = self.run_step("release-notes", "Check the release notes", TAG="v1.2.3")
+        result = self.run_step("Check the release notes", TAG="v1.2.3")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("v1.2.3.md is valid", result.stdout)
 
     def test_a_tag_without_notes_fails_before_the_builds(self):
-        result = self.run_step("release-notes", "Check the release notes", TAG="v1.2.4")
+        result = self.run_step("Check the release notes", TAG="v1.2.4")
         self.assertEqual(result.returncode, 1)
         self.assertIn("no release notes for v1.2.4: releases/v1.2.4.md does not exist", result.stderr)
-        result = self.run_step("release-notes", "Check the release notes", TAG="vnext")
+        result = self.run_step("Check the release notes", TAG="vnext")
         self.assertEqual(result.returncode, 1)
         self.assertIn("'vnext' is not a release tag vX.Y.Z", result.stderr)
 
@@ -349,16 +352,16 @@ class WorkflowNotesTest(unittest.TestCase):
         (self.ws / "releases/v1.2.3.md").write_text(
             NOTES.replace("## Pinned revisions\n\n", f"## Pinned revisions\n\n{release_commit(OTHER)}\n"))
         self.git_commit()
-        result = self.run_step("release-notes", "Check the release notes", TAG="v1.2.3")
+        result = self.run_step("Check the release notes", TAG="v1.2.3")
         self.assertEqual(result.returncode, 1)
         self.assertIn("leave the line out", result.stderr)
 
     def test_other_runs_check_every_notes_file(self):
-        result = self.run_step("release-notes", "Check the release notes", TAG="")
+        result = self.run_step("Check the release notes", TAG="")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("1 notes file(s) are valid: v1.2.3", result.stdout)
         (self.ws / "releases/v1.2.4.md").write_text("## Image changes\n\n- One.\n")
-        result = self.run_step("release-notes", "Check the release notes", TAG="")
+        result = self.run_step("Check the release notes", TAG="")
         self.assertEqual(result.returncode, 1)
         self.assertIn("'## Pinned revisions' is missing", result.stderr)
 
@@ -368,11 +371,11 @@ class WorkflowNotesTest(unittest.TestCase):
         (self.fake / "state").write_text(state)
         (self.ws / "release").mkdir()
         (self.ws / "release/SHA256SUMS").write_text("x\n")
-        composed = self.run_step("release", "Compose the release notes", TAG="v1.2.3")
+        composed = self.run_step("Compose the release notes", TAG="v1.2.3")
         self.assertEqual(composed.returncode, 0, composed.stderr)
         self.assertEqual((self.ws / "release-notes.md").read_text(), self.expected_body())
         return self.run_step(
-            "release", "Publish verified assets", TAG="v1.2.3", GH_TOKEN="x", GH_REPO=REPO,
+            "Publish verified assets", TAG="v1.2.3", GH_TOKEN="x", GH_REPO=REPO,
         )
 
     def published_notes(self):

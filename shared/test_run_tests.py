@@ -7,6 +7,8 @@ import sys
 import tempfile
 import unittest
 
+import workflow_steps
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 spec = importlib.util.spec_from_file_location("run_tests", HERE / "run-tests.py")
@@ -98,14 +100,20 @@ class RepositoryTest(unittest.TestCase):
                 self.assertIn(test.parent, directories)
 
     def test_the_workflows_run_the_tests_through_the_runner(self):
-        workflows = sorted((ROOT / ".github/workflows").glob("*.yml"))
-        images = (ROOT / ".github/workflows/images.yml").read_text(encoding="utf-8")
-        # Once for Raspberry Pi OS and once for NixOS, whichever a run builds.
-        self.assertEqual(images.count("          python3 shared/run-tests.py\n"), 2)
-        for workflow in workflows:
-            for line in workflow.read_text(encoding="utf-8").splitlines():
+        # In the check job, which runs once for each OS a run takes.
+        (script,) = [
+            step.script for step in workflow_steps.steps(workflow_steps.BUILD_OS)
+            if step.name == "Run the unit tests"
+        ]
+        self.assertEqual(script.splitlines()[-1], "python3 shared/run-tests.py")
+        for path in workflow_steps.step_files():
+            text = path.read_text(encoding="utf-8")
+            if path != workflow_steps.BUILD_OS:
+                with self.subTest(file=path.name):
+                    self.assertNotIn("run-tests.py", text)
+            for line in text.splitlines():
                 if "unittest" in line:
-                    with self.subTest(workflow=workflow.name, line=line.strip()):
+                    with self.subTest(file=path.name, line=line.strip()):
                         # Only the website's tests run on their own.
                         self.assertIn("discover -s site ", line)
 

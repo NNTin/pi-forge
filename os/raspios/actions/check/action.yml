@@ -1,0 +1,14 @@
+name: Check Raspberry Pi OS
+description: >-
+  What a Raspberry Pi OS run checks besides the unit tests: shellcheck on
+  every shell script and workflow step of the images. It covers both OSes,
+  because it needs neither Nix nor a built image.
+
+runs:
+  using: composite
+  steps:
+    - uses: ./.github/actions/setup-shellcheck
+
+    - name: Shellcheck the scripts and the workflow steps
+      shell: bash
+      run: python3 shared/lint-shell.py

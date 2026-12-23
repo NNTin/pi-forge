@@ -1,0 +1,55 @@
+name: Check NixOS
+description: >-
+  What a NixOS run checks besides the unit tests: the pins against the flake,
+  the evaluation of every image and the VM tests.
+
+runs:
+  using: composite
+  steps:
+    - name: Check the pins against the flake and its lock
+      shell: bash
+      run: python3 shared/pins.py check
+
+    - uses: cachix/install-nix-action@v32
+      with:
+        extra_nix_config: |
+          experimental-features = nix-command flakes
+          accept-flake-config = true
+
+    - name: Evaluate all six image configurations
+      shell: bash
+      working-directory: os/nixos
+      run: |
+        set -euo pipefail
+        for image in rpi3-base rpi3-ao rpi3-emeet rpi4-base rpi4-ao rpi4-emeet; do
+          nix eval --raw ".#images.${image}.drvPath" >/dev/null
+          echo "evaluated ${image}"
+        done
+
+    - name: Boot a NixOS VM with Raspberry Pi Imager settings
+      shell: bash
+      working-directory: os/nixos
+      run: nix build --print-build-logs --no-link .#checks.x86_64-linux.imager-first-boot
+
+    - name: Check in a NixOS VM that only the service account runs emeet-pixyd
+      shell: bash
+      working-directory: os/nixos
+      run: nix build --print-build-logs --no-link .#checks.x86_64-linux.emeet-pixyd-user
+
+    - name: Check the AO service settings and the missing-bundle message
+      shell: bash
+      working-directory: os/nixos
+      run: >-
+        nix build --print-build-logs --no-link
+        .#checks.x86_64-linux.ao-service
+        .#checks.x86_64-linux.ao-host-placeholder
+
+    - name: Check that NixOS has the EMEET udev rules of Raspberry Pi OS
+      shell: bash
+      working-directory: os/nixos
+      run: nix build --print-build-logs --no-link .#checks.x86_64-linux.emeet-udev-rules
+
+    - name: Check in a NixOS VM that the AO service starts
+      shell: bash
+      working-directory: os/nixos
+      run: nix build --print-build-logs --no-link .#checks.x86_64-linux.ao-service-vm

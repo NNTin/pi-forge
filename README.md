@@ -100,15 +100,45 @@ releases; the weekly run keeps it current.
 Push a `v*` tag to run the **Build Raspberry Pi images** workflow
 (`.github/workflows/images.yml`) and publish a prerelease with both OS families:
 the compressed pi-forge AO, pi-forge EMEET, NixOS AO and NixOS EMEET images, an
-Imager manifest for each family and SHA-256 checksums. Pull requests build and
-validate the Raspberry Pi OS AO and EMEET images and test the NixOS
-configurations, but do not build NixOS SD images or publish. The Raspberry Pi
-OS build uses the official pi-gen ARM64 stages and an ARM64 GitHub-hosted
-runner. The AO bundle contains the fork-built daemon, ACP runtime and tmux. The
-workflow builds it once, for both OS families.
+Imager manifest for each family and SHA-256 checksums. Pull requests run the
+checks of both OS families, but build no image and no AO bundle and publish
+nothing. The Raspberry Pi OS build uses the official pi-gen ARM64 stages and an
+ARM64 GitHub-hosted runner. The AO bundle contains the fork-built daemon, ACP
+runtime and tmux. The workflow builds it once, for both OS families.
 
 The GitHub release includes exact source revisions. Verify the SHA-256 checksum
 before flashing. Each compressed image must be smaller than 2 GiB.
+
+### Pipeline
+
+`images.yml` has the jobs both OS families share: `source` decides what the
+run builds and publishes, `release-notes` checks the notes, `ao` builds the AO
+bundle from NNTin/ao and `release` publishes. In between it calls
+`.github/workflows/build-os.yml` once per OS, which has the same four jobs for
+Raspberry Pi OS (`raspios`) and NixOS (`nixos`):
+
+| Job | What it does |
+| --- | --- |
+| `check` | Runs the unit tests and the checks of the OS, and reads the build matrix. Raspberry Pi OS: shellcheck on the scripts and workflow steps. NixOS: the pins against the flake, the evaluation of every image and the VM tests. |
+| `build` | One job per image: builds it and uploads it once, with its checksum line, as the artifact `image-<os>-<image>`. |
+| `verify` | One job per image: downloads it and runs `os/<os>/verify-image.sh`. |
+| `package` | Writes the Imager manifest of the OS and its part of `SHA256SUMS`, as the artifact `package-<os>`. |
+
+The images of an OS are the entries of `os/<os>/matrix.json`: for Raspberry Pi
+OS the variants `ao` and `emeet`, each built by its own pi-gen run (Raspberry
+Pi OS Lite and the stage of the variant) and each for Pi 3 and Pi 4; for NixOS
+the boards `rpi3` and `rpi4` with each variant. What differs between the OSes
+is in the composite actions `os/<os>/actions/{check,build,verify,package}`,
+which take the same inputs for both. The `release` job merges the two
+`SHA256SUMS` parts and the line of `AO_REVISION` into `SHA256SUMS` and
+publishes only if the result is exactly the expected set of assets.
+
+| Run | Jobs of each OS | Publishes |
+| --- | --- | --- |
+| Pull request | `check` of both OSes | nothing |
+| Manual run with an image family | all four, for the OSes of the family | nothing |
+| `v*` tag push | all four, both OSes | the release of the tag |
+| Schedule, or manual run with **nightly** | all four, both OSes | `nightly`, on the default branch only |
 
 ### Shared code
 
@@ -138,10 +168,12 @@ what both need:
   `emeet-udev-rules` fails when the two differ.
 
 Run the unit tests of `shared/` and `os/` with one command; the NixOS tests
-need PyYAML:
+need PyYAML. A second command runs shellcheck on the shell scripts in `os/` and
+`shared/` and on the `run:` script of every workflow and action step:
 
 ```sh
 python3 shared/run-tests.py
+python3 shared/lint-shell.py
 ```
 
 ### Nightly prerelease
@@ -215,10 +247,10 @@ NNTin AO host, the EMEET images
 [emeet-pixyd](https://github.com/LarsArtmann/emeet-pixyd) for the EMEET PIXY
 camera. The NixOS Base configurations are only evaluated and used by the
 first-boot test. A manual run builds the Raspberry Pi OS images by default;
-choose the `nixos` or `both` image family to build the four NixOS images. The
-images and checksums are available in the workflow artifacts after
-verification. Tagged releases also include the NixOS images and their Imager
-manifest.
+choose the `nixos` or `both` image family to build the four NixOS images. Each
+image and its checksum line are in the workflow artifact
+`image-nixos-<image>`; use one only when its "Verify" job has passed. Tagged
+releases also include the NixOS images and their Imager manifest.
 
 The bundled AO programs, and the agent tools AO downloads into
 `/var/lib/ao/.local/bin`, are built for a standard Linux loader, which the AO
@@ -270,6 +302,6 @@ runs emeet-pixyd, also after another user logs in.
 `checks.x86_64-linux.ao-service` evaluates the AO service and firewall of the
 AO images, and `checks.x86_64-linux.ao-service-vm` starts that service in a VM
 with a stand-in for the ARM64 daemon. The image workflow also checks the
-board-specific SD images before upload; for the AO images it runs the bundled
+board-specific SD images in its verify jobs; for the AO images it runs the bundled
 daemon, Node and tmux inside the image. The NixOS images have not been tested on
 a Raspberry Pi.

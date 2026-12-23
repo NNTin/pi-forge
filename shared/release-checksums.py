@@ -11,8 +11,9 @@ Every line has the form `sha256sum` writes for a plain file name, so
       Hash DIR/NAME for each NAME and write (or append) their lines to
       DIR/SUMS.
   merge DIR SUMS PART...
-      Append the lines of each checksum file DIR/PART to DIR/SUMS and remove
-      the PART files. A name listed twice fails.
+      Append the lines of each checksum file DIR/PART to DIR/SUMS, which is
+      created if it is missing, and remove the PART files. A name listed
+      twice fails.
   check DIR SUMS [NAME...]
       Check every line of DIR/SUMS against its file, which must not be empty,
       and that DIR holds no file besides SUMS that SUMS does not list. With
@@ -85,7 +86,7 @@ def write(directory, sums, names, append=False):
 
 def merge(directory, sums, parts):
     path = directory / plain_name(sums)
-    entries = parse(path)
+    entries = parse(path) if path.exists() else []
     listed = {name for _, name in entries}
     for part in parts:
         if plain_name(part) == sums:

@@ -1,0 +1,25 @@
+name: Install shellcheck
+description: >-
+  Install the pinned official shellcheck release and put it on the PATH. Not
+  the runner's package: the scripts were checked with this version.
+
+runs:
+  using: composite
+  steps:
+    - name: Install shellcheck
+      shell: bash
+      env:
+        SHELLCHECK_VERSION: 0.12.0
+        # Of shellcheck-v0.12.0.linux.x86_64.tar.xz, as GitHub lists its digest.
+        SHELLCHECK_SHA256: 28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754
+      run: |
+        set -euo pipefail
+        archive=shellcheck-v$SHELLCHECK_VERSION.linux.x86_64.tar.xz
+        curl -fsSL --retry 3 -o "$RUNNER_TEMP/$archive" \
+          "https://github.com/koalaman/shellcheck/releases/download/v$SHELLCHECK_VERSION/$archive"
+        echo "$SHELLCHECK_SHA256  $RUNNER_TEMP/$archive" | sha256sum -c -
+        mkdir "$RUNNER_TEMP/shellcheck"
+        tar -xJf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/shellcheck" --strip-components=1
+        version=$("$RUNNER_TEMP/shellcheck/shellcheck" --version)
+        grep -qx "version: $SHELLCHECK_VERSION" <<<"$version"
+        echo "$RUNNER_TEMP/shellcheck" >>"$GITHUB_PATH"

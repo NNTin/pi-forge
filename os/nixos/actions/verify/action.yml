@@ -1,0 +1,24 @@
+name: Verify a NixOS image
+description: Check a built NixOS image before it is published.
+
+inputs:
+  image:
+    description: The path of the .img.xz.
+    required: true
+  variant:
+    description: ao or emeet.
+    required: true
+  board:
+    description: >-
+      rpi3 or rpi4. Not used: the checks are the same for both boards.
+    required: false
+
+runs:
+  using: composite
+  steps:
+    - name: Verify the image
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        VARIANT: ${{ inputs.variant }}
+      run: sudo bash os/nixos/verify-image.sh "$IMAGE" "$VARIANT"

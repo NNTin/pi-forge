@@ -5,4 +5,5 @@ PI_GEN_RELEASE='pi-forge'
 RELEASE='trixie'
 DEPLOY_COMPRESSION='xz'
 COMPRESSION_LEVEL='6'
-STAGE_LIST='stage0 stage1 stage2 stage-ao stage-emeet'
+# STAGE_LIST: the build adds it, stage0 to stage2 and the stage of the one
+# variant it builds (os/raspios/actions/build).

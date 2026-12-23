@@ -53,6 +53,8 @@ jobs:
   #   publish  true when the run publishes (`release`).
   #   build    false when the published nightly is already of this commit:
   #            the run then ends successfully without building.
+  #   images   false for a pull request: it runs the check job of both OSes
+  #            and builds neither the AO bundle nor an image.
   source:
     name: Select what this run builds and publishes
     runs-on: ubuntu-24.04
@@ -65,6 +67,7 @@ jobs:
       date: ${{ steps.select.outputs.date }}
       publish: ${{ steps.select.outputs.publish }}
       build: ${{ steps.select.outputs.build }}
+      images: ${{ steps.select.outputs.images }}
     steps:
       - name: Select what this run builds and publishes
         id: select
@@ -76,8 +79,10 @@ jobs:
           COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
-          kind=test tag=v0.0.0-test branch="" publish=false build=true
-          if [[ $EVENT == push && $REF == refs/tags/v* ]]; then
+          kind=test tag=v0.0.0-test branch="" publish=false build=true images=true
+          if [[ $EVENT == pull_request ]]; then
+            images=false
+          elif [[ $EVENT == push && $REF == refs/tags/v* ]]; then
             kind=tag tag=${REF#refs/tags/} publish=true
           elif [[ $EVENT == schedule || ($EVENT == workflow_dispatch && $NIGHTLY == true) ]]; then
             kind=nightly tag=nightly
@@ -111,8 +116,9 @@ jobs:
             echo "date=$(date -u +%F)"
             echo "publish=$publish"
             echo "build=$build"
+            echo "images=$images"
           } >>"$GITHUB_OUTPUT"
-          echo "kind=$kind tag=$tag commit=$COMMIT publish=$publish build=$build"
+          echo "kind=$kind tag=$tag commit=$COMMIT publish=$publish build=$build images=$images"
 
   # Every build starts after this job, so a tag without its release notes
   # fails in seconds instead of after the image builds (pi-forge#27). For a
@@ -140,9 +146,11 @@ jobs:
             python3 shared/release-notes.py check releases
           fi
 
+  # The one bundle of both AO variants, built from NNTin/ao.
   ao:
     name: Build NNTin AO ARM64 bundle
-    needs: release-notes
+    needs: [source, release-notes]
+    if: needs.source.outputs.images == 'true'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
@@ -191,7 +199,7 @@ jobs:
           set -euo pipefail
           mkdir check
           tar -xzf ao/frontend/dist-host/ao-host-linux-arm64.tar.gz -C check
-          file check/resources/daemon/ao | grep -q 'ARM aarch64'
+          [[ "$(file -b check/resources/daemon/ao)" == *"ARM aarch64"* ]]
           check/resources/daemon/ao version
           check/resources/acp-runtime/node/bin/node --version
           check/resources/tmux/bin/tmux -V
@@ -206,236 +214,45 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  images:
-    name: Build and verify Raspberry Pi OS images
-    if: inputs.nightly || github.event_name != 'workflow_dispatch' || inputs.image_family != 'nixos'
-    needs: [source, ao]
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 180
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Run the unit tests
-        run: |
-          pip install pyyaml
-          python3 shared/run-tests.py
-
-      - name: Read the pinned pi-gen revision
-        id: pins
-        run: |
-          set -euo pipefail
-          revision=$(python3 shared/pins.py get pi-gen.revision)
-          echo "revision=$revision" >>"$GITHUB_OUTPUT"
-
-      - name: Check out pinned pi-gen
-        uses: actions/checkout@v7
-        with:
-          repository: RPi-Distro/pi-gen
-          ref: ${{ steps.pins.outputs.revision }}
-          path: pi-gen
-
-      - uses: actions/download-artifact@v8
-        with:
-          name: ao-host
-          path: ao-artifact
-
-      - name: Download the pinned emeet-pixyd release
-        run: |
-          set -euo pipefail
-          version=$(python3 shared/pins.py get emeet-pixyd.version)
-          sha256=$(python3 shared/pins.py get emeet-pixyd.linux_arm64_sha256)
-          curl -fsSL --retry 3 -o emeet-pixyd.tar.gz \
-            "https://github.com/LarsArtmann/emeet-pixyd/releases/download/${version}/emeet-pixyd_linux_arm64.tar.gz"
-          echo "${sha256}  emeet-pixyd.tar.gz" | sha256sum -c -
-
-      - name: Prepare image stages
-        run: |
-          set -euo pipefail
-          cp os/raspios/config pi-gen/config
-          # Stage2 (Lite) is built as the base of stage-ao and stage-emeet but
-          # not exported: Raspberry Pi already publishes that image.
-          rm pi-gen/stage2/EXPORT_IMAGE
-          cp -a os/raspios/stage-ao pi-gen/stage-ao
-          mkdir -p pi-gen/stage-ao/00-ao/files
-          cp ao-artifact/ao/frontend/dist-host/ao-host-linux-arm64.tar.gz pi-gen/stage-ao/00-ao/files/
-          cp ao-artifact/ao-revision pi-gen/stage-ao/00-ao/files/
-          python3 os/raspios/render-unit.py ao pi-gen/stage-ao/00-ao/files/ao.service
-          chmod +x pi-gen/stage-ao/prerun.sh pi-gen/stage-ao/00-ao/01-run.sh
-          cp -a os/raspios/stage-emeet pi-gen/stage-emeet
-          mkdir -p pi-gen/stage-emeet/00-emeet/files
-          tar -xzf emeet-pixyd.tar.gz -C pi-gen/stage-emeet/00-emeet/files emeet-pixyd LICENSE
-          python3 os/raspios/render-unit.py emeet-pixyd pi-gen/stage-emeet/00-emeet/files/emeet-pixyd.service
-          cp os/raspios/70-emeet-pixy.rules pi-gen/stage-emeet/00-emeet/files/
-          chmod +x pi-gen/stage-emeet/prerun.sh pi-gen/stage-emeet/00-emeet/01-run.sh
-
-      - name: Build the AO and EMEET images
-        working-directory: pi-gen
-        run: ./build-docker.sh
-
-      - name: Verify images and generate checksums
-        env:
-          MANIFEST_TAG: ${{ needs.source.outputs.tag }}
-        run: |
-          set -euo pipefail
-          mkdir release
-          for variant in ao emeet; do
-            image="pi-gen/deploy/pi-forge-${variant}.img.xz"
-            sudo bash os/raspios/verify-image.sh "$image" "$variant"
-            cp "$image" release/
-          done
-          python3 shared/create-imager-manifest.py release "$GITHUB_REPOSITORY" "$MANIFEST_TAG"
-          cp ao-artifact/ao-revision release/AO_REVISION
-          python3 shared/release-checksums.py write release SHA256SUMS pi-forge-ao.img.xz pi-forge-emeet.img.xz pi-forge.rpi-imager-manifest AO_REVISION
-          python3 shared/release-checksums.py check release SHA256SUMS
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: images
-          path: release/*
-          if-no-files-found: error
-          retention-days: 7
-
-  nixos-check:
-    name: Test first boot and evaluate every NixOS image
-    if: inputs.nightly || github.event_name != 'workflow_dispatch' || inputs.image_family != 'raspberry-pi-os'
-    needs: release-notes
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Run the unit tests
-        run: |
-          pip install pyyaml
-          python3 shared/run-tests.py
-
-      - name: Check the pins against the flake and its lock
-        run: python3 shared/pins.py check
-
-      - uses: cachix/install-nix-action@v32
-        with:
-          extra_nix_config: |
-            experimental-features = nix-command flakes
-            accept-flake-config = true
-
-      - name: Evaluate all six image configurations
-        working-directory: os/nixos
-        run: |
-          set -euo pipefail
-          for image in rpi3-base rpi3-ao rpi3-emeet rpi4-base rpi4-ao rpi4-emeet; do
-            nix eval --raw ".#images.${image}.drvPath" >/dev/null
-            echo "evaluated ${image}"
-          done
-
-      - name: Boot a NixOS VM with Raspberry Pi Imager settings
-        working-directory: os/nixos
-        run: nix build --print-build-logs --no-link .#checks.x86_64-linux.imager-first-boot
-
-      - name: Check in a NixOS VM that only the service account runs emeet-pixyd
-        working-directory: os/nixos
-        run: nix build --print-build-logs --no-link .#checks.x86_64-linux.emeet-pixyd-user
-
-      - name: Check the AO service settings and the missing-bundle message
-        working-directory: os/nixos
-        run: >-
-          nix build --print-build-logs --no-link
-          .#checks.x86_64-linux.ao-service
-          .#checks.x86_64-linux.ao-host-placeholder
-
-      - name: Check that NixOS has the EMEET udev rules of Raspberry Pi OS
-        working-directory: os/nixos
-        run: nix build --print-build-logs --no-link .#checks.x86_64-linux.emeet-udev-rules
-
-      - name: Check in a NixOS VM that the AO service starts
-        working-directory: os/nixos
-        run: nix build --print-build-logs --no-link .#checks.x86_64-linux.ao-service-vm
-
-  nixos-plan:
-    name: Select NixOS images
+  # Each OS is built by the same jobs, those of build-os.yml: check, build,
+  # verify and package. A dispatch builds the OSes of its image family; every
+  # other run takes both. A called workflow waits as a whole, so on a run that
+  # builds images the checks also start after the AO bundle. A pull request
+  # skips the bundle, hence the conditions on the result of each job.
+  raspios:
+    name: Raspberry Pi OS
+    needs: [source, release-notes, ao]
     if: >-
-      github.event_name == 'push' || github.event_name == 'schedule' ||
-      (github.event_name == 'workflow_dispatch' && (inputs.nightly || inputs.image_family != 'raspberry-pi-os'))
-    needs: release-notes
-    runs-on: ubuntu-24.04
-    outputs:
-      matrix: ${{ steps.select.outputs.matrix }}
-    steps:
-      - id: select
-        run: |
-          set -euo pipefail
-          images=(rpi3-ao rpi3-emeet rpi4-ao rpi4-emeet)
-          echo "matrix=$(printf '%s\n' "${images[@]}" | jq -R . | jq -sc '{image: unique}')" >> "$GITHUB_OUTPUT"
+      !cancelled() && needs.release-notes.result == 'success' &&
+      (needs.ao.result == 'success' || needs.source.outputs.images == 'false') &&
+      (inputs.nightly || github.event_name != 'workflow_dispatch' || inputs.image_family != 'nixos')
+    uses: ./.github/workflows/build-os.yml
+    with:
+      os: raspios
+      tag: ${{ needs.source.outputs.tag }}
+      build: ${{ needs.source.outputs.images == 'true' }}
 
-  nixos-image:
-    name: Build ${{ matrix.image }}
-    needs: [ao, nixos-check, nixos-plan]
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 240
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.nixos-plan.outputs.matrix) }}
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
-          df -h /
-
-      - uses: cachix/install-nix-action@v32
-        with:
-          extra_nix_config: |
-            experimental-features = nix-command flakes
-            accept-flake-config = true
-
-      - uses: actions/download-artifact@v8
-        if: endsWith(matrix.image, '-ao')
-        with:
-          name: ao-host
-          path: ao-artifact
-
-      - name: Build the SD image
-        working-directory: os/nixos
-        run: |
-          set -euo pipefail
-          override=()
-          if [[ "${{ matrix.image }}" == *-ao ]]; then
-            mkdir "$RUNNER_TEMP/ao-host"
-            cp ../../ao-artifact/ao/frontend/dist-host/ao-host-linux-arm64.tar.gz \
-              ../../ao-artifact/ao-revision "$RUNNER_TEMP/ao-host/"
-            override=(--override-input ao-host "path:$RUNNER_TEMP/ao-host")
-          fi
-          nix build --print-build-logs --out-link result ".#images.${{ matrix.image }}" "${override[@]}"
-
-      - name: Compress, verify and checksum
-        run: |
-          set -euo pipefail
-          name="${{ matrix.image }}"
-          variant="${name#*-}"
-          board="${name%%-*}"
-          mkdir release
-          raw="$(find -L os/nixos/result -name '*.img' | head -1)"
-          test -s "$raw"
-          xz -T0 -6 -c "$raw" > "release/pi-forge-nixos-${variant}-${board}.img.xz"
-          sudo bash os/nixos/verify-image.sh "release/pi-forge-nixos-${variant}-${board}.img.xz" "$variant"
-          python3 shared/release-checksums.py write release "${board}-${variant}.sha256" "pi-forge-nixos-${variant}-${board}.img.xz"
-          python3 shared/release-checksums.py check release "${board}-${variant}.sha256"
-          ls -l release
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: nixos-${{ matrix.image }}
-          path: release/*
-          if-no-files-found: error
-          retention-days: 7
+  nixos:
+    name: NixOS
+    needs: [source, release-notes, ao]
+    if: >-
+      !cancelled() && needs.release-notes.result == 'success' &&
+      (needs.ao.result == 'success' || needs.source.outputs.images == 'false') &&
+      (inputs.nightly || github.event_name != 'workflow_dispatch' || inputs.image_family != 'raspberry-pi-os')
+    uses: ./.github/workflows/build-os.yml
+    with:
+      os: nixos
+      tag: ${{ needs.source.outputs.tag }}
+      build: ${{ needs.source.outputs.images == 'true' }}
 
   # Publishes the release of a tag push, or replaces the nightly prerelease
-  # on the default branch. It runs only when every build succeeded, so a
-  # failed run publishes nothing and leaves the previous nightly in place.
+  # on the default branch. It runs only when every job of both OSes
+  # succeeded, so a failed run publishes nothing and leaves the previous
+  # nightly in place.
   release:
     name: Publish Raspberry Pi OS and NixOS prerelease
     if: needs.source.outputs.publish == 'true'
-    needs: [source, release-notes, images, nixos-image]
+    needs: [source, release-notes, ao, raspios, nixos]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -455,29 +272,37 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc || true
           df -h /
 
+      # Every image and the checksum line its build job wrote.
       - uses: actions/download-artifact@v8
         with:
-          name: images
-          path: release
+          pattern: image-*
+          path: images
+          merge-multiple: true
 
+      # The Imager manifest and the SHA256SUMS part of each OS.
       - uses: actions/download-artifact@v8
         with:
-          pattern: nixos-*
+          pattern: package-*
           path: release
           merge-multiple: true
 
+      - uses: actions/download-artifact@v8
+        with:
+          name: ao-host
+          path: ao-artifact
+
       - name: Verify and assemble release assets
-        env:
-          TAG: ${{ needs.source.outputs.tag }}
         run: |
           set -euo pipefail
-          # Every downloaded file must match the line its build job wrote
-          # before the NixOS manifest describes it; the last check also
-          # requires exactly these release assets.
-          python3 shared/release-checksums.py merge release SHA256SUMS rpi3-ao.sha256 rpi3-emeet.sha256 rpi4-ao.sha256 rpi4-emeet.sha256
-          python3 shared/release-checksums.py check release SHA256SUMS
-          python3 shared/create-imager-manifest.py --nixos release "$GITHUB_REPOSITORY" "$TAG"
-          python3 shared/release-checksums.py write --append release SHA256SUMS pi-forge-nixos.rpi-imager-manifest
+          # The images join the manifests and the checksum parts of the
+          # package jobs. The parts list every image: the lines of the build
+          # jobs stay behind.
+          mv images/*.img.xz release/
+          cp ao-artifact/ao-revision release/AO_REVISION
+          python3 shared/release-checksums.py write release AO_REVISION.sha256 AO_REVISION
+          python3 shared/release-checksums.py merge release SHA256SUMS raspios.sha256 AO_REVISION.sha256 nixos.sha256
+          # Every file must match its line, and these are exactly the release
+          # assets.
           python3 shared/release-checksums.py check release SHA256SUMS AO_REVISION pi-forge-ao.img.xz pi-forge-emeet.img.xz pi-forge-nixos-ao-rpi3.img.xz pi-forge-nixos-ao-rpi4.img.xz pi-forge-nixos-emeet-rpi3.img.xz pi-forge-nixos-emeet-rpi4.img.xz pi-forge-nixos.rpi-imager-manifest pi-forge.rpi-imager-manifest
           (cd release && sha256sum -c SHA256SUMS)
 

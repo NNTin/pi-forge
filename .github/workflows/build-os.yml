@@ -1,0 +1,214 @@
+name: Build the images of one OS
+
+# Called by images.yml, once per OS, with the same four jobs for both:
+#   check    the unit tests and the checks of the OS; it also reads the build
+#            matrix, os/<os>/matrix.json;
+#   build    one job per matrix entry: builds IMAGE.img.xz and uploads it once,
+#            with its checksum line, as the artifact image-<os>-IMAGE;
+#   verify   one job per matrix entry: downloads the image and checks it;
+#   package  writes the Imager manifest of the OS and its part of SHA256SUMS,
+#            and uploads both as the artifact package-<os>.
+# With `build` false, only check runs.
+#
+# What differs between the OSes is in the composite actions
+# os/<os>/actions/{check,build,verify,package}. `uses:` cannot hold an
+# expression, so each such step lists the action of every OS, guarded by
+# `if: inputs.os == '<os>'`. Everything else here is the same for every OS.
+on:
+  workflow_call:
+    inputs:
+      os:
+        description: The OS to build, by the name of its directory in os/.
+        type: string
+        required: true
+      tag:
+        description: The release tag in the manifest's names and download URLs.
+        type: string
+        required: true
+      build:
+        description: Whether to build, verify and package the images.
+        type: boolean
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Read the build matrix
+        id: matrix
+        env:
+          OS: ${{ inputs.os }}
+        run: |
+          set -euo pipefail
+          matrix=$(jq -c . "os/$OS/matrix.json")
+          echo "matrix=$matrix" >>"$GITHUB_OUTPUT"
+
+      - name: Run the unit tests
+        run: |
+          pip install pyyaml
+          python3 shared/run-tests.py
+
+      - uses: ./os/raspios/actions/check
+        if: inputs.os == 'raspios'
+      - uses: ./os/nixos/actions/check
+        if: inputs.os == 'nixos'
+
+  # No matrix value in the name of a matrix job: GitHub adds the values of
+  # the entry itself, and shows the name as it is written when the job is
+  # skipped.
+  build:
+    name: Build
+    needs: check
+    if: inputs.build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.check.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # The one bundle the caller built from NNTin/ao, for every AO image.
+      - uses: actions/download-artifact@v8
+        if: matrix.variant == 'ao'
+        with:
+          name: ao-host
+          path: ao-artifact
+
+      - uses: ./os/raspios/actions/build
+        if: inputs.os == 'raspios'
+        with:
+          variant: ${{ matrix.variant }}
+          board: ${{ matrix.board }}
+          ao-artifact: ao-artifact
+          output: release/${{ matrix.image }}.img.xz
+      - uses: ./os/nixos/actions/build
+        if: inputs.os == 'nixos'
+        with:
+          variant: ${{ matrix.variant }}
+          board: ${{ matrix.board }}
+          ao-artifact: ao-artifact
+          output: release/${{ matrix.image }}.img.xz
+
+      - name: Write the checksum line
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          set -euo pipefail
+          python3 shared/release-checksums.py write release "$IMAGE.sha256" "$IMAGE.img.xz"
+          python3 shared/release-checksums.py check release "$IMAGE.sha256"
+          ls -l release
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: image-${{ inputs.os }}-${{ matrix.image }}
+          path: release/*
+          if-no-files-found: error
+          retention-days: 7
+
+  verify:
+    name: Verify
+    needs: [check, build]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.check.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: image-${{ inputs.os }}-${{ matrix.image }}
+          path: release
+
+      - name: Check the download against the checksum line
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: python3 shared/release-checksums.py check release "$IMAGE.sha256" "$IMAGE.img.xz"
+
+      - uses: ./os/raspios/actions/verify
+        if: inputs.os == 'raspios'
+        with:
+          image: release/${{ matrix.image }}.img.xz
+          variant: ${{ matrix.variant }}
+          board: ${{ matrix.board }}
+      - uses: ./os/nixos/actions/verify
+        if: inputs.os == 'nixos'
+        with:
+          image: release/${{ matrix.image }}.img.xz
+          variant: ${{ matrix.variant }}
+          board: ${{ matrix.board }}
+
+  package:
+    name: Package
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Free disk space for the images
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc || true
+          df -h /
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: image-${{ inputs.os }}-*
+          path: release
+          merge-multiple: true
+
+      - name: Merge the checksum lines of the images
+        env:
+          OS: ${{ inputs.os }}
+        run: |
+          set -euo pipefail
+          # In the order of the matrix. Every image must match the line its
+          # build job wrote before the manifest describes it.
+          mapfile -t parts < <(jq -r '.include[] | "\(.image).sha256"' "os/$OS/matrix.json")
+          python3 shared/release-checksums.py merge release "$OS.sha256" "${parts[@]}"
+          python3 shared/release-checksums.py check release "$OS.sha256"
+
+      # The id of each step is its OS: steps[inputs.os] is the one that ran.
+      - uses: ./os/raspios/actions/package
+        id: raspios
+        if: inputs.os == 'raspios'
+        with:
+          directory: release
+          tag: ${{ inputs.tag }}
+      - uses: ./os/nixos/actions/package
+        id: nixos
+        if: inputs.os == 'nixos'
+        with:
+          directory: release
+          tag: ${{ inputs.tag }}
+
+      - name: Add the manifest to the checksums
+        env:
+          OS: ${{ inputs.os }}
+          MANIFEST: ${{ steps[inputs.os].outputs.manifest }}
+        run: |
+          set -euo pipefail
+          python3 shared/release-checksums.py write --append release "$OS.sha256" "$MANIFEST"
+          mapfile -t images < <(jq -r '.include[] | "\(.image).img.xz"' "os/$OS/matrix.json")
+          python3 shared/release-checksums.py check release "$OS.sha256" "${images[@]}" "$MANIFEST"
+
+      # Not the images: each is uploaded once, by its build job.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package-${{ inputs.os }}
+          path: |
+            release/${{ inputs.os }}.sha256
+            release/${{ steps[inputs.os].outputs.manifest }}
+          if-no-files-found: error
+          retention-days: 7

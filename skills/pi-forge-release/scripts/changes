@@ -24,7 +24,7 @@ git rev-parse --verify -q "$commit^{commit}" >/dev/null || die "$commit is not i
 # Imager manifests. Commits up to pi-forge#45 have them in image/ and nixos/.
 image_path() {
 	case $1 in
-	os/* | shared/* | image/* | nixos/* | "$WORKFLOW") return 0 ;;
+	os/* | shared/* | image/* | nixos/* | "$WORKFLOW" | "$BUILD_WORKFLOW") return 0 ;;
 	*) return 1 ;;
 	esac
 }

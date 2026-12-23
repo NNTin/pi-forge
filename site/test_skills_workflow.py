@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parent.parent
 WORKFLOWS = ROOT / ".github/workflows"
 WORKFLOW = WORKFLOWS / "skills.yml"
 CHECK = ROOT / ".github/scripts/check-skills"
+SETUP_SHELLCHECK = ROOT / ".github/actions/setup-shellcheck/action.yml"
 
 
 class SkillsWorkflowTest(unittest.TestCase):
@@ -46,14 +47,22 @@ class SkillsWorkflowTest(unittest.TestCase):
         uses = [s["uses"] for s in self.job["steps"] if "uses" in s]
         self.assertTrue(uses)
         for action in uses:
+            # An action of this repository is the checked-out commit's.
+            if action.startswith("./"):
+                continue
             with self.subTest(action=action):
                 self.assertIn(action, others)
 
     def test_installs_the_pinned_official_shellcheck(self):
-        env = self.job["env"]
+        # With the action the image checks use too (shared/lint-shell.py).
+        self.assertIn(
+            {"uses": "./.github/actions/setup-shellcheck"}, self.job["steps"]
+        )
+        action = parse_yaml(SETUP_SHELLCHECK.read_text(encoding="utf-8"))
+        (step,) = action["runs"]["steps"]
+        env, install = step["env"], step["run"]
         self.assertEqual(env["SHELLCHECK_VERSION"], "0.12.0")
         self.assertRegex(env["SHELLCHECK_SHA256"], r"^[0-9a-f]{64}$")
-        (install,) = [r for r in self.runs if "koalaman/shellcheck" in r]
         self.assertIn(
             "https://github.com/koalaman/shellcheck/releases/download/"
             "v$SHELLCHECK_VERSION/",
@@ -63,6 +72,7 @@ class SkillsWorkflowTest(unittest.TestCase):
         # report the pinned version.
         self.assertLess(install.index("sha256sum -c"), install.index("tar "))
         self.assertIn('grep -qx "version: $SHELLCHECK_VERSION"', install)
+        self.assertIn('>>"$GITHUB_PATH"', install)
         self.assertNotRegex(self.source, r"apt(-get)? install")
 
     def test_runs_every_check(self):
