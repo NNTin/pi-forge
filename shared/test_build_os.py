@@ -155,6 +155,8 @@ class BuildOsTest(unittest.TestCase):
                 self.assertIn("      matrix: ${{ fromJSON(needs.check.outputs.matrix) }}\n", block)
         for job in ("check", "package"):
             self.assertNotIn("matrix:", job_block(BUILD_OS, job).replace("matrix: ${{ steps.matrix", ""))
+        # A skipped job shows its name as written, so no name has an expression.
+        self.assertNotRegex(self.text, r"\n    name: .*\$\{\{")
 
     def test_each_job_runs_the_action_of_the_os(self):
         for job, name in zip(JOBS, ACTIONS):

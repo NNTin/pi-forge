@@ -241,8 +241,8 @@ The run may take a few seconds to appear. Its first job, "Check the release
 notes", takes seconds; every build waits for it. Then "Build NNTin AO ARM64
 bundle" builds the one bundle of both AO variants, and the jobs of each OS
 follow, named "Raspberry Pi OS / ..." and "NixOS / ...": "Check", one
-"Build IMAGE" and one "Verify IMAGE" per image, and "Package", which writes
-the Imager manifest and the checksums of that OS
+"Build (IMAGE, ...)" and one "Verify (IMAGE, ...)" per image, and "Package",
+which writes the Imager manifest and the checksums of that OS
 (`.github/workflows/build-os.yml`). The last job, "Publish Raspberry Pi OS
 and NixOS prerelease", composes the body from the notes and publishes the
 release. v0.3.0, built before these jobs existed, took about 32 minutes. If

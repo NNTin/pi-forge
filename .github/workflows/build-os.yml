@@ -62,8 +62,11 @@ jobs:
       - uses: ./os/nixos/actions/check
         if: inputs.os == 'nixos'
 
+  # No matrix value in the name of a matrix job: GitHub adds the values of
+  # the entry itself, and shows the name as it is written when the job is
+  # skipped.
   build:
-    name: Build ${{ matrix.image }}
+    name: Build
     needs: check
     if: inputs.build
     runs-on: ubuntu-24.04-arm
@@ -113,7 +116,7 @@ jobs:
           retention-days: 7
 
   verify:
-    name: Verify ${{ matrix.image }}
+    name: Verify
     needs: [check, build]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
