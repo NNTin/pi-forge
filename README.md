@@ -52,7 +52,9 @@ you tick **Enable passwordless sudo** on the user screen. The pi-forge entries
 offer that option; Raspberry Pi's own Lite entry decides for itself. If you
 leave the password empty and sign in with an SSH key only, the account has no
 password, so sudo works only with that option ticked. This follows from
-Imager's source and has not been tested on a flashed Pi.
+Imager's source. The [boot test](#boot-test) checks both choices in an emulated
+first boot of the Raspberry Pi OS images; neither has been tested on a flashed
+Pi.
 
 The [pi-forge website](https://nntin.xyz/pi-forge/) updates the manifest to the
 newest published pi-forge release, including prereleases, and refreshes the
@@ -121,7 +123,7 @@ Raspberry Pi OS (`raspios`) and NixOS (`nixos`):
 | --- | --- |
 | `check` | Runs the unit tests and the checks of the OS, and reads the build matrix. Raspberry Pi OS: shellcheck on the scripts and workflow steps. NixOS: the pins against the flake, the evaluation of every image and the VM tests. |
 | `build` | One job per image: builds it and uploads it once, with its checksum line, as the artifact `image-<os>-<image>`. |
-| `verify` | One job per image: downloads it and runs `os/<os>/verify-image.sh`. |
+| `verify` | One job per image: downloads it and runs `os/<os>/verify-image.sh`. Raspberry Pi OS: also boots the image in QEMU (see [Boot test](#boot-test)). |
 | `package` | Writes the Imager manifest of the OS and its part of `SHA256SUMS`, as the artifact `package-<os>`. |
 
 The images of an OS are the entries of `os/<os>/matrix.json`: for Raspberry Pi
@@ -175,6 +177,49 @@ need PyYAML. A second command runs shellcheck on the shell scripts in `os/` and
 python3 shared/run-tests.py
 python3 shared/lint-shell.py
 ```
+
+### Boot test
+
+The `verify` job of each Raspberry Pi OS image also boots the image in QEMU
+with `os/raspios/boot-test.py`
+([pi-forge#48](https://github.com/NNTin/pi-forge/issues/48)), as the VM tests
+do for NixOS. The image boots twice, each time from a fresh copy, with the
+`user-data` and `network-config` that Raspberry Pi Imager 2.x writes for a
+hostname, a user, an SSH public key and a Wi-Fi network: once with **Enable
+passwordless sudo** ticked and once without. The key pair is generated for each
+boot. After the first boot the script logs in over SSH with that key and
+checks, as the login user:
+
+- the login and the hostname;
+- `sudo -n`: it runs as root without a password, or asks for one, as chosen;
+- the SSH host keys: the image has none, and the keys sshd presents are those
+  the first boot wrote to `/etc/ssh`;
+- pi-forge AO: `ao.service` is active, has not restarted, and runs the daemon
+  of the pinned NNTin/ao commit, the one in `AO_REVISION`;
+- pi-forge EMEET: one emeet-pixyd runs, as `emeet-pixyd.service` of the `pixy`
+  account's user manager, and answers on `127.0.0.1:8090`. No camera is
+  attached, so this shows that the service started, not that a camera works.
+
+Every step has a time limit, and so has each boot as a whole (25 minutes): a
+boot that hangs fails the job
+([pi-forge#31](https://github.com/NNTin/pi-forge/issues/31)). The job log has
+the serial console of the guest, and the run summary how long each boot took.
+
+**This is an emulated boot, not a test on hardware.** GitHub's
+`ubuntu-24.04-arm` runners have no KVM, so QEMU emulates the processor, and one
+boot with its checks takes 6 to 12 minutes, depending on the runner. The machine
+is QEMU's `raspi3b`, a Raspberry Pi 3 Model B. QEMU emulates no Raspberry Pi firmware, so the script does the
+firmware's part: it reads `kernel8.img`, `bcm2710-rpi-3-b.dtb`, `initramfs8`
+and `cmdline.txt` from the boot partition and passes them to QEMU. The kernel,
+its modules, the initramfs and everything after it are those of the image. To
+`cmdline.txt` the script adds the serial console of a Pi 3 (`ttyS0`, as
+`enable_uart=1` gives it), which is the test's log, and two switches that keep
+the initramfs and systemd from starting the watchdog: QEMU has no watchdog
+timer and resets the machine when one is started.
+
+The test shows nothing about a Pi 4 (the runners' QEMU 8.2 has no `raspi4b`),
+the firmware and `config.txt`, Wi-Fi, Bluetooth, HDMI, the watchdog or a
+camera, and nothing about the speed of a real Pi.
 
 ### Nightly prerelease
 
