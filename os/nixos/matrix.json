@@ -1,0 +1,8 @@
+{
+  "include": [
+    {"image": "pi-forge-nixos-ao-rpi3", "board": "rpi3", "variant": "ao"},
+    {"image": "pi-forge-nixos-emeet-rpi3", "board": "rpi3", "variant": "emeet"},
+    {"image": "pi-forge-nixos-ao-rpi4", "board": "rpi4", "variant": "ao"},
+    {"image": "pi-forge-nixos-emeet-rpi4", "board": "rpi4", "variant": "emeet"}
+  ]
+}

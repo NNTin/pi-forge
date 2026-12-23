@@ -21,6 +21,8 @@ PIGEN_BRANCH=arm64
 EMEET_REPO=LarsArtmann/emeet-pixyd
 
 WORKFLOW=.github/workflows/images.yml
+# The jobs that build the images of each OS, since pi-forge#47.
+BUILD_WORKFLOW=.github/workflows/build-os.yml
 # The pins of a commit are read from where that commit has them:
 #   - since pi-forge#46, all in PINS; the NixOS flake repeats the emeet-pixyd
 #     version, because Nix cannot read a flake input from a file;

@@ -1,0 +1,95 @@
+name: Build a Raspberry Pi OS image
+description: >-
+  Build one pi-forge image with pi-gen: Raspberry Pi OS Lite (stage0 to
+  stage2) and the stage of the variant. The image serves Pi 3 and Pi 4.
+
+inputs:
+  variant:
+    description: ao or emeet.
+    required: true
+  board:
+    description: Not used. Every Raspberry Pi OS image serves all boards.
+    required: false
+  ao-artifact:
+    description: The directory of the downloaded ao-host artifact (variant ao).
+    required: false
+  output:
+    description: The path of the .img.xz to write.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Read the pinned pi-gen revision
+      id: pins
+      shell: bash
+      run: |
+        set -euo pipefail
+        revision=$(python3 shared/pins.py get pi-gen.revision)
+        echo "revision=$revision" >>"$GITHUB_OUTPUT"
+
+    - name: Check out pinned pi-gen
+      uses: actions/checkout@v7
+      with:
+        repository: RPi-Distro/pi-gen
+        ref: ${{ steps.pins.outputs.revision }}
+        path: pi-gen
+
+    - name: Download the pinned emeet-pixyd release
+      if: inputs.variant == 'emeet'
+      shell: bash
+      run: |
+        set -euo pipefail
+        version=$(python3 shared/pins.py get emeet-pixyd.version)
+        sha256=$(python3 shared/pins.py get emeet-pixyd.linux_arm64_sha256)
+        curl -fsSL --retry 3 -o emeet-pixyd.tar.gz \
+          "https://github.com/LarsArtmann/emeet-pixyd/releases/download/${version}/emeet-pixyd_linux_arm64.tar.gz"
+        echo "${sha256}  emeet-pixyd.tar.gz" | sha256sum -c -
+
+    - name: Prepare the image stage
+      shell: bash
+      env:
+        VARIANT: ${{ inputs.variant }}
+        AO_ARTIFACT: ${{ inputs.ao-artifact }}
+      run: |
+        set -euo pipefail
+        stage="stage-$VARIANT"
+        files="pi-gen/$stage/00-$VARIANT/files"
+        cp os/raspios/config pi-gen/config
+        echo "STAGE_LIST='stage0 stage1 stage2 $stage'" >>pi-gen/config
+        # Stage2 (Lite) is the base of the variant's stage but is not
+        # exported: Raspberry Pi already publishes that image.
+        rm pi-gen/stage2/EXPORT_IMAGE
+        cp -a "os/raspios/$stage" "pi-gen/$stage"
+        mkdir -p "$files"
+        case $VARIANT in
+          ao)
+            cp "$AO_ARTIFACT/ao/frontend/dist-host/ao-host-linux-arm64.tar.gz" "$AO_ARTIFACT/ao-revision" "$files/"
+            python3 os/raspios/render-unit.py ao "$files/ao.service"
+            ;;
+          emeet)
+            tar -xzf emeet-pixyd.tar.gz -C "$files" emeet-pixyd LICENSE
+            python3 os/raspios/render-unit.py emeet-pixyd "$files/emeet-pixyd.service"
+            cp os/raspios/70-emeet-pixy.rules "$files/"
+            ;;
+          *)
+            echo "No Raspberry Pi OS variant '$VARIANT'" >&2
+            exit 1
+            ;;
+        esac
+        chmod +x "pi-gen/$stage/prerun.sh" "pi-gen/$stage/00-$VARIANT/01-run.sh"
+
+    - name: Build the image
+      shell: bash
+      working-directory: pi-gen
+      run: ./build-docker.sh
+
+    - name: Collect the image
+      shell: bash
+      env:
+        VARIANT: ${{ inputs.variant }}
+        OUTPUT: ${{ inputs.output }}
+      run: |
+        set -euo pipefail
+        mkdir -p "$(dirname "$OUTPUT")"
+        cp "pi-gen/deploy/pi-forge-$VARIANT.img.xz" "$OUTPUT"

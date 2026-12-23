@@ -1,8 +1,9 @@
 """SHA256SUMS of a release: the script and the workflow steps that use it.
 
-The release job only runs for tag pushes, so these tests run the workflow's
-own checksum steps, read from images.yml, on small images: the Raspberry Pi
-OS job, the four NixOS jobs and the release job that merges their output.
+The package and release jobs do not run for pull requests, so these tests run
+the workflow's own checksum steps, read from build-os.yml, the package
+actions and images.yml, on small images: the build job of every image, the
+package job of each OS and the release job that merges their output.
 """
 import hashlib
 import json
@@ -14,13 +15,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import textwrap
 import unittest
+
+from workflow_steps import BUILD_OS, IMAGES, OSES, ROOT, action, step_files, step_script
 
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE / "release-checksums.py"
-WORKFLOW = HERE.parent / ".github/workflows/images.yml"
-NIXOS_IMAGES = ("rpi3-ao", "rpi3-emeet", "rpi4-ao", "rpi4-emeet")
 RELEASE_ASSETS = {
     "AO_REVISION",
     "SHA256SUMS",
@@ -47,29 +47,15 @@ def run_script(*args):
     )
 
 
-def step_script(job, step):
-    """The `run:` script of a step of a job in images.yml."""
-    lines = WORKFLOW.read_text(encoding="utf-8").splitlines()
-    start = lines.index(f"  {job}:")
-    end = next(
-        (i for i in range(start + 1, len(lines)) if re.match(r"  \S", lines[i])),
-        len(lines),
-    )
-    job_lines = lines[start:end]
-    name = job_lines.index(next(l for l in job_lines if l.strip() == f"- name: {step}"))
-    for i in range(name + 1, len(job_lines)):
-        text = job_lines[i]
-        if text.strip().startswith("- "):
-            break
-        if text.strip() == "run: |":
-            indent = len(text) - len(text.lstrip()) + 1
-            body = []
-            for line in job_lines[i + 1:]:
-                if line.strip() and len(line) - len(line.lstrip()) < indent:
-                    break
-                body.append(line)
-            return textwrap.dedent("\n".join(body)) + "\n"
-    raise AssertionError(f"{job}: step {step!r} has no run block")
+def matrix(os_name):
+    """The entries of the build matrix of an OS."""
+    return json.loads((ROOT / f"os/{os_name}/matrix.json").read_text(encoding="utf-8"))["include"]
+
+
+def manifest_name(os_name):
+    """The `manifest` output of the package action of an OS."""
+    (name,) = re.findall(r"^    value: (\S+)$", action(os_name, "package").read_text(encoding="utf-8"), re.M)
+    return name
 
 
 class ScriptTest(unittest.TestCase):
@@ -189,6 +175,19 @@ class ScriptTest(unittest.TestCase):
         self.assertFalse((self.dir / "a.sha256").exists())
         self.assertFalse((self.dir / "b.sha256").exists())
 
+    def test_merge_creates_a_missing_checksum_file(self):
+        run_script("write", self.dir, "a.sha256", "a.img.xz")
+        run_script("write", self.dir, "b.sha256", "b.img.xz")
+        result = run_script("merge", self.dir, "SHA256SUMS", "b.sha256", "a.sha256")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.sums(), self.line("b.img.xz") + self.line("a.img.xz"))
+        # A bad part leaves no file behind.
+        run_script("write", self.dir, "a.sha256", "a.img.xz")
+        result = run_script("merge", self.dir, "OTHER", "a.sha256", "missing.sha256")
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse((self.dir / "OTHER").exists())
+        self.assertTrue((self.dir / "a.sha256").exists())
+
     def test_merge_refuses_duplicates_and_bad_parts_and_changes_nothing(self):
         run_script("write", self.dir, "SHA256SUMS", "a.img.xz")
         before = self.sums()
@@ -205,84 +204,135 @@ class ScriptTest(unittest.TestCase):
 
 
 class WorkflowChecksumTest(unittest.TestCase):
-    """Runs the checksum steps of images.yml as the three jobs would."""
+    """Runs the checksum steps of the build, package and release jobs."""
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        # verify-image.sh mounts the image as root; the tests skip it.
-        bin_dir = self.root / "bin"
-        bin_dir.mkdir()
-        (bin_dir / "sudo").write_text("#!/bin/sh\nexit 0\n")
-        (bin_dir / "sudo").chmod(0o755)
-        self.env = {
-            **os.environ,
-            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
-            "GITHUB_REPOSITORY": "NNTin/pi-forge",
-        }
+        self.env = {**os.environ, "GITHUB_REPOSITORY": "NNTin/pi-forge"}
+        self.built = {}
 
     def workspace(self, name):
+        """A checkout: the scripts and the matrices."""
         path = self.root / name
         path.mkdir()
-        (path / "shared").symlink_to(HERE)
+        for directory in ("shared", "os"):
+            (path / directory).symlink_to(ROOT / directory)
         return path
 
-    def run_step(self, cwd, job, step, expressions=None, **env):
-        script = step_script(job, step)
-        for expression, value in (expressions or {}).items():
-            script = script.replace("${{ " + expression + " }}", value)
-        self.assertNotIn("${{", script, "an expression the test does not substitute")
+    def run_step(self, cwd, path, step, **env):
+        script = step_script(path, step)
+        self.assertNotIn("${{", script, "an expression the step does not pass in env")
         return subprocess.run(
             ["bash", "-c", script], cwd=cwd, env={**self.env, **env},
             capture_output=True, text=True,
         )
 
-    def raspberry_pi_os_job(self):
-        ws = self.workspace("images")
-        (ws / "pi-gen/deploy").mkdir(parents=True)
-        for variant in ("ao", "emeet"):
-            (ws / f"pi-gen/deploy/pi-forge-{variant}.img.xz").write_bytes(
-                lzma.compress(f"{variant} image".encode())
-            )
-        (ws / "ao-artifact").mkdir()
-        (ws / "ao-artifact/ao-revision").write_text(AO_REVISION)
-        result = self.run_step(ws, "images", "Verify images and generate checksums", MANIFEST_TAG="v9.9.9")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        return ws / "release"
+    def build_job(self, image):
+        """The artifact of a build job: a small image and its checksum line."""
+        if image not in self.built:
+            ws = self.workspace(f"build-{image}")
+            (ws / "release").mkdir()
+            (ws / f"release/{image}.img.xz").write_bytes(lzma.compress(f"{image} image".encode()))
+            result = self.run_step(ws, BUILD_OS, "Write the checksum line", IMAGE=image)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.built[image] = ws / "release"
+        return self.built[image]
 
-    def nixos_job(self, image):
-        ws = self.workspace(f"nixos-{image}")
-        (ws / "os/nixos/result/sd-image").mkdir(parents=True)
-        (ws / "os/nixos/result/sd-image/nixos.img").write_bytes(f"nixos {image}".encode())
-        result = self.run_step(ws, "nixos-image", "Compress, verify and checksum", {"matrix.image": image})
+    def download(self, os_name, directory):
+        """Download the artifact of every build job of the OS."""
+        directory.mkdir(exist_ok=True)
+        for entry in matrix(os_name):
+            for path in self.build_job(entry["image"]).iterdir():
+                self.assertFalse((directory / path.name).exists(), path.name)
+                shutil.copy(path, directory / path.name)
+
+    def package_steps(self, os_name, ws):
+        """Run the steps of the package job; the result of the first that fails, or of the last."""
+        for path, step, env in (
+            (BUILD_OS, "Merge the checksum lines of the images", {}),
+            (action(os_name, "package"), "Write the Imager manifest", {"DIRECTORY": "release", "TAG": "v9.9.9"}),
+            (BUILD_OS, "Add the manifest to the checksums", {"MANIFEST": manifest_name(os_name)}),
+        ):
+            result = self.run_step(ws, path, step, OS=os_name, **env)
+            if result.returncode:
+                break
+        return result
+
+    def package_job(self, os_name):
+        """The artifact of a package job: the manifest and the SHA256SUMS part."""
+        ws = self.workspace(f"package-{os_name}")
+        self.download(os_name, ws / "release")
+        result = self.package_steps(os_name, ws)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        return ws / "release"
+        return [ws / "release" / name for name in (f"{os_name}.sha256", manifest_name(os_name))]
 
     def release_workspace(self):
-        """The release job's directory: every build job's artifact, merged."""
+        """The release job's downloads: every image, both packages and the AO bundle."""
         ws = self.workspace("release-job")
         (ws / "release").mkdir()
-        for artifact in (self.raspberry_pi_os_job(), *map(self.nixos_job, NIXOS_IMAGES)):
-            for path in artifact.iterdir():
-                self.assertFalse((ws / "release" / path.name).exists(), path.name)
+        for os_name in OSES:
+            self.download(os_name, ws / "images")
+            for path in self.package_job(os_name):
                 shutil.copy(path, ws / "release" / path.name)
+        (ws / "ao-artifact").mkdir()
+        (ws / "ao-artifact/ao-revision").write_text(AO_REVISION)
         return ws
 
     def release_job(self, ws):
-        return self.run_step(ws, "release", "Verify and assemble release assets", TAG="v9.9.9")
+        return self.run_step(ws, IMAGES, "Verify and assemble release assets")
 
-    def test_build_jobs_write_plain_names_and_list_ao_revision(self):
-        release = self.raspberry_pi_os_job()
-        self.assertEqual(
-            [line.split("  ")[1] for line in (release / "SHA256SUMS").read_text().splitlines()],
-            ["pi-forge-ao.img.xz", "pi-forge-emeet.img.xz", "pi-forge.rpi-imager-manifest", "AO_REVISION"],
-        )
-        nixos = self.nixos_job("rpi4-emeet")
-        self.assertEqual(
-            (nixos / "rpi4-emeet.sha256").read_text(),
-            f"{sha256(nixos / 'pi-forge-nixos-emeet-rpi4.img.xz')}  pi-forge-nixos-emeet-rpi4.img.xz\n",
-        )
+    def test_a_build_job_writes_the_line_of_its_image(self):
+        for os_name in OSES:
+            for entry in matrix(os_name):
+                image = entry["image"]
+                with self.subTest(image=image):
+                    artifact = self.build_job(image)
+                    self.assertEqual(
+                        sorted(path.name for path in artifact.iterdir()), [f"{image}.img.xz", f"{image}.sha256"]
+                    )
+                    self.assertEqual(
+                        (artifact / f"{image}.sha256").read_text(),
+                        f"{sha256(artifact / f'{image}.img.xz')}  {image}.img.xz\n",
+                    )
+
+    def test_a_package_job_lists_the_images_in_matrix_order_then_the_manifest(self):
+        for os_name in OSES:
+            with self.subTest(os=os_name):
+                part, manifest = self.package_job(os_name)
+                images = [f"{entry['image']}.img.xz" for entry in matrix(os_name)]
+                self.assertEqual(
+                    [line.split("  ")[1] for line in part.read_text().splitlines()], [*images, manifest.name]
+                )
+                # The directory holds nothing else: the lines of the build
+                # jobs were merged into the part.
+                self.assertEqual(
+                    {path.name for path in part.parent.iterdir()}, {*images, part.name, manifest.name}
+                )
+                entries = json.loads(manifest.read_text())["os_list"]
+                self.assertEqual([entry["url"].rsplit("/", 1)[1] for entry in entries], sorted(images))
+                for entry in entries:
+                    self.assertIn("/releases/download/v9.9.9/", entry["url"])
+
+    def test_a_package_job_fails_for_a_changed_or_missing_image(self):
+        cases = {
+            "pi-forge-nixos-ao-rpi4.img.xz does not match its line":
+                lambda r: (r / "pi-forge-nixos-ao-rpi4.img.xz").write_bytes(lzma.compress(b"other")),
+            "lists pi-forge-nixos-ao-rpi4.img.xz, which is missing":
+                lambda r: (r / "pi-forge-nixos-ao-rpi4.img.xz").unlink(),
+            "pi-forge-nixos-emeet-rpi3.sha256": lambda r: (r / "pi-forge-nixos-emeet-rpi3.sha256").unlink(),
+            "does not list: notes.txt": lambda r: (r / "notes.txt").write_text("x"),
+        }
+        for number, (message, change) in enumerate(cases.items()):
+            with self.subTest(message=message):
+                ws = self.workspace(f"case-{number}")
+                self.download("nixos", ws / "release")
+                change(ws / "release")
+                result = self.package_steps("nixos", ws)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(message, result.stderr)
+                self.assertFalse((ws / "release" / manifest_name("nixos")).exists())
 
     def test_release_job_assembles_one_uniform_sha256sums(self):
         ws = self.release_workspace()
@@ -290,6 +340,7 @@ class WorkflowChecksumTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         release = ws / "release"
         self.assertEqual({path.name for path in release.iterdir()}, RELEASE_ASSETS)
+        self.assertEqual((release / "AO_REVISION").read_text(), AO_REVISION)
         lines = (release / "SHA256SUMS").read_text().splitlines()
         self.assertEqual(
             [line.split("  ")[1] for line in lines],
@@ -315,30 +366,35 @@ class WorkflowChecksumTest(unittest.TestCase):
 
     def test_release_job_fails_for_a_changed_missing_or_extra_asset(self):
         cases = {
-            "pi-forge-nixos-ao-rpi3.img.xz does not match its line": lambda r: (r / "pi-forge-nixos-ao-rpi3.img.xz").write_bytes(lzma.compress(b"other")),
-            "AO_REVISION does not match its line": lambda r: (r / "AO_REVISION").write_text("0" * 40 + "\n"),
-            "rpi4-ao.sha256": lambda r: (r / "rpi4-ao.sha256").unlink(),
-            "lists pi-forge-emeet.img.xz, which is missing": lambda r: (r / "pi-forge-emeet.img.xz").unlink(),
-            "does not list: notes.txt": lambda r: (r / "notes.txt").write_text("x"),
+            "pi-forge-nixos-ao-rpi3.img.xz does not match its line":
+                lambda ws: (ws / "images/pi-forge-nixos-ao-rpi3.img.xz").write_bytes(lzma.compress(b"other")),
+            "pi-forge.rpi-imager-manifest does not match its line":
+                lambda ws: (ws / "release/pi-forge.rpi-imager-manifest").write_text("{}\n"),
+            "nixos.sha256": lambda ws: (ws / "release/nixos.sha256").unlink(),
+            "lists pi-forge-emeet.img.xz, which is missing": lambda ws: (ws / "images/pi-forge-emeet.img.xz").unlink(),
+            "does not list: notes.txt": lambda ws: (ws / "release/notes.txt").write_text("x"),
+            "ao-revision": lambda ws: (ws / "ao-artifact/ao-revision").unlink(),
         }
         base = self.root
         for number, (message, change) in enumerate(cases.items()):
             with self.subTest(message=message):
                 self.root = base / f"case-{number}"
                 self.root.mkdir()
+                self.built = {}
                 ws = self.release_workspace()
-                change(ws / "release")
+                change(ws)
                 result = self.release_job(ws)
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn(message, result.stderr)
 
-    def test_the_workflow_writes_no_checksum_file_with_sha256sum(self):
+    def test_the_workflows_write_no_checksum_file_with_sha256sum(self):
         # sha256sum only checks; release-checksums.py writes every line.
-        for line in WORKFLOW.read_text(encoding="utf-8").splitlines():
-            if "sha256sum" in line:
-                with self.subTest(line=line.strip()):
-                    self.assertRegex(line, r"sha256sum -c ")
-                    self.assertNotRegex(line, r">")
+        for path in step_files():
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if "sha256sum" in line:
+                    with self.subTest(file=path.name, line=line.strip()):
+                        self.assertRegex(line, r"sha256sum -c ")
+                        self.assertNotRegex(line, r">")
 
 
 if __name__ == "__main__":

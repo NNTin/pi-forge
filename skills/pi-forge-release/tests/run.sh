@@ -46,7 +46,8 @@ lacks() { if grep -qF -- "$1" <<<"$out"; then fail "$2: output has: $1"; else ok
 # v0.2.1 -> (#30 website) -> (#31 manifest) = v0.3.0 -> (#45 layout) = OS_COMMIT
 #   -> (#46 pins) = PINS_COMMIT -> (#32 skill) -> (#33 notes for v0.3.1) = main
 #   -> (notes for v0.4.0) = V040_COMMIT
-# and, also on top of main, (#34 pi-gen config) -> (#35 checksums) = LAYOUT_COMMIT.
+# and, also on top of main, (#34 pi-gen config) -> (#35 checksums) ->
+# (#47 build workflow) = LAYOUT_COMMIT.
 # The pins are where pi-forge had them at each time:
 #   up to v0.3.0     checkout refs in images.yml, image/emeet-pixyd.pin and
 #                    nixos/flake.nix;
@@ -157,6 +158,7 @@ git -C "$REPO_DIR" update-ref refs/test/v0.4.0 "$V040_COMMIT"
 git -C "$REPO_DIR" reset -q --hard "$MAIN"
 commit_file os/raspios/config "feat: a larger root partition (#34)"
 commit_file shared/release-checksums.py "fix: sort SHA256SUMS (#35)"
+commit_file .github/workflows/build-os.yml "refactor: one build workflow for both OSes (#47)"
 LAYOUT_COMMIT=$(git -C "$REPO_DIR" rev-parse HEAD)
 git -C "$REPO_DIR" update-ref refs/test/layout "$LAYOUT_COMMIT"
 git -C "$REPO_DIR" reset -q --hard "$MAIN"
@@ -596,7 +598,8 @@ expect_rc 0 "changes: v0.3.0..LAYOUT_COMMIT has image changes"
 has "refactor: shared pins (#46)  [hint: image]" "changes: shared/pins.json change is image"
 has "feat: a larger root partition (#34)  [hint: image]" "changes: os/ change is image"
 has "fix: sort SHA256SUMS (#35)  [hint: image]" "changes: shared/ change is image"
-has "6 change(s) since v0.3.0, 4 with image paths." "changes: summary in the os/ and shared/ layout"
+has "refactor: one build workflow for both OSes (#47)  [hint: image]" "changes: build-os.yml change is image"
+has "7 change(s) since v0.3.0, 5 with image paths." "changes: summary in the os/ and shared/ layout"
 
 run changes v0.0.1
 expect_rc 2 "changes: unknown tag"

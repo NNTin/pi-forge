@@ -1,0 +1,6 @@
+{
+  "include": [
+    {"image": "pi-forge-ao", "variant": "ao"},
+    {"image": "pi-forge-emeet", "variant": "emeet"}
+  ]
+}

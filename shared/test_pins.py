@@ -10,7 +10,7 @@ import tempfile
 import unittest
 
 import pins
-from test_release_checksums import WORKFLOW
+from workflow_steps import action, step_files
 
 SCRIPT = Path(pins.__file__)
 PINS = {
@@ -220,8 +220,9 @@ class RepositoryTest(unittest.TestCase):
         self.assertIn("no pin 'ao.branch'", result.stderr)
 
     def test_the_workflow_checks_out_the_pinned_revisions(self):
-        text = WORKFLOW.read_text(encoding="utf-8")
-        # No revision is written in the workflow: every one is read from the pins.
+        text = "".join(path.read_text(encoding="utf-8") for path in step_files())
+        # No revision is written in a workflow or action: every one is read
+        # from the pins.
         self.assertNotRegex(text, r"\b[0-9a-f]{40}\b")
         checkouts = re.findall(r"repository: (\S+)\n\s+ref: (.+)\n", text)
         self.assertEqual(
@@ -236,7 +237,7 @@ class RepositoryTest(unittest.TestCase):
                 self.assertIn(f"$(python3 shared/pins.py get {pin})", text)
 
     def test_the_workflow_compares_the_flake_with_the_pins(self):
-        self.assertIn("run: python3 shared/pins.py check\n", WORKFLOW.read_text(encoding="utf-8"))
+        self.assertIn("run: python3 shared/pins.py check\n", action("nixos", "check").read_text(encoding="utf-8"))
 
     def test_no_other_file_pins_emeet_pixyd(self):
         root = pins.ROOT

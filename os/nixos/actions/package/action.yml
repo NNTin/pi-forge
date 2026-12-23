@@ -1,0 +1,25 @@
+name: Package the NixOS images
+description: Write the Imager manifest of the NixOS images.
+
+inputs:
+  directory:
+    description: The directory that holds the images; the manifest is written to it.
+    required: true
+  tag:
+    description: The release tag in the manifest's names and download URLs.
+    required: true
+
+outputs:
+  manifest:
+    description: The file name of the manifest.
+    value: pi-forge-nixos.rpi-imager-manifest
+
+runs:
+  using: composite
+  steps:
+    - name: Write the Imager manifest
+      shell: bash
+      env:
+        DIRECTORY: ${{ inputs.directory }}
+        TAG: ${{ inputs.tag }}
+      run: python3 shared/create-imager-manifest.py --nixos "$DIRECTORY" "$GITHUB_REPOSITORY" "$TAG"

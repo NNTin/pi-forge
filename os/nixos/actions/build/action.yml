@@ -1,0 +1,60 @@
+name: Build a NixOS image
+description: Build the NixOS SD image of one board and variant, and compress it.
+
+inputs:
+  variant:
+    description: ao or emeet.
+    required: true
+  board:
+    description: rpi3 or rpi4.
+    required: true
+  ao-artifact:
+    description: The directory of the downloaded ao-host artifact (variant ao).
+    required: false
+  output:
+    description: The path of the .img.xz to write.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Free disk space
+      shell: bash
+      run: |
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+        df -h /
+
+    - uses: cachix/install-nix-action@v32
+      with:
+        extra_nix_config: |
+          experimental-features = nix-command flakes
+          accept-flake-config = true
+
+    - name: Build the SD image
+      shell: bash
+      env:
+        VARIANT: ${{ inputs.variant }}
+        BOARD: ${{ inputs.board }}
+        AO_ARTIFACT: ${{ inputs.ao-artifact }}
+      run: |
+        set -euo pipefail
+        override=()
+        if [[ $VARIANT == ao ]]; then
+          mkdir "$RUNNER_TEMP/ao-host"
+          cp "$AO_ARTIFACT/ao/frontend/dist-host/ao-host-linux-arm64.tar.gz" "$AO_ARTIFACT/ao-revision" \
+            "$RUNNER_TEMP/ao-host/"
+          override=(--override-input ao-host "path:$RUNNER_TEMP/ao-host")
+        fi
+        cd os/nixos
+        nix build --print-build-logs --out-link result ".#images.$BOARD-$VARIANT" "${override[@]}"
+
+    - name: Compress the image
+      shell: bash
+      env:
+        OUTPUT: ${{ inputs.output }}
+      run: |
+        set -euo pipefail
+        raw="$(find -L os/nixos/result -name '*.img' | head -1)"
+        test -s "$raw"
+        mkdir -p "$(dirname "$OUTPUT")"
+        xz -T0 -6 -c "$raw" >"$OUTPUT"

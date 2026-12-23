@@ -115,10 +115,11 @@ git tag -l 'v*' --sort=-v:refname | head -1      # previous tag, e.g. v0.2.1
 
 It lists the commits on `main` since `PREV_TAG` (squash-merged PRs), oldest
 first, with the PR link and the paths each changed, and a hint from the paths
-(`image` for `os/`, `shared/` and `images.yml`, and for `image/` and `nixos/`,
-which held those files up to pi-forge#45). The hint is only a start:
-read each PR (`gh pr view N`) and classify it by the rule above. A change to
-`images.yml` that only touches CI (for example pull request triggers) is Misc;
+(`image` for `os/`, `shared/`, `images.yml` and `build-os.yml`, and for
+`image/` and `nixos/`, which held those files up to pi-forge#45). The hint is
+only a start: read each PR (`gh pr view N`) and classify it by the rule above.
+A change to `images.yml` or `build-os.yml` that only touches CI (for example
+pull request triggers) is Misc;
 a change outside those paths that changes an image or a manifest is an image
 change. Note which PRs removed assets or images.
 
@@ -237,10 +238,15 @@ gh run watch RUN_ID --exit-status --interval 60
 ```
 
 The run may take a few seconds to appear. Its first job, "Check the release
-notes", takes seconds; every build waits for it. v0.3.0 took about 32 minutes
-for 9 jobs. The last job composes the body from the notes and publishes the
-release. If the run fails, stop and report (see
-[Failures](#failures-and-recovery)).
+notes", takes seconds; every build waits for it. Then "Build NNTin AO ARM64
+bundle" builds the one bundle of both AO variants, and the jobs of each OS
+follow, named "Raspberry Pi OS / ..." and "NixOS / ...": "Check", one
+"Build IMAGE" and one "Verify IMAGE" per image, and "Package", which writes
+the Imager manifest and the checksums of that OS
+(`.github/workflows/build-os.yml`). The last job, "Publish Raspberry Pi OS
+and NixOS prerelease", composes the body from the notes and publishes the
+release. v0.3.0, built before these jobs existed, took about 32 minutes. If
+the run fails, stop and report (see [Failures](#failures-and-recovery)).
 
 ### 9. Verify the release
 
@@ -387,8 +393,9 @@ What the maintainer needs to know, by where the run stopped
   help, because the notes must be part of the tagged commit and the tag is never
   moved. The tag stays without a release; the way forward is the next version,
   with its notes merged first. `preflight` catches this before tagging.
-- **A build job failed:** the publish job did not run and there is no release
-  yet; only the tag exists. Re-running the failed jobs starts the builds again
+- **A check, build, verify or package job failed:** the publish job did not
+  run and there is no release yet; only the tag exists. Re-running the failed
+  jobs starts them again
   (for example after the NixOS first-boot hang,
   [pi-forge#31](https://github.com/NNTin/pi-forge/issues/31)).
 - **The publish job failed and there is no release** (`gh release view TAG`
@@ -483,7 +490,8 @@ pull request.
 A scheduled run of the image workflow (daily) or a `workflow_dispatch` with
 `nightly` ticked builds every image of the default branch's head, the
 default branch being looked up at run time. Only a run on the default branch
-publishes. When every image has built and been verified, the `release` job
+publishes. When every image has been built, verified and packaged, the
+`release` job
 uploads the assets to a draft (`nightly-draft-RUN_ID`), then deletes the
 previous `nightly` release and tag and publishes the draft as the `nightly`
 prerelease of that commit, titled `pi-forge nightly`, never Latest. A failed

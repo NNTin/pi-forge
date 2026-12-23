@@ -8,6 +8,7 @@ a unit must change the expected unit too.
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -25,9 +26,9 @@ spec = importlib.util.spec_from_file_location("render_unit", SCRIPT)
 render_unit = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(render_unit)
 
-# The step of the image workflow that renders the units.
+# The step of the build action that renders the units.
 sys.path.insert(0, str(ROOT / "shared"))
-from test_release_checksums import step_script  # noqa: E402
+from workflow_steps import action, step_script  # noqa: E402
 
 
 def expected(service):
@@ -131,48 +132,74 @@ class StagesTest(unittest.TestCase):
             (RASPIOS / "stage-emeet/00-emeet/01-run.sh").read_text(),
         )
 
-    def test_the_workflow_renders_the_units_into_the_stages(self):
+    def prepare_stage(self, workspace, variant):
+        """Run the step of the build action that prepares the stage of a variant."""
+        for directory in ("os", "shared"):
+            (workspace / directory).symlink_to(ROOT / directory)
+        (workspace / "pi-gen/stage2").mkdir(parents=True)
+        (workspace / "pi-gen/stage2/EXPORT_IMAGE").touch()
+        bundle = workspace / "ao-artifact/ao/frontend/dist-host"
+        bundle.mkdir(parents=True)
+        (bundle / "ao-host-linux-arm64.tar.gz").write_bytes(b"bundle")
+        (workspace / "ao-artifact/ao-revision").write_text("0" * 40 + "\n")
+        with tarfile.open(workspace / "emeet-pixyd.tar.gz", "w:gz") as archive:
+            for name in ("emeet-pixyd", "LICENSE", "README.md"):
+                member = tarfile.TarInfo(name)
+                member.size = len(name)
+                archive.addfile(member, io.BytesIO(name.encode()))
+        return subprocess.run(
+            ["bash", "-c", step_script(action("raspios", "build"), "Prepare the image stage")],
+            cwd=workspace, env={**os.environ, "VARIANT": variant, "AO_ARTIFACT": "ao-artifact"},
+            capture_output=True, text=True,
+        )
+
+    def test_the_build_renders_the_unit_into_the_stage_of_its_variant(self):
+        files = {
+            "ao": ["ao-host-linux-arm64.tar.gz", "ao-revision", "ao.service"],
+            "emeet": ["70-emeet-pixy.rules", "LICENSE", "emeet-pixyd", "emeet-pixyd.service"],
+        }
+        units = {"ao": "ao", "emeet": "emeet-pixyd"}
+        for variant, other in (("ao", "emeet"), ("emeet", "ao")):
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as temp:
+                workspace = Path(temp)
+                result = self.prepare_stage(workspace, variant)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+                stages = workspace / "pi-gen"
+                stage = stages / f"stage-{variant}"
+                self.assertEqual(sorted(p.name for p in (stage / f"00-{variant}/files").iterdir()), files[variant])
+                unit = units[variant]
+                self.assertEqual((stage / f"00-{variant}/files/{unit}.service").read_text(), expected(unit))
+                # Lite (stage0 to stage2) and this stage only: the image of
+                # one variant holds nothing of the other.
+                self.assertFalse((stages / f"stage-{other}").exists())
+                self.assertEqual(
+                    (stages / "config").read_text(),
+                    (RASPIOS / "config").read_text() + f"STAGE_LIST='stage0 stage1 stage2 stage-{variant}'\n",
+                )
+                # Stage2 (Lite) is built but not exported.
+                self.assertFalse((stages / "stage2/EXPORT_IMAGE").exists())
+                self.assertEqual((stage / "EXPORT_IMAGE").read_text(), f'IMG_SUFFIX="-{variant}"\n')
+                for script in ("prerun.sh", f"00-{variant}/01-run.sh"):
+                    self.assertTrue(os.access(stage / script, os.X_OK), script)
+                if variant == "emeet":
+                    self.assertEqual(
+                        (stage / "00-emeet/files/70-emeet-pixy.rules").read_bytes(),
+                        (RASPIOS / "70-emeet-pixy.rules").read_bytes(),
+                    )
+
+    def test_the_build_refuses_an_unknown_variant(self):
         with tempfile.TemporaryDirectory() as temp:
-            workspace = Path(temp)
-            for directory in ("os", "shared"):
-                (workspace / directory).symlink_to(ROOT / directory)
-            (workspace / "pi-gen/stage2").mkdir(parents=True)
-            (workspace / "pi-gen/stage2/EXPORT_IMAGE").touch()
-            bundle = workspace / "ao-artifact/ao/frontend/dist-host"
-            bundle.mkdir(parents=True)
-            (bundle / "ao-host-linux-arm64.tar.gz").write_bytes(b"bundle")
-            (workspace / "ao-artifact/ao-revision").write_text("0" * 40 + "\n")
-            with tarfile.open(workspace / "emeet-pixyd.tar.gz", "w:gz") as archive:
-                for name in ("emeet-pixyd", "LICENSE", "README.md"):
-                    member = tarfile.TarInfo(name)
-                    member.size = len(name)
-                    archive.addfile(member, io.BytesIO(name.encode()))
+            result = self.prepare_stage(Path(temp), "desktop")
+        self.assertNotEqual(result.returncode, 0)
 
-            result = subprocess.run(
-                ["bash", "-c", step_script("images", "Prepare image stages")],
-                cwd=workspace, capture_output=True, text=True,
-            )
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-
-            stages = workspace / "pi-gen"
-            self.assertEqual((stages / "stage-ao/00-ao/files/ao.service").read_text(), expected("ao"))
-            self.assertEqual(
-                (stages / "stage-emeet/00-emeet/files/emeet-pixyd.service").read_text(), expected("emeet-pixyd")
-            )
-            self.assertEqual(
-                sorted(p.name for p in (stages / "stage-ao/00-ao/files").iterdir()),
-                ["ao-host-linux-arm64.tar.gz", "ao-revision", "ao.service"],
-            )
-            self.assertEqual(
-                sorted(p.name for p in (stages / "stage-emeet/00-emeet/files").iterdir()),
-                ["70-emeet-pixy.rules", "LICENSE", "emeet-pixyd", "emeet-pixyd.service"],
-            )
-            self.assertEqual(
-                (stages / "stage-emeet/00-emeet/files/70-emeet-pixy.rules").read_bytes(),
-                (RASPIOS / "70-emeet-pixy.rules").read_bytes(),
-            )
-            # Stage2 (Lite) is built but not exported.
-            self.assertFalse((stages / "stage2/EXPORT_IMAGE").exists())
+    def test_every_stage_starts_from_lite(self):
+        # The stage list ends stage2, stage-VARIANT, so pi-gen's
+        # copy_previous copies Raspberry Pi OS Lite.
+        self.assertNotIn("STAGE_LIST=", (RASPIOS / "config").read_text())
+        for variant in ("ao", "emeet"):
+            with self.subTest(variant=variant):
+                self.assertIn("\tcopy_previous\n", (RASPIOS / f"stage-{variant}/prerun.sh").read_text())
 
 
 if __name__ == "__main__":

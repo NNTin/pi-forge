@@ -11,6 +11,7 @@ import tempfile
 import unittest
 
 import pins
+from workflow_steps import OSES, action, step_files, step_script
 
 HERE = Path(__file__).resolve().parent
 LIBRARY = HERE / "image-checks.sh"
@@ -229,14 +230,17 @@ class VerifyScriptsTest(unittest.TestCase):
                 self.assertEqual(sum(line.strip().startswith("check_ao_bundle ") for line in lines), 1)
 
     def test_the_workflow_verifies_every_image_with_its_script(self):
-        workflow = (HERE.parent / ".github/workflows/images.yml").read_text(encoding="utf-8")
-        self.assertIn('sudo bash os/raspios/verify-image.sh "$image" "$variant"\n', workflow)
-        self.assertIn(
-            'sudo bash os/nixos/verify-image.sh "release/pi-forge-nixos-${variant}-${board}.img.xz" "$variant"\n',
-            workflow,
-        )
-        # The scripts check the size; the workflow has no size check of its own.
-        self.assertNotIn("2147483648", workflow)
+        self.assertEqual([script.parent.name for script in VERIFY_SCRIPTS], sorted(OSES))
+        for os_name in OSES:
+            with self.subTest(os=os_name):
+                self.assertEqual(
+                    step_script(action(os_name, "verify"), "Verify the image"),
+                    f'sudo bash os/{os_name}/verify-image.sh "$IMAGE" "$VARIANT"\n',
+                )
+        # The scripts check the size; no workflow has a size check of its own.
+        for path in step_files():
+            with self.subTest(file=path.name):
+                self.assertNotIn("2147483648", path.read_text(encoding="utf-8"))
 
     def test_each_script_rejects_a_wrong_call_before_it_needs_root(self):
         for script in VERIFY_SCRIPTS:

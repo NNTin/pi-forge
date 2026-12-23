@@ -14,7 +14,7 @@ import sys
 import tempfile
 import unittest
 
-from test_release_checksums import WORKFLOW, step_script
+from workflow_steps import BUILD_OS, IMAGES as WORKFLOW, step_script
 from test_release_notes import COMMON, REPO, job_block
 
 HERE = Path(__file__).resolve().parent
@@ -22,9 +22,9 @@ SCRIPT = HERE / "release-notes.py"
 COMMIT = "c" * 40
 OTHER = "d" * 40
 DATE = "2026-12-22"
-SOURCE_STEP = ("source", "Select what this run builds and publishes")
-NOTES_STEP = ("release", "Compose the nightly release notes")
-REPLACE_STEP = ("release", "Replace the nightly prerelease")
+SOURCE_STEP = "Select what this run builds and publishes"
+NOTES_STEP = "Compose the nightly release notes"
+REPLACE_STEP = "Replace the nightly prerelease"
 
 FAKE_GH = r'''#!/usr/bin/env python3
 """Fake gh: releases and tags of one repository in $FAKE_GH/state.json."""
@@ -287,8 +287,8 @@ class FakeGhTest(unittest.TestCase):
     def calls(self):
         return (self.fake / "calls").read_text().splitlines()
 
-    def run_step(self, job, step, **env):
-        script = step_script(job, step)
+    def run_step(self, step, **env):
+        script = step_script(WORKFLOW, step)
         self.assertNotIn("${{", script, "an expression the test does not substitute")
         return subprocess.run(
             ["bash", "-c", script], cwd=self.ws, env={**self.env, **env},
@@ -300,7 +300,7 @@ class SourceStepTest(FakeGhTest):
     """The `source` job: what a run builds and whether it publishes."""
 
     def select(self, event, ref, nightly="", status=0):
-        result = self.run_step(*SOURCE_STEP, EVENT=event, NIGHTLY=nightly, REF=ref, COMMIT=COMMIT)
+        result = self.run_step(SOURCE_STEP, EVENT=event, NIGHTLY=nightly, REF=ref, COMMIT=COMMIT)
         self.assertEqual(result.returncode, status, result.stdout + result.stderr)
         outputs = dict(line.split("=", 1) for line in self.output.read_text().splitlines())
         self.output.write_text("")
@@ -313,22 +313,25 @@ class SourceStepTest(FakeGhTest):
         )
 
     def test_pull_requests_and_plain_dispatches_test_the_build(self):
-        for event, ref, nightly in (
-            ("pull_request", "refs/pull/41/merge", ""),
-            ("workflow_dispatch", "refs/heads/main", "false"),
+        # A pull request runs the checks only; a dispatch builds images.
+        for event, ref, nightly, images in (
+            ("pull_request", "refs/pull/41/merge", "", "false"),
+            ("workflow_dispatch", "refs/heads/main", "false", "true"),
         ):
             with self.subTest(event=event):
                 outputs, _ = self.select(event, ref, nightly)
                 self.assertEqual(outputs["kind"], "test")
                 self.assertEqual(outputs["tag"], "v0.0.0-test")
                 self.assertEqual((outputs["publish"], outputs["build"]), ("false", "true"))
+                self.assertEqual(outputs["images"], images)
         self.assertEqual(self.calls(), [], "a test run asks GitHub nothing")
 
     def test_a_tag_push_publishes_its_release(self):
         outputs, _ = self.select("push", "refs/tags/v1.2.3")
         self.assertEqual(
-            {k: outputs[k] for k in ("kind", "tag", "commit", "publish", "build")},
-            {"kind": "tag", "tag": "v1.2.3", "commit": COMMIT, "publish": "true", "build": "true"},
+            {k: outputs[k] for k in ("kind", "tag", "commit", "publish", "build", "images")},
+            {"kind": "tag", "tag": "v1.2.3", "commit": COMMIT, "publish": "true", "build": "true",
+             "images": "true"},
         )
         self.assertEqual(self.calls(), [])
 
@@ -338,9 +341,9 @@ class SourceStepTest(FakeGhTest):
             with self.subTest(event=event):
                 outputs, _ = self.select(event, "refs/heads/main", nightly)
                 self.assertEqual(
-                    {k: outputs[k] for k in ("kind", "tag", "commit", "branch", "publish", "build")},
+                    {k: outputs[k] for k in ("kind", "tag", "commit", "branch", "publish", "build", "images")},
                     {"kind": "nightly", "tag": "nightly", "commit": COMMIT, "branch": "main",
-                     "publish": "true", "build": "true"},
+                     "publish": "true", "build": "true", "images": "true"},
                 )
                 self.assertRegex(outputs["date"], r"^\d{4}-\d{2}-\d{2}$")
 
@@ -376,8 +379,8 @@ class SourceStepTest(FakeGhTest):
         self.published_nightly(COMMIT)
         outputs, result = self.select("workflow_dispatch", "refs/heads/feature", "true")
         self.assertEqual(
-            {k: outputs[k] for k in ("kind", "tag", "publish", "build")},
-            {"kind": "nightly", "tag": "nightly", "publish": "false", "build": "true"},
+            {k: outputs[k] for k in ("kind", "tag", "publish", "build", "images")},
+            {"kind": "nightly", "tag": "nightly", "publish": "false", "build": "true", "images": "true"},
         )
         self.assertIn("this run on refs/heads/feature builds without publishing", result.stdout)
         self.assertEqual(self.calls(), [f"api repos/{REPO} --jq .default_branch"])
@@ -414,7 +417,7 @@ class NightlyNotesStepTest(FakeGhTest):
         self.head = self.git("rev-parse", "HEAD")
 
     def compose(self):
-        result = self.run_step(*NOTES_STEP, COMMIT=self.head, BRANCH="main", DATE=DATE)
+        result = self.run_step(NOTES_STEP, COMMIT=self.head, BRANCH="main", DATE=DATE)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return (self.ws / "release-notes.md").read_text()
 
@@ -461,7 +464,7 @@ class ReplaceStepTest(FakeGhTest):
         )
 
     def replace(self, status=0):
-        result = self.run_step(*REPLACE_STEP, COMMIT=COMMIT)
+        result = self.run_step(REPLACE_STEP, COMMIT=COMMIT)
         self.assertEqual(result.returncode, status, result.stdout + result.stderr)
         return result
 
@@ -541,23 +544,32 @@ class NightlyWorkflowTest(unittest.TestCase):
     def test_publishes_only_after_every_build_with_the_only_write_token(self):
         release_job = job_block("release")
         self.assertIn("\n    if: needs.source.outputs.publish == 'true'\n", release_job)
-        self.assertIn("\n    needs: [source, release-notes, images, nixos-image]\n", release_job)
+        self.assertIn("\n    needs: [source, release-notes, ao, raspios, nixos]\n", release_job)
         self.assertNotRegex(release_job, r"always\(\)|failure\(\)|cancelled\(\)|continue-on-error")
         self.assertEqual(self.text.count("contents: write"), 1)
+        # The jobs of each OS can write nothing and get no secrets.
+        build_os = BUILD_OS.read_text(encoding="utf-8")
+        self.assertRegex(build_os, r"\npermissions:\n  contents: read\n")
+        self.assertNotRegex(build_os, r": write|secrets")
+        self.assertNotRegex(self.text, r"secrets: inherit|\n    permissions:(?!\n      contents: write\n)")
         self.assertIn("permissions:\n      contents: write\n", release_job)
         self.assertRegex(self.text, r"\npermissions:\n  contents: read\n")
         self.assertNotRegex(self.text, r"secrets\.(?!GITHUB_TOKEN\b)")
 
     def test_a_nightly_run_builds_every_image(self):
-        for job in ("images", "nixos-check"):
+        # A dispatch leaves out only the OS its image family does not name,
+        # and not even that one for the nightly.
+        for job, other in (("raspios", "nixos"), ("nixos", "raspberry-pi-os")):
             with self.subTest(job=job):
-                self.assertIn("\n    if: inputs.nightly || github.event_name != 'workflow_dispatch' ||", job_block(job))
-        self.assertIn(
-            "github.event_name == 'push' || github.event_name == 'schedule' ||\n"
-            "      (github.event_name == 'workflow_dispatch' && (inputs.nightly || inputs.image_family != 'raspberry-pi-os'))",
-            job_block("nixos-plan"),
-        )
-        self.assertIn("MANIFEST_TAG: ${{ needs.source.outputs.tag }}", job_block("images"))
+                block = job_block(job)
+                self.assertIn(
+                    "      (inputs.nightly || github.event_name != 'workflow_dispatch'"
+                    f" || inputs.image_family != '{other}')\n",
+                    block,
+                )
+                self.assertIn(f"\n      os: {job}\n", block)
+                self.assertIn("\n      tag: ${{ needs.source.outputs.tag }}\n", block)
+                self.assertIn("\n      build: ${{ needs.source.outputs.images == 'true' }}\n", block)
 
     def test_the_nightly_and_tag_steps_are_separate(self):
         release_job = job_block("release")
@@ -572,7 +584,7 @@ class NightlyWorkflowTest(unittest.TestCase):
         # The notes need the history and tags. `&& 0 ||` would always give 1.
         self.assertIn("fetch-depth: ${{ needs.source.outputs.kind == 'nightly' && '0' || '1' }}", release_job)
         # Both verify the assets in the same step, which runs for both.
-        self.assertRegex(release_job, r"- name: Verify and assemble release assets\n        env:")
+        self.assertIn("- name: Verify and assemble release assets\n        run: |\n", release_job)
         self.assertNotIn("--latest\n", release_job)
         self.assertNotRegex(release_job, r"--latest(?!=false)")
 
