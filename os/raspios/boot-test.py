@@ -75,6 +75,14 @@ class NotYet(Failure):
     """What wait_until waits for is not there yet; the message says why."""
 
 
+class EmulationFault(Failure):
+    """The emulated boot went wrong in a way the test knows of emulation.
+
+    The image then boots once more from a fresh copy; a fault in that boot
+    too is a failure like any other.
+    """
+
+
 class Stopped(Exception):
     """The whole test ran out of time or was told to end.
 
@@ -505,6 +513,23 @@ def check_login(guest):
     say(f"ok: SSH login as {guest.user} with the key")
 
 
+def require_logind(guest):
+    """systemd-logind must be on the system bus, or the boot is of no use.
+
+    In about one of eight emulated boots it never gets there: it takes most
+    of a minute to start, is `active` after that, and has no connection to
+    the bus. Every login then waits 25 s for it, and the user manager of a
+    lingering account fails, emeet-pixyd with it. Restarting logind in such
+    a guest repairs both, so the files of the image are not the cause; why
+    logind and dbus-daemon miss each other is not known, and neither is
+    whether a Pi can be slow enough for it.
+    """
+    result = guest.run("busctl --system --no-pager status org.freedesktop.login1")
+    if result.returncode:
+        raise EmulationFault(f"systemd-logind is not on the system bus: {output_of(result)}")
+    say("ok: systemd-logind is on the system bus")
+
+
 def wait_for_first_boot(guest):
     """Wait until cloud-init and systemd have finished the first boot."""
     limit = guest.limits.first_boot
@@ -722,8 +747,46 @@ def prepare(options, work, limits):
     return key, command
 
 
+DISCARDED_CONSOLE = "console-discarded.log"
+
+
 def boot_test(options, limits, work):
-    """Boot the image and run the checks; returns the seconds of each phase."""
+    """Boot the image and run the checks; returns the seconds of each phase.
+
+    A boot that ends with an EmulationFault is discarded, and the image
+    boots once more as it came: every check passes in one and the same boot.
+    """
+    began = time.monotonic()
+    try:
+        return first_boot(options, limits, work)
+    except EmulationFault as fault:
+        warn(f"{fault}. Discarding this boot and booting the image once more.")
+    discard(work)
+    times = {"discarded boot": time.monotonic() - began}
+    try:
+        times.update(first_boot(options, limits, work))
+    except EmulationFault as fault:
+        raise Failure(f"{fault} (in the second boot as in the first)") from None
+    return times
+
+
+def warn(message):
+    say(f"WARNING: {message}")
+    if os.environ.get("GITHUB_ACTIONS"):
+        say(f"::warning title=Boot test::{message.splitlines()[0]}")
+
+
+def discard(work):
+    """Empty the work directory but for the console of the discarded boot."""
+    for path in work.iterdir():
+        if path.name == "console.log":
+            path.rename(work / DISCARDED_CONSOLE)
+        else:
+            path.unlink()
+
+
+def first_boot(options, limits, work):
+    """One first boot of the image with all its checks."""
     times = {}
     started = time.monotonic()
 
@@ -745,6 +808,7 @@ def boot_test(options, limits, work):
         say(f"ok: sshd answers after {times['boot']:.0f} s")
 
         check_login(guest)
+        require_logind(guest)
         wait_for_first_boot(guest)
         check_hostname(guest)
         check_sudo(guest, options.passwordless_sudo)
@@ -762,12 +826,13 @@ def boot_test(options, limits, work):
 
 def print_console(work):
     """The serial console of the guest, folded in the log of a workflow."""
-    console = work / "console.log"
-    if not console.is_file():
-        return
-    say("::group::Serial console of the guest")
-    say(console.read_text(encoding="utf-8", errors="replace").rstrip())
-    say("::endgroup::")
+    titles = {DISCARDED_CONSOLE: "Serial console of the discarded boot", "console.log": "Serial console of the guest"}
+    for name, title in titles.items():
+        console = work / name
+        if console.is_file():
+            say(f"::group::{title}")
+            say(console.read_text(encoding="utf-8", errors="replace").rstrip())
+            say("::endgroup::")
 
 
 def report(line):

@@ -51,6 +51,19 @@ QUICK = boot_test.Limits(
 )
 
 
+def answer(pattern, stdout="", *, code=0, stderr="", seconds=0):
+    """What the guest answers to the commands the pattern matches."""
+    return [pattern, code, stdout, stderr, seconds]
+
+
+# busctl in a guest whose systemd-logind has no connection to the system bus.
+LOGIND_ON_THE_BUS = "busctl --system --no-pager status org.freedesktop.login1"
+NO_LOGIND = answer(
+    f"^{re.escape(LOGIND_ON_THE_BUS)}$",
+    code=1, stderr="Failed to get credentials: No such device or address\n",
+)
+
+
 def disk_image(*entries):
     """A disk with an MBR partition table: (type, first sector, sectors)."""
     sector = bytearray(512)
@@ -58,11 +71,6 @@ def disk_image(*entries):
         struct.pack_into("<4xB3xII", sector, 446 + 16 * index, *entry)
     sector[510:512] = b"\x55\xaa"
     return bytes(sector) + bytes(5 * 512)
-
-
-def answer(pattern, stdout="", *, code=0, stderr="", seconds=0):
-    """What the guest answers to the commands the pattern matches."""
-    return [pattern, code, stdout, stderr, seconds]
 
 
 def healthy_guest(sudo):
@@ -76,6 +84,7 @@ def healthy_guest(sudo):
         ]
     return sudo_answers + [
         answer(r"^id -un$", "imager-test\n"),
+        answer(f"^{re.escape(LOGIND_ON_THE_BUS)}$", "PID=601\nUID=0\n"),
         answer(r"cloud-init status --wait --long$", "....status: done\nextended_status: done\nerrors: []\n"),
         answer(r"is-system-running --wait$", "running\n"),
         answer(r"^hostname$", "imager-firstboot\n"),
@@ -494,6 +503,45 @@ class BootTest(FakeMachineCase):
         lost = answer(r"^cat /etc/hostname$", code=255, stderr="Connection to 127.0.0.1 timed out\n")
         self.assert_fails("no SSH connection for `cat /etc/hostname`: Connection to 127.0.0.1 timed out", guest=[lost])
 
+    def test_a_boot_without_logind_on_the_bus_is_discarded_and_the_image_boots_once_more(self):
+        self.scenario["guest_once"] = [NO_LOGIND]
+        output = self.boot(variant="emeet")
+        self.assertIn(
+            "WARNING: systemd-logind is not on the system bus: Failed to get credentials: No such device or address. "
+            "Discarding this boot and booting the image once more.\n",
+            output,
+        )
+        self.assertEqual(output.count("Starting QEMU: "), 2)
+        self.assertEqual(output.count("ok: wrote user-data and network-config"), 2, "the second boot is a first boot")
+        self.assertIn("ok: systemd-logind is on the system bus\n", output)
+        self.assertIn("ok: one emeet-pixyd runs, as pixy", output)
+        # Nothing of the discarded boot is left but its console.
+        self.assertEqual(
+            sorted(path.name for path in self.work.iterdir()),
+            ["bcm2710-rpi-3-b.dtb", "console-discarded.log", "console.log", "image.img", "initramfs8", "kernel8.img",
+             "known_hosts", "login-key", "login-key.pub", "network-config", "qemu.log", "user-data"],
+        )
+        # No check ran in the discarded boot after the one that found the fault.
+        commands = [call[-1] for call in self.ssh_calls()]
+        self.assertEqual(commands[:3], ["id -un", LOGIND_ON_THE_BUS, "id -un"])
+
+    def test_the_time_of_a_discarded_boot_is_reported(self):
+        self.scenario["guest_once"] = [NO_LOGIND]
+        self.write_scenario((), True)
+        options = boot_test.Options(image=self.image, variant="ao", passwordless_sudo=True, ao_revision=REVISION)
+        with contextlib.redirect_stdout(io.StringIO()):
+            times = boot_test.boot_test(options, QUICK, self.work)
+        self.assert_qemu_stopped()
+        self.assertEqual(list(times), ["discarded boot", "prepare", "boot", "checks"])
+
+    def test_logind_missing_in_the_second_boot_too_fails(self):
+        self.assert_fails(
+            "systemd-logind is not on the system bus: Failed to get credentials: No such device or address "
+            "(in the second boot as in the first)",
+            guest=[NO_LOGIND],
+        )
+        self.assertEqual((self.state / "keyscan-calls").read_text(), "4", "the image booted more or less than twice")
+
     def test_cloud_init_errors_fail(self):
         for code, status in (
             (1, "status: error\nerrors:\n- apt failed\n"),
@@ -685,6 +733,23 @@ class CommandLineTest(FakeMachineCase):
             (self.temp / "summary.md").read_text(),
             r"^- Boot test of pi-forge-test\.img\.xz, passwordless sudo on: passed in \d+ s \(.*\)\n$",
         )
+
+    def test_a_discarded_boot_is_a_warning_and_counts_in_the_time(self):
+        self.scenario["guest_once"] = [NO_LOGIND]
+        result = self.run_script("emeet", github=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(
+            "::warning title=Boot test::systemd-logind is not on the system bus: "
+            "Failed to get credentials: No such device or address. "
+            "Discarding this boot and booting the image once more.\n",
+            result.stdout,
+        )
+        self.assertRegex(
+            result.stdout,
+            r"passwordless sudo on: passed in \d+ s \(discarded boot \d+ s, prepare \d+ s, boot \d+ s, checks \d+ s\)\n",
+        )
+        discarded = result.stdout.index("::group::Serial console of the discarded boot\n")
+        self.assertLess(discarded, result.stdout.index("::group::Serial console of the guest\n"))
 
     def test_a_failing_test_says_why_and_exits_with_1(self):
         result = self.run_script("emeet", sudo="off", guest=[answer(r"^sudo -n true$")], github=True)

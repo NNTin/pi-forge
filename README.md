@@ -207,15 +207,24 @@ the serial console of the guest, and the run summary how long each boot took.
 
 **This is an emulated boot, not a test on hardware.** GitHub's
 `ubuntu-24.04-arm` runners have no KVM, so QEMU emulates the processor, and one
-boot with its checks takes 6 to 12 minutes, depending on the runner. The machine
-is QEMU's `raspi3b`, a Raspberry Pi 3 Model B. QEMU emulates no Raspberry Pi firmware, so the script does the
-firmware's part: it reads `kernel8.img`, `bcm2710-rpi-3-b.dtb`, `initramfs8`
+boot with its checks takes 6 to 12 minutes, depending on the runner. The
+machine is QEMU's `raspi3b`, a Raspberry Pi 3 Model B. QEMU emulates no
+Raspberry Pi firmware, so the script does the firmware's part: it reads `kernel8.img`, `bcm2710-rpi-3-b.dtb`, `initramfs8`
 and `cmdline.txt` from the boot partition and passes them to QEMU. The kernel,
 its modules, the initramfs and everything after it are those of the image. To
 `cmdline.txt` the script adds the serial console of a Pi 3 (`ttyS0`, as
 `enable_uart=1` gives it), which is the test's log, and two switches that keep
 the initramfs and systemd from starting the watchdog: QEMU has no watchdog
 timer and resets the machine when one is started.
+
+In about one of eight emulated boots, `systemd-logind` never connects to the
+system bus: every login then waits 25 seconds, and the `pixy` user manager
+fails, emeet-pixyd with it. Restarting logind in such a guest repairs both, so
+the files of the image are not the cause; why logind and dbus-daemon miss each
+other is not known, and neither is whether it can happen on a Pi. The script
+checks for it right after the first login. It then discards the boot, says so
+in a warning, and boots the image once more from a fresh copy, which takes
+about as long again. If logind is missing in that boot too, the test fails.
 
 The test shows nothing about a Pi 4 (the runners' QEMU 8.2 has no `raspi4b`),
 the firmware and `config.txt`, Wi-Fi, Bluetooth, HDMI, the watchdog or a
