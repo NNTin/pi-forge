@@ -1,0 +1,751 @@
+"""os/raspios/boot-test.py: the first boot of a Raspberry Pi OS image in QEMU.
+
+QEMU runs in the image workflow only (the verify job of every Raspberry Pi OS
+image). These tests cover what needs no machine: the files the script writes
+for the first boot, how it reads the image and starts QEMU, and, with
+stand-ins for QEMU and the guest (fake_tools.py), every check and every time
+limit of the test.
+"""
+import contextlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+TESTS = Path(__file__).resolve().parent
+RASPIOS = TESTS.parent
+ROOT = RASPIOS.parent.parent
+SCRIPT = RASPIOS / "boot-test.py"
+FAKE_TOOLS = TESTS / "fake_tools.py"
+
+spec = importlib.util.spec_from_file_location("boot_test", SCRIPT)
+boot_test = importlib.util.module_from_spec(spec)
+sys.modules["boot_test"] = boot_test  # dataclasses look the module up
+spec.loader.exec_module(boot_test)
+
+# The verify action, which runs the script, and the job that runs the action.
+from workflow_steps import BUILD_OS, action, job_block, steps  # noqa: E402  (boot-test.py adds shared/ to the path)
+
+Failure = boot_test.Failure
+NotYet = boot_test.NotYet
+
+# The NNTin/ao commit the daemon of the guest must be of.
+REVISION = boot_test.pins.load()["ao"]["revision"]
+HOST_KEY = ["ssh-ed25519", "AAAAC3NzaC1lZDI1NTE5AAAAIHostKeyOfTheFirstBoot"]
+CMDLINE = "console=serial0,115200 console=tty1 root=PARTUUID=2c066f07-02 rootfstype=ext4 fsck.repair=yes rootwait resize\n"
+CONFIG = "# For more options see http://rptl.io/configtxt\ndtparam=audio=on\nauto_initramfs=1\narm_64bit=1\n"
+PIXY_CGROUP = "0::/user.slice/user-999.slice/user@999.service/app.slice/emeet-pixyd.service\n"
+
+# Limits that let a test of a time limit end in about a second.
+QUICK = boot_test.Limits(
+    total=30, tool=10, decompress=10, boot=1, command=1, login=0.5, first_boot=1, service=0.5, poll=0.05, stop=1,
+)
+
+
+def disk_image(*entries):
+    """A disk with an MBR partition table: (type, first sector, sectors)."""
+    sector = bytearray(512)
+    for index, entry in enumerate(entries):
+        struct.pack_into("<4xB3xII", sector, 446 + 16 * index, *entry)
+    sector[510:512] = b"\x55\xaa"
+    return bytes(sector) + bytes(5 * 512)
+
+
+def answer(pattern, stdout="", *, code=0, stderr="", seconds=0):
+    """What the guest answers to the commands the pattern matches."""
+    return [pattern, code, stdout, stderr, seconds]
+
+
+def healthy_guest(sudo):
+    """The answers of a guest that passes every check."""
+    if sudo:
+        sudo_answers = [answer(r"^sudo -n true$"), answer(r"^sudo -n id -u$", "0\n")]
+    else:
+        sudo_answers = [
+            answer(r"^sudo -n true$", code=1, stderr="sudo: a password is required\n"),
+            answer(r"^id -nG$", "imager-test adm sudo video\n"),
+        ]
+    return sudo_answers + [
+        answer(r"^id -un$", "imager-test\n"),
+        answer(r"cloud-init status --wait --long$", "....status: done\nextended_status: done\nerrors: []\n"),
+        answer(r"is-system-running --wait$", "running\n"),
+        answer(r"^hostname$", "imager-firstboot\n"),
+        answer(r"^cat /etc/hostname$", "imager-firstboot\n"),
+        answer(r"^cat /etc/ssh/ssh_host_", f"ssh-rsa AAAAB3RsaKey root@host\n{' '.join(HOST_KEY)} root@host\n"),
+        # ao
+        answer(r"^systemctl show ao\.service ", "ActiveState=active\nSubState=running\nMainPID=612\nNRestarts=0\n"),
+        answer(r"^ps -o user= -o args= -p 612$", "ao       /opt/ao-host/resources/daemon/ao daemon\n"),
+        answer(r"^cat /opt/ao-host/REVISION$", f"{REVISION}\n"),
+        answer(r"^/opt/ao-host/resources/daemon/ao version$", f"0.16.1 commit {REVISION[:12]} built 2026-12-23T00:15:03Z\n"),
+        # emeet
+        answer(r"^id -u pixy$", "999\n"),
+        answer(r"^ps -C emeet-pixyd ", "pixy         740\n"),
+        answer(r"^cat /proc/740/cgroup$", PIXY_CGROUP),
+        answer(r"(?s)^python3 -c .* http://127\.0\.0\.1:8090/api/stream$",
+               "503\n[infrastructure:stream.no_device] no camera device\n"),
+    ]
+
+
+class PureFunctionsTest(unittest.TestCase):
+    def test_user_data_is_what_imager_writes_with_passwordless_sudo(self):
+        self.assertEqual(
+            boot_test.user_data("ssh-ed25519 AAAA test", True),
+            "#cloud-config\n"
+            'hostname: "imager-firstboot"\n'
+            "manage_etc_hosts: true\n"
+            "packages:\n"
+            "- avahi-daemon\n"
+            "apt:\n"
+            "  preserve_sources_list: true\n"
+            "  conf: |\n"
+            "    Acquire {\n"
+            '      Check-Date "false";\n'
+            "    };\n"
+            "user:\n"
+            '  name: "imager-test"\n'
+            "  shell: /bin/bash\n"
+            "  lock_passwd: true\n"
+            "  ssh_authorized_keys:\n"
+            '    - "ssh-ed25519 AAAA test"\n'
+            "  sudo: ALL=(ALL) NOPASSWD:ALL\n"
+            "ssh_pwauth: false\n"
+            "runcmd:\n"
+            "  - [ systemctl, enable, --now, ssh ]\n"
+            "  - [ sh, -c, \"echo 'imager-test ALL=(ALL) NOPASSWD:ALL' >'/etc/sudoers.d/010_imager-test-nopasswd'\" ]\n"
+            "  - [ sh, -c, \"chmod 0440 '/etc/sudoers.d/010_imager-test-nopasswd'\" ]\n",
+        )
+
+    def test_user_data_without_passwordless_sudo_removes_the_default_rule(self):
+        with_sudo = boot_test.user_data("ssh-ed25519 AAAA test", True).splitlines()
+        without = boot_test.user_data("ssh-ed25519 AAAA test", False).splitlines()
+        # `sudo: null` instead of the rule, and no sudoers file.
+        self.assertEqual(
+            without,
+            [line.replace("sudo: ALL=(ALL) NOPASSWD:ALL", "sudo: null") for line in with_sudo if "sudoers" not in line],
+        )
+        self.assertIn("  sudo: null", without)
+        self.assertNotIn("NOPASSWD", "\n".join(without))
+
+    def test_no_credential_is_in_the_script(self):
+        # The key pair is made for each boot (AGENTS.md).
+        text = SCRIPT.read_text(encoding="utf-8")
+        self.assertNotRegex(text, r"ssh-(ed25519|rsa) AAAA|BEGIN [A-Z ]*PRIVATE KEY")
+        self.assertIn('"ssh-keygen", "-q", "-t", "ed25519"', text)
+
+    def test_network_config_is_the_one_of_the_nixos_first_boot_test(self):
+        fixture = ROOT / "os/nixos/tests/fixtures/network-config"
+        self.assertEqual(boot_test.NETWORK_CONFIG, fixture.read_text(encoding="utf-8"))
+
+    def test_partitions_are_read_from_the_mbr(self):
+        with tempfile.TemporaryDirectory() as temp:
+            image = Path(temp) / "image.img"
+            image.write_bytes(disk_image((0x0C, 16384, 1048576), (0x83, 1064960, 5750784)))
+            self.assertEqual(
+                boot_test.partitions(image),
+                [
+                    boot_test.Partition(0x0C, 16384 * 512, 1048576 * 512),
+                    boot_test.Partition(0x83, 1064960 * 512, 5750784 * 512),
+                ],
+            )
+            image.write_bytes(bytes(4096))
+            with self.assertRaisesRegex(Failure, "has no MBR partition table"):
+                boot_test.partitions(image)
+
+    def test_an_image_needs_a_boot_and_a_root_partition(self):
+        with tempfile.TemporaryDirectory() as temp:
+            image = Path(temp) / "image.img"
+            for entries in ([(0x83, 8, 8)], [(0x83, 8, 8), (0x0C, 16, 8)], [(0x0C, 8, 8), (0x83, 16, 8), (0x83, 24, 8)]):
+                with self.subTest(entries=entries):
+                    image.write_bytes(disk_image(*entries))
+                    with self.assertRaisesRegex(Failure, "expected a FAT boot partition and a Linux root"):
+                        boot_test.Image(image, QUICK)
+
+    def test_the_sd_card_grows_to_a_power_of_two(self):
+        for size, expected in ((1, 1), (2, 2), (3, 4), (4096, 4096), (3489660928, 2**32), (2**32 + 1, 2**33)):
+            self.assertEqual(boot_test.power_of_two(size), expected)
+
+    def test_the_kernel_gets_cmdline_txt_with_the_serial_console_of_a_pi_3(self):
+        self.assertEqual(
+            boot_test.kernel_command_line(CMDLINE),
+            # Every word of cmdline.txt, the serial console last...
+            "console=tty1 root=PARTUUID=2c066f07-02 rootfstype=ext4 fsck.repair=yes rootwait resize "
+            "console=ttyS0,115200 "
+            # ...and what the test adds.
+            "8250.nr_uarts=1 watchdog_disarm=0 systemd.watchdog_sec=off",
+        )
+
+    def test_a_cmdline_txt_without_a_root_or_a_serial_console_fails(self):
+        with self.assertRaisesRegex(Failure, "names no root file system"):
+            boot_test.kernel_command_line("console=serial0,115200 console=tty1 quiet\n")
+        with self.assertRaisesRegex(Failure, "has no console=serial0"):
+            boot_test.kernel_command_line("console=tty1 root=/dev/mmcblk0p2\n")
+
+    def test_the_initramfs_is_loaded_when_config_txt_says_so(self):
+        self.assertTrue(boot_test.uses_initramfs(CONFIG))
+        self.assertTrue(boot_test.uses_initramfs("auto_initramfs = 1\n"))
+        for config in ("", "#auto_initramfs=1\n", "auto_initramfs=0\n"):
+            self.assertFalse(boot_test.uses_initramfs(config), config)
+
+    def test_qemu_emulates_a_pi_3_and_exposes_only_ssh_to_this_machine(self):
+        command = boot_test.qemu_command(
+            "image.img", kernel="kernel8.img", device_tree="bcm2710-rpi-3-b.dtb", initramfs="initramfs8",
+            command_line="root=/dev/mmcblk0p2 rootwait", console="console.log", ssh_port=2222,
+        )
+        self.assertEqual(command[0], "qemu-system-aarch64")
+        self.assertEqual(command.count("-serial"), 2)
+        first = command.index("-serial")
+        # The second serial port is the console; the first is Bluetooth's.
+        self.assertEqual(command[first:first + 4], ["-serial", "null", "-serial", "file:console.log"])
+        del command[first:first + 2]
+        options = dict(zip(command[1::2], command[2::2]))
+        self.assertEqual(options["-machine"], "raspi3b")
+        self.assertEqual(options["-kernel"], "kernel8.img")
+        self.assertEqual(options["-dtb"], "bcm2710-rpi-3-b.dtb")
+        self.assertEqual(options["-append"], "root=/dev/mmcblk0p2 rootwait")
+        self.assertEqual(options["-drive"], "file=image.img,if=sd,format=raw")
+        self.assertEqual(options["-netdev"], "user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22")
+        self.assertEqual(options["-serial"], "file:console.log")
+        self.assertEqual(command[-2:], ["-initrd", "initramfs8"])
+        self.assertIn("-no-reboot", command)
+        # The runners have no KVM, and raspi3b could not use it.
+        self.assertNotIn("kvm", " ".join(command))
+
+    def test_qemu_gets_no_initramfs_when_the_image_uses_none(self):
+        command = boot_test.qemu_command(
+            "image.img", kernel="k", device_tree="d", initramfs=None, command_line="root=x", console="c", ssh_port=1,
+        )
+        self.assertNotIn("-initrd", command)
+
+    def test_waiting_ends_with_the_last_reason(self):
+        reasons = iter(["first", "second"] + ["last"] * 1000)
+
+        def probe():
+            raise NotYet(next(reasons))
+
+        with self.assertRaisesRegex(Failure, r"^the unit is not up within 0\.2 s: last$"):
+            boot_test.wait_until(probe, what="the unit is not up", timeout=0.2, poll=0.01)
+
+    def test_waiting_ends_at_once_with_any_other_failure(self):
+        def probe():
+            raise Failure("the connection is lost")
+
+        started = time.monotonic()
+        with self.assertRaisesRegex(Failure, "^the connection is lost$"):
+            boot_test.wait_until(probe, what="x", timeout=30, poll=0.01)
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_waiting_ends_at_once_when_what_it_needs_is_gone(self):
+        def gone():
+            raise Failure("QEMU ended")
+
+        started = time.monotonic()
+        with self.assertRaisesRegex(Failure, "^QEMU ended$"):
+            boot_test.wait_until(lambda: None, what="x", timeout=30, poll=0.01, alive=gone)
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_waiting_does_not_swallow_the_end_of_the_whole_test(self):
+        def probe():
+            raise boot_test.Stopped("out of time")
+
+        with self.assertRaises(boot_test.Stopped):
+            boot_test.wait_until(probe, what="x", timeout=5, poll=0.01)
+
+
+class FakeMachineCase(unittest.TestCase):
+    """An image to boot, with stand-ins for QEMU, the image tools and the guest."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.temp = Path(temp.name)
+        self.state = self.temp / "state"
+        self.work = self.temp / "work"
+        bin_directory = self.temp / "bin"
+        bin_directory.mkdir()
+        for tool in ("mtype", "mcopy", "debugfs", "qemu-system-aarch64", "ssh-keyscan", "ssh"):
+            (bin_directory / tool).symlink_to(FAKE_TOOLS)
+
+        raw = self.temp / "pi-forge-test.img"
+        raw.write_bytes(disk_image((0x0C, 2, 2), (0x83, 4, 2)))
+        subprocess.run(["xz", "-k", str(raw)], check=True)
+        self.image = raw.with_name(raw.name + ".xz")
+
+        self.scenario = {
+            "boot_files": {
+                "cmdline.txt": CMDLINE, "config.txt": CONFIG,
+                "kernel8.img": "kernel", "bcm2710-rpi-3-b.dtb": "device tree", "initramfs8": "initramfs",
+            },
+            "etc_ssh": [".", "..", "moduli", "ssh_config", "sshd_config", "sshd_config.d"],
+            "qemu": {"exit": None},
+            "keyscan": {"silent_calls": 2, "keys": [HOST_KEY]},
+            "guest": [],
+        }
+        self.environment = {
+            "PATH": f"{bin_directory}:{os.environ['PATH']}",
+            "FAKE_SCENARIO": str(self.temp / "scenario.json"),
+            "FAKE_STATE": str(self.state),
+        }
+        saved = {name: os.environ.get(name) for name in self.environment}
+        os.environ.update(self.environment)
+        self.addCleanup(lambda: [
+            os.environ.pop(name) if value is None else os.environ.__setitem__(name, value)
+            for name, value in saved.items()
+        ])
+
+    def write_scenario(self, guest, sudo):
+        """Start a boot afresh; `guest` answers come before those of a healthy guest."""
+        for directory in (self.state, self.work):
+            shutil.rmtree(directory, ignore_errors=True)
+            directory.mkdir()
+        self.scenario["guest"] = [*guest, *healthy_guest(sudo)]
+        (self.temp / "scenario.json").write_text(json.dumps(self.scenario), encoding="utf-8")
+
+    def assert_qemu_stopped(self):
+        pid_file = self.state / "qemu-pid"
+        if pid_file.exists():
+            with self.assertRaises(ProcessLookupError, msg="QEMU still runs after the test"):
+                os.kill(int(pid_file.read_text()), 0)
+
+
+@unittest.skipUnless(shutil.which("xz") and shutil.which("ssh-keygen"), "needs xz and ssh-keygen")
+class BootTest(FakeMachineCase):
+    """The whole test: every check and every time limit."""
+
+    def boot(self, variant="ao", sudo=True, guest=(), limits=QUICK):
+        """Run the test; return what it printed."""
+        self.write_scenario(guest, sudo)
+        options = boot_test.Options(image=self.image, variant=variant, passwordless_sudo=sudo, ao_revision=REVISION)
+        output = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(output):
+                boot_test.boot_test(options, limits, self.work)
+        finally:
+            self.assert_qemu_stopped()
+        return output.getvalue()
+
+    def assert_fails(self, message, **arguments):
+        with self.assertRaises(Failure) as raised:
+            self.boot(**arguments)
+        self.assertIn(message, str(raised.exception))
+        return str(raised.exception)
+
+    def ssh_calls(self):
+        return [json.loads(line) for line in (self.state / "ssh-calls").read_text().splitlines()]
+
+    # ------------------------------------------------------------ passes
+
+    def test_the_ao_image_passes(self):
+        output = self.boot("ao", sudo=True)
+        for line in (
+            "ok: the image has no SSH host keys",
+            "ok: wrote user-data and network-config as Raspberry Pi Imager does: user imager-test, "
+            "hostname imager-firstboot, passwordless sudo on",
+            "ok: SSH login as imager-test with the key",
+            "ok: cloud-init is done and reports no errors",
+            "ok: the boot finished, the system is running",
+            "ok: the hostname is imager-firstboot",
+            "ok: passwordless sudo is on, and `sudo -n` runs as root",
+            "ok: the first boot generated the SSH host keys that sshd presents (ssh-ed25519)",
+            "ok: ao.service is active and runs `/opt/ao-host/resources/daemon/ao daemon` as ao",
+            f"ok: the daemon is of AO_REVISION {REVISION}: 0.16.1 commit {REVISION[:12]} built",
+        ):
+            self.assertIn(line, output)
+        self.assertNotIn("emeet", output)
+
+    def test_the_emeet_image_passes_without_passwordless_sudo(self):
+        output = self.boot("emeet", sudo=False)
+        for line in (
+            "passwordless sudo off",
+            "ok: passwordless sudo is off: `sudo -n` wants a password, and the user is in the sudo group",
+            "ok: one emeet-pixyd runs, as pixy, in emeet-pixyd.service of the user manager of pixy",
+            "ok: it answers on http://127.0.0.1:8090/api/stream: 503, no camera device",
+        ):
+            self.assertIn(line, output)
+        self.assertNotIn("ao.service", output)
+
+    def test_the_image_boots_with_its_own_kernel_and_the_seed_of_this_boot(self):
+        self.boot()
+        qemu = json.loads((self.state / "qemu-arguments").read_text())
+
+        def option(name):
+            return qemu[qemu.index(name) + 1]
+
+        self.assertEqual(Path(option("-kernel")).read_text(), "kernel")
+        self.assertEqual(Path(option("-dtb")).read_text(), "device tree")
+        self.assertEqual(Path(option("-initrd")).read_text(), "initramfs")
+        self.assertEqual(option("-append"), boot_test.kernel_command_line(CMDLINE))
+        raw = self.work / "image.img"
+        self.assertEqual(option("-drive"), f"file={raw},if=sd,format=raw")
+        self.assertEqual(raw.stat().st_size, 4096)  # 3072 bytes, grown
+
+        public_key = (self.work / "login-key.pub").read_text().strip()
+        self.assertTrue(public_key.startswith("ssh-ed25519 "))
+        self.assertEqual((self.state / "written-user-data").read_text(), boot_test.user_data(public_key, True))
+        self.assertEqual((self.state / "written-network-config").read_text(), boot_test.NETWORK_CONFIG)
+
+    def test_every_ssh_call_is_bounded_and_checks_the_host_key(self):
+        self.boot()
+        calls = self.ssh_calls()
+        self.assertGreater(len(calls), 8)
+        for call in calls:
+            with self.subTest(command=call[-1]):
+                self.assertEqual(call[0], "-n")
+                self.assertEqual(call[-2], "imager-test@127.0.0.1")
+                self.assertEqual(call[call.index("-i") + 1], str(self.work / "login-key"))
+                for option in (
+                    "BatchMode=yes", "IdentitiesOnly=yes", "StrictHostKeyChecking=yes",
+                    f"UserKnownHostsFile={self.work / 'known_hosts'}",
+                    "ConnectTimeout=30", "ServerAliveInterval=15", "ServerAliveCountMax=4",
+                ):
+                    self.assertIn(option, call)
+                # ssh says why it gave up.
+                self.assertNotIn("LogLevel", " ".join(call))
+        self.assertEqual((self.work / "known_hosts").read_text(), f"[127.0.0.1]:2222 {' '.join(HOST_KEY)}\n")
+
+    # --------------------------------------------------------- the boot
+
+    def test_an_image_with_host_keys_fails_before_it_boots(self):
+        self.scenario["etc_ssh"] += ["ssh_host_ed25519_key", "ssh_host_ed25519_key.pub"]
+        self.assert_fails("the image ships SSH host keys: ['ssh_host_ed25519_key', 'ssh_host_ed25519_key.pub']")
+        self.assertFalse((self.state / "qemu-arguments").exists())
+
+    def test_an_unreadable_etc_ssh_fails(self):
+        self.scenario["etc_ssh"] = []
+        self.assert_fails("cannot read /etc/ssh of the image")
+
+    def test_an_image_without_a_kernel_fails(self):
+        del self.scenario["boot_files"]["kernel8.img"]
+        self.assert_fails("copying kernel8.img from the boot partition failed with exit code 1")
+
+    def test_a_boot_that_hangs_fails_within_the_limit(self):
+        self.scenario["keyscan"]["silent_calls"] = 10**6
+        started = time.monotonic()
+        self.assert_fails("sshd did not answer within 1 s")
+        self.assertLess(time.monotonic() - started, 10)
+
+    def test_a_guest_that_powers_off_fails_at_once(self):
+        self.scenario["qemu"] = {"exit": 1}
+        self.scenario["keyscan"]["silent_calls"] = 10**6
+        message = self.assert_fails("QEMU ended with exit code 1 while the guest was needed", limits=boot_test.Limits(poll=0.05))
+        self.assertIn("the fake machine gives up", message)
+
+    def test_qemu_that_ignores_sigterm_is_killed(self):
+        self.scenario["qemu"] = {"exit": None, "ignore_sigterm": True}
+        self.boot()  # asserts that QEMU is gone
+
+    def test_a_missing_qemu_fails(self):
+        (self.temp / "bin/qemu-system-aarch64").unlink()
+        os.environ["PATH"] = f"{self.temp / 'bin'}:/usr/bin:/bin"
+        if shutil.which("qemu-system-aarch64"):
+            self.skipTest("QEMU is installed")
+        self.assert_fails("not installed: qemu-system-aarch64")
+        self.assertEqual(list(self.work.iterdir()), [], "the image was decompressed first")
+
+    # -------------------------------------------------------- the checks
+
+    def test_a_login_the_guest_refuses_fails(self):
+        # What a user-data without the SSH key leads to.
+        refused = answer(r"^id -un$", code=255, stderr="imager-test@127.0.0.1: Permission denied (publickey).\n")
+        started = time.monotonic()
+        self.assert_fails(
+            "the SSH login as imager-test with the key failed with exit code 255: "
+            "imager-test@127.0.0.1: Permission denied (publickey).",
+            guest=[refused], limits=boot_test.Limits(poll=0.05),
+        )
+        # At once: a refused key is not waited for.
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual([call[-1] for call in self.ssh_calls()], ["id -un"])
+
+    def test_a_guest_too_busy_for_the_first_login_is_waited_for(self):
+        self.scenario["guest_once"] = [
+            answer(r"^id -un$", code=255, stderr="Timeout, server 127.0.0.1 not responding.\n"),
+        ]
+        output = self.boot()
+        self.assertIn("ok: SSH login as imager-test with the key", output)
+        self.assertEqual([call[-1] for call in self.ssh_calls()][:2], ["id -un", "id -un"])
+
+    def test_a_guest_that_never_completes_the_login_fails_within_the_limit(self):
+        silent = answer(r"^id -un$", code=255, stderr="Timeout, server 127.0.0.1 not responding.\n")
+        self.assert_fails(
+            "no SSH login as imager-test within 0.5 s: ssh exited with 255: Timeout, server 127.0.0.1 not responding.",
+            guest=[silent],
+        )
+
+    def test_a_login_as_another_user_fails(self):
+        self.assert_fails("logged in as 'pi', not as imager-test", guest=[answer(r"^id -un$", "pi\n")])
+
+    def test_an_ssh_command_that_hangs_fails_within_the_limit(self):
+        started = time.monotonic()
+        self.assert_fails("`hostname` in the guest did not finish within 1 s", guest=[answer(r"^hostname$", seconds=30)])
+        self.assertLess(time.monotonic() - started, 10)
+
+    def test_a_lost_connection_fails(self):
+        lost = answer(r"^cat /etc/hostname$", code=255, stderr="Connection to 127.0.0.1 timed out\n")
+        self.assert_fails("no SSH connection for `cat /etc/hostname`: Connection to 127.0.0.1 timed out", guest=[lost])
+
+    def test_cloud_init_errors_fail(self):
+        for code, status in (
+            (1, "status: error\nerrors:\n- apt failed\n"),
+            (2, "status: done\nerrors:\n- apt failed\n"),
+            (0, "status: running\nerrors: []\n"),
+            (1, "status: done\nerrors: []\n"),
+        ):
+            with self.subTest(code=code, status=status):
+                self.assert_fails(
+                    "cloud-init did not finish the first boot without errors: " + status.strip(),
+                    guest=[answer(r"cloud-init status", status, code=code)],
+                )
+
+    def test_cloud_init_warnings_pass_and_are_shown(self):
+        # What Raspberry Pi OS itself causes: its cloud.cfg names a module it does not ship.
+        warned = answer(
+            r"cloud-init status", code=2,
+            stdout="...status: done\nextended_status: degraded done\nerrors: []\nrecoverable_errors:\n"
+                   "WARNING:\n\t- Could not find module named cc_netplan_nm_patch\n",
+        )
+        output = self.boot(guest=[warned])
+        self.assertIn(
+            "ok: cloud-init is done and reports no errors\nrecoverable_errors:\nWARNING:\n"
+            "\t- Could not find module named cc_netplan_nm_patch\nok: the boot finished",
+            output,
+        )
+
+    def test_cloud_init_that_never_finishes_fails(self):
+        self.assert_fails("cloud-init did not finish the first boot", guest=[answer(r"cloud-init status", "....", code=124)])
+
+    def test_a_boot_that_never_finishes_fails(self):
+        self.assert_fails(
+            "the boot did not finish within 1 s: the system is starting",
+            guest=[answer(r"is-system-running", "starting\n", code=124)],
+        )
+
+    def test_a_degraded_system_passes_and_lists_the_failed_units(self):
+        output = self.boot(guest=[
+            answer(r"is-system-running", "degraded\n", code=1),
+            answer(r"^systemctl --failed", "hciuart.service loaded failed failed Configure Bluetooth Modems\n"),
+        ])
+        self.assertIn("ok: the boot finished, the system is degraded\nhciuart.service loaded failed", output)
+
+    def test_another_hostname_fails(self):
+        self.assert_fails(
+            "`hostname` says 'raspberrypi', the user-data sets imager-firstboot",
+            guest=[answer(r"^hostname$", "raspberrypi\n")],
+        )
+        self.assert_fails(
+            "`cat /etc/hostname` says 'raspberrypi'", guest=[answer(r"^cat /etc/hostname$", "raspberrypi\n")],
+        )
+
+    def test_sudo_that_wants_a_password_fails_when_passwordless_sudo_is_on(self):
+        wants = answer(r"^sudo -n true$", code=1, stderr="sudo: a password is required\n")
+        self.assert_fails(
+            "passwordless sudo is on, but `sudo -n true` failed: sudo: a password is required", sudo=True, guest=[wants],
+        )
+
+    def test_sudo_without_a_password_fails_when_passwordless_sudo_is_off(self):
+        self.assert_fails(
+            "passwordless sudo is off, but `sudo -n true` worked without a password",
+            sudo=False, guest=[answer(r"^sudo -n true$")],
+        )
+
+    def test_sudo_that_fails_for_another_reason_fails(self):
+        self.assert_fails(
+            "`sudo -n true` did not fail for want of a password: bash: sudo: command not found",
+            sudo=False, guest=[answer(r"^sudo -n true$", code=127, stderr="bash: sudo: command not found\n")],
+        )
+        self.assert_fails(
+            "imager-test is not in the sudo group", sudo=False, guest=[answer(r"^id -nG$", "imager-test adm\n")],
+        )
+
+    def test_a_host_key_that_is_not_in_etc_ssh_fails(self):
+        self.assert_fails(
+            "sshd presents host keys that are not in /etc/ssh: [('ssh-ed25519', 'AAAAC3NzaC1lZDI1NTE5AAAAIHostKeyOfTheFirstBoot')]",
+            guest=[answer(r"^cat /etc/ssh/ssh_host_", "ssh-ed25519 AAAAOther root@host\n")],
+        )
+
+    def test_an_ao_service_that_is_not_running_fails(self):
+        status = answer(r"^systemctl status ao\.service", "ao.service - NNTin AO host\n   Loaded: loaded (disabled)\n", code=3)
+        for properties in (
+            "ActiveState=inactive\nSubState=dead\nMainPID=0\nNRestarts=0\n",
+            "ActiveState=activating\nSubState=auto-restart\nMainPID=0\nNRestarts=3\n",
+            "ActiveState=active\nSubState=running\nMainPID=612\nNRestarts=1\n",
+        ):
+            with self.subTest(properties=properties):
+                message = self.assert_fails(
+                    "ao.service is not active and running without a restart",
+                    guest=[answer(r"^systemctl show ao\.service ", properties), status],
+                )
+                self.assertIn("Loaded: loaded (disabled)", message)
+
+    def test_an_ao_service_that_runs_something_else_fails(self):
+        self.assert_fails(
+            "ao.service runs ['root', '/usr/local/bin/ao daemon'], not `/opt/ao-host/resources/daemon/ao daemon` as ao",
+            guest=[answer(r"^ps -o user= -o args= -p 612$", "root     /usr/local/bin/ao daemon\n")],
+        )
+
+    def test_an_ao_daemon_of_another_revision_fails(self):
+        other = "0" * 40
+        self.assert_fails(
+            f"/opt/ao-host/REVISION is {other}, AO_REVISION is {REVISION}",
+            guest=[answer(r"^cat /opt/ao-host/REVISION$", other + "\n")],
+        )
+        for version in ("0.16.1 commit 000000000000 built 2026-12-23\n", "0.16.1\n"):
+            with self.subTest(version=version):
+                self.assert_fails(
+                    f"the daemon is not of AO_REVISION {REVISION}", guest=[answer(r"daemon/ao version$", version)],
+                )
+
+    def test_emeet_pixyd_that_does_not_start_fails_within_the_limit(self):
+        started = time.monotonic()
+        self.assert_fails(
+            "emeet-pixyd did not start within 0.5 s: expected one emeet-pixyd process, of pixy, found: []",
+            variant="emeet", guest=[answer(r"^ps -C emeet-pixyd ", code=1)],
+        )
+        self.assertLess(time.monotonic() - started, 10)
+
+    def test_emeet_pixyd_of_a_login_user_fails(self):
+        self.assert_fails(
+            "expected one emeet-pixyd process, of pixy, found: [['pixy', '740'], ['imager-test', '901']]",
+            variant="emeet", guest=[answer(r"^ps -C emeet-pixyd ", "pixy 740\nimager-test 901\n")],
+        )
+
+    def test_emeet_pixyd_outside_the_user_manager_of_pixy_fails(self):
+        self.assert_fails(
+            "emeet-pixyd did not start within 0.5 s: emeet-pixyd runs in 0::/system.slice/emeet-pixyd.service, "
+            "not in 0::/user.slice/user-999.slice/user@999.service",
+            variant="emeet", guest=[answer(r"^cat /proc/740/cgroup$", "0::/system.slice/emeet-pixyd.service\n")],
+        )
+
+    def test_emeet_pixyd_that_does_not_answer_fails(self):
+        refused = answer(r"^python3 -c ", code=1, stderr="urllib.error.URLError: <urlopen error [Errno 111] Connection refused>\n")
+        self.assert_fails("Connection refused", variant="emeet", guest=[refused])
+        self.assert_fails(
+            "does not answer 503 and `no camera device`: '200\\nok'",
+            variant="emeet", guest=[answer(r"^python3 -c ", "200\nok\n")],
+        )
+
+
+@unittest.skipUnless(shutil.which("xz") and shutil.which("ssh-keygen"), "needs xz and ssh-keygen")
+class CommandLineTest(FakeMachineCase):
+    """The script as the verify action runs it."""
+
+    def run_script(self, *arguments, sudo="on", guest=(), github=False):
+        self.scenario["keyscan"]["silent_calls"] = 0
+        self.write_scenario(guest, sudo == "on")
+        environment = {**os.environ, "TMPDIR": str(self.work)}
+        for name in ("GITHUB_ACTIONS", "GITHUB_STEP_SUMMARY"):
+            environment.pop(name, None)
+        if github:
+            environment.update(GITHUB_ACTIONS="true", GITHUB_STEP_SUMMARY=str(self.temp / "summary.md"))
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), str(self.image), *arguments, "--passwordless-sudo", sudo],
+            capture_output=True, text=True, env=environment, timeout=60,
+        )
+        self.assert_qemu_stopped()
+        self.assertEqual(list(self.work.iterdir()), [], "the work directory is left behind")
+        return result
+
+    def test_a_passing_test_reports_how_long_each_phase_took(self):
+        result = self.run_script("ao", github=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, "")
+        self.assertRegex(
+            result.stdout,
+            r"\nBoot test of pi-forge-test\.img\.xz, passwordless sudo on: passed in \d+ s "
+            r"\(prepare \d+ s, boot \d+ s, checks \d+ s\)\n"
+            r"This was an emulated boot: it shows nothing about real hardware\.\n$",
+        )
+        self.assertIn("::group::Serial console of the guest\n", result.stdout)
+        self.assertRegex(
+            (self.temp / "summary.md").read_text(),
+            r"^- Boot test of pi-forge-test\.img\.xz, passwordless sudo on: passed in \d+ s \(.*\)\n$",
+        )
+
+    def test_a_failing_test_says_why_and_exits_with_1(self):
+        result = self.run_script("emeet", sudo="off", guest=[answer(r"^sudo -n true$")], github=True)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, "FAIL: passwordless sudo is off, but `sudo -n true` worked without a password\n")
+        self.assertIn(
+            "::error title=Boot test of pi-forge-test.img.xz, passwordless sudo off::"
+            "passwordless sudo is off, but `sudo -n true` worked without a password\n",
+            result.stdout,
+        )
+        self.assertRegex(
+            (self.temp / "summary.md").read_text(),
+            r"^- Boot test of pi-forge-test\.img\.xz, passwordless sudo off: \*\*failed\*\* after \d+ s\n$",
+        )
+
+    def test_the_whole_test_has_a_time_limit(self):
+        # A command that hangs longer than the limit of the whole test.
+        started = time.monotonic()
+        result = self.run_script("emeet", "--timeout", "2", guest=[answer(r"^id -un$", seconds=30)])
+        self.assertLess(time.monotonic() - started, 20)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, "FAIL: the boot test did not finish within its time limit\n")
+
+    def test_the_daemon_must_be_of_the_pinned_commit(self):
+        result = self.run_script("ao", guest=[answer(r"daemon/ao version$", "0.16.1 commit 000000000000 built\n")])
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(f"FAIL: the daemon is not of AO_REVISION {REVISION}", result.stderr)
+
+    def test_the_arguments_are_checked(self):
+        for arguments in (["base"], ["ao", "--passwordless-sudo", "maybe"]):
+            with self.subTest(arguments=arguments):
+                self.assertEqual(self.run_script(*arguments).returncode, 2)
+
+    def test_a_missing_image_fails(self):
+        self.image.unlink()
+        result = self.run_script("emeet")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("FAIL: cannot decompress", result.stderr)
+
+
+class VerifyActionTest(unittest.TestCase):
+    """os/raspios/actions/verify: the checks of the image, then the boots."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.steps = steps(action("raspios", "verify"))
+
+    def test_the_image_boots_once_for_each_sudo_choice_after_its_contents_are_checked(self):
+        self.assertEqual(
+            [step.name for step in self.steps],
+            [
+                "Verify the image",
+                "Install QEMU and mtools",
+                "Boot the image with passwordless sudo",
+                "Boot the image without passwordless sudo",
+            ],
+        )
+        for step, choice in zip(self.steps[2:], ("on", "off")):
+            self.assertEqual(
+                step.script, f'python3 os/raspios/boot-test.py "$IMAGE" "$VARIANT" --passwordless-sudo {choice}\n'
+            )
+
+    def test_the_boots_need_no_root(self):
+        install = self.steps[1].script
+        self.assertIn("sudo apt-get install -y -q --no-install-recommends qemu-system-arm mtools\n", install)
+        for step in self.steps[2:]:
+            self.assertNotIn("sudo ", step.script.replace("--passwordless-sudo", ""))
+
+    def test_both_boots_fit_the_time_limit_of_the_job(self):
+        # Each boot ends within its own limit, so the job's is never what ends it.
+        (minutes,) = re.findall(r"timeout-minutes: (\d+)", job_block(BUILD_OS, "verify"))
+        self.assertLess(2 * boot_test.Limits.total / 60 + 5, int(minutes))
+
+    def test_no_step_may_take_longer_than_the_whole_test(self):
+        limits = boot_test.Limits()
+        for name in ("tool", "decompress", "boot", "command", "login", "first_boot", "service"):
+            self.assertLess(getattr(limits, name), limits.total, name)
+
+
+if __name__ == "__main__":
+    unittest.main()
