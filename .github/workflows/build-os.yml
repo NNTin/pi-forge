@@ -119,7 +119,12 @@ jobs:
     name: Verify
     needs: [check, build]
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 60
+    # A Raspberry Pi OS image boots twice in QEMU, and each boot test ends
+    # itself after 40 minutes at most (Limits.total of os/raspios/boot-test.py,
+    # which covers a discarded boot and the one after it). The 10 minutes
+    # beyond that are for the checkout, the download and the other checks, so
+    # that it is the boot test that ends a slow run, with its report.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.check.outputs.matrix) }}

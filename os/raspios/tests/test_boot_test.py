@@ -823,6 +823,10 @@ class VerifyActionTest(unittest.TestCase):
         (minutes,) = re.findall(r"timeout-minutes: (\d+)", job_block(BUILD_OS, "verify"))
         self.assertLess(2 * boot_test.Limits.total / 60 + 5, int(minutes))
 
+    def test_a_discarded_boot_and_the_one_after_it_fit_the_whole_test(self):
+        limits = boot_test.Limits()
+        self.assertLess(2 * limits.boot, limits.total)
+
     def test_no_step_may_take_longer_than_the_whole_test(self):
         limits = boot_test.Limits()
         for name in ("tool", "decompress", "boot", "command", "login", "first_boot", "service"):

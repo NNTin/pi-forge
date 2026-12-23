@@ -200,8 +200,8 @@ checks, as the login user:
   account's user manager, and answers on `127.0.0.1:8090`. No camera is
   attached, so this shows that the service started, not that a camera works.
 
-Every step has a time limit, and so has each boot as a whole (25 minutes): a
-boot that hangs fails the job
+Every step has a time limit, and so has each boot test as a whole (40
+minutes): a boot that hangs fails the job
 ([pi-forge#31](https://github.com/NNTin/pi-forge/issues/31)). The job log has
 the serial console of the guest, and the run summary how long each boot took.
 
@@ -209,16 +209,15 @@ the serial console of the guest, and the run summary how long each boot took.
 `ubuntu-24.04-arm` runners have no KVM, so QEMU emulates the processor, and one
 boot with its checks takes 6 to 12 minutes, depending on the runner. The
 machine is QEMU's `raspi3b`, a Raspberry Pi 3 Model B. QEMU emulates no
-Raspberry Pi firmware, so the script does the firmware's part: it reads `kernel8.img`, `bcm2710-rpi-3-b.dtb`, `initramfs8`
-and `cmdline.txt` from the boot partition and passes them to QEMU. The kernel,
+Raspberry Pi firmware, so the script does the firmware's part: it reads
+`kernel8.img`, `bcm2710-rpi-3-b.dtb`, `initramfs8` and `cmdline.txt` from the boot partition and passes them to QEMU. The kernel,
 its modules, the initramfs and everything after it are those of the image. To
 `cmdline.txt` the script adds the serial console of a Pi 3 (`ttyS0`, as
 `enable_uart=1` gives it), which is the test's log, and two switches that keep
 the initramfs and systemd from starting the watchdog: QEMU has no watchdog
 timer and resets the machine when one is started.
 
-In about one of eight emulated boots, `systemd-logind` never connects to the
-system bus: every login then waits 25 seconds, and the `pixy` user manager
+In 3 of 16 emulated boots, `systemd-logind` never connected to the system bus: every login then waits 25 seconds, and the `pixy` user manager
 fails, emeet-pixyd with it. Restarting logind in such a guest repairs both, so
 the files of the image are not the cause; why logind and dbus-daemon miss each
 other is not known, and neither is whether it can happen on a Pi. The script

@@ -94,7 +94,11 @@ class Stopped(Exception):
 class Limits:
     """The time limits, in seconds."""
 
-    total: float = 25 * 60       # the whole test
+    # The whole test, a discarded boot and the one after it included. The
+    # slowest boots measured take 564 s until sshd answers, and two of them
+    # with their checks about 22 minutes; two boots that each take all of
+    # `boot` fit as well.
+    total: float = 40 * 60
     tool: float = 60             # one call of mtools, debugfs or ssh-keygen
     decompress: float = 5 * 60   # xz
     boot: float = 18 * 60        # from the start of QEMU until sshd answers
@@ -516,9 +520,8 @@ def check_login(guest):
 def require_logind(guest):
     """systemd-logind must be on the system bus, or the boot is of no use.
 
-    In about one of eight emulated boots it never gets there: it takes most
-    of a minute to start, is `active` after that, and has no connection to
-    the bus. Every login then waits 25 s for it, and the user manager of a
+    In 3 of 16 emulated boots it never got there: it takes most of a minute
+    to start, is `active` after that, and has no connection to the bus. Every login then waits 25 s for it, and the user manager of a
     lingering account fails, emeet-pixyd with it. Restarting logind in such
     a guest repairs both, so the files of the image are not the cause; why
     logind and dbus-daemon miss each other is not known, and neither is
