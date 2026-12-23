@@ -1,5 +1,7 @@
 name: Verify a Raspberry Pi OS image
-description: Check a built Raspberry Pi OS image before it is published.
+description: >-
+  Check a built Raspberry Pi OS image before it is published: its contents,
+  and its first boot in QEMU with the settings Raspberry Pi Imager writes.
 
 inputs:
   image:
@@ -21,3 +23,28 @@ runs:
         IMAGE: ${{ inputs.image }}
         VARIANT: ${{ inputs.variant }}
       run: sudo bash os/raspios/verify-image.sh "$IMAGE" "$VARIANT"
+
+    # The boot test: os/raspios/boot-test.py. The runners have no KVM, so
+    # QEMU emulates the processor; nothing here needs root.
+    - name: Install QEMU and mtools
+      shell: bash
+      run: |
+        set -euo pipefail
+        sudo apt-get update -q
+        sudo apt-get install -y -q --no-install-recommends qemu-system-arm mtools
+        qemu-system-aarch64 --version
+
+    # One first boot for each choice of "Enable passwordless sudo".
+    - name: Boot the image with passwordless sudo
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        VARIANT: ${{ inputs.variant }}
+      run: python3 os/raspios/boot-test.py "$IMAGE" "$VARIANT" --passwordless-sudo on
+
+    - name: Boot the image without passwordless sudo
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        VARIANT: ${{ inputs.variant }}
+      run: python3 os/raspios/boot-test.py "$IMAGE" "$VARIANT" --passwordless-sudo off
