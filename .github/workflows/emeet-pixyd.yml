@@ -168,7 +168,7 @@ jobs:
             if ! kill -0 "$pid" 2>/dev/null; then
               break
             fi
-            if curl -fsS -o "$OPENAPI" "http://$addr/openapi.json"; then
+            if curl -fsS --max-time 5 -o "$OPENAPI" "http://$addr/openapi.json"; then
               served=true
               break
             fi

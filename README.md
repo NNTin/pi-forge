@@ -278,7 +278,7 @@ kept for 14 days, with:
 
 Before the upload, each job smoke-tests the binary: `emeet-pixyd --version` must
 print the version, and the daemon, started on a runner without a camera, must
-serve `/openapi.json` on loopback within 30 seconds, with that version and at
+serve `/openapi.json` on loopback within about 30 seconds, with that version and at
 least one path. The daemon serves its API while it looks for a camera. Nothing
 else of the daemon is tested, and nothing with a camera.
 
