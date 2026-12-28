@@ -21,8 +21,35 @@ let
 
   firmware = "/boot/firmware";
   lanPorts = config.services.pi-forge.lanOnlyPorts;
+  frigateOnly = config.services.pi-forge.frigateOnlyPorts;
+  portSet = ports: "{ ${lib.concatMapStringsSep ", " toString ports} }";
+  lanTool = lib.escapeShellArgs (
+    [ "${tools}/bin/pi-forge-lan" ]
+    ++ lib.optionals (frigateOnly.ports != [ ]) [
+      "--frigate-file"
+      frigateOnly.file
+    ]
+  );
 in
 {
+  options.services.pi-forge.frigateOnlyPorts = {
+    ports = lib.mkOption {
+      type = lib.types.listOf lib.types.port;
+      default = [ ];
+      description = ''
+        LAN-only ports that are further limited to Frigate's node when `file`
+        names it (PI_FORGE_FRIGATE_NODE=, addresses or CIDRs separated by
+        spaces or commas). Without that setting they are LAN-only like the
+        others.
+      '';
+    };
+    file = lib.mkOption {
+      type = lib.types.str;
+      default = "";
+      description = "Device-local KEY=VALUE file that may set PI_FORGE_FRIGATE_NODE.";
+    };
+  };
+
   options.services.pi-forge.lanOnlyPorts = lib.mkOption {
     type = lib.types.listOf lib.types.port;
     default = [ ];
@@ -201,11 +228,19 @@ in
       content = ''
         set lan4 { type ipv4_addr; flags interval; auto-merge; }
         set lan6 { type ipv6_addr; flags interval; auto-merge; }
+        ${lib.optionalString (frigateOnly.ports != [ ]) ''
+          set frigate4 { type ipv4_addr; flags interval; auto-merge; }
+          set frigate6 { type ipv6_addr; flags interval; auto-merge; }
+        ''}
         chain input {
           type filter hook input priority filter - 10; policy accept;
           iifname "lo" accept
-          tcp dport { ${lib.concatMapStringsSep ", " toString lanPorts} } meta nfproto ipv4 ip saddr != @lan4 drop
-          tcp dport { ${lib.concatMapStringsSep ", " toString lanPorts} } meta nfproto ipv6 ip6 saddr != @lan6 drop
+          tcp dport ${portSet lanPorts} meta nfproto ipv4 ip saddr != @lan4 drop
+          tcp dport ${portSet lanPorts} meta nfproto ipv6 ip6 saddr != @lan6 drop
+          ${lib.optionalString (frigateOnly.ports != [ ]) ''
+            tcp dport ${portSet frigateOnly.ports} meta nfproto ipv4 ip saddr != @frigate4 drop
+            tcp dport ${portSet frigateOnly.ports} meta nfproto ipv6 ip6 saddr != @frigate6 drop
+          ''}
         }
       '';
     };
@@ -229,8 +264,8 @@ in
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;
-        ExecStart = "${tools}/bin/pi-forge-lan";
-        ExecReload = "${tools}/bin/pi-forge-lan";
+        ExecStart = lanTool;
+        ExecReload = lanTool;
       };
     };
     networking.networkmanager.dispatcherScripts = [
@@ -244,7 +279,7 @@ in
                   pkgs.iproute2
                   pkgs.nftables
                 ]
-              }:$PATH ${tools}/bin/pi-forge-lan || true ;;
+              }:$PATH ${lanTool} || true ;;
           esac
         '';
       }
