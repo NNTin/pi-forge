@@ -357,6 +357,9 @@ runs emeet-pixyd, also after another user logs in.
 of the EMEET images, and `checks.x86_64-linux.emeet-onvif-bridge-vm` starts the
 bridge and go2rtc next to emeet-pixyd in a VM without a camera: the device
 creates its password, and ONVIF snapshots ask for it.
+`checks.x86_64-linux.emeet-onvif-bridge-upstream-vm` runs the bridge's own VM
+test (snapshots, RTSP and privacy mode with its fake emeet-pixyd) with the
+images' nixpkgs and go2rtc, which the bridge is built with.
 `checks.x86_64-linux.ao-service` evaluates the AO service and firewall of the
 AO images, and `checks.x86_64-linux.ao-service-vm` starts that service in a VM
 with a stand-in for the ARM64 daemon. The image workflow also checks the

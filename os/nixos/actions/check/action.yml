@@ -59,6 +59,11 @@ runs:
       working-directory: os/nixos
       run: nix build --print-build-logs --no-link .#checks.x86_64-linux.emeet-onvif-bridge-vm
 
+    - name: Run the ONVIF bridge's own VM test with the images' nixpkgs
+      shell: bash
+      working-directory: os/nixos
+      run: nix build --print-build-logs --no-link .#checks.x86_64-linux.emeet-onvif-bridge-upstream-vm
+
     - name: Check in a NixOS VM that the AO service starts
       shell: bash
       working-directory: os/nixos
