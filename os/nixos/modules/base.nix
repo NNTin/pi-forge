@@ -214,7 +214,14 @@ in
       after = [ "nftables.service" ];
       wants = [ "nftables.service" ];
       wantedBy = [ "multi-user.target" ];
-      unitConfig.RequiresMountsFor = firmware;
+      # Starting, restarting or reloading nftables (as nixos-rebuild switch
+      # does) recreates the table with empty sets, which would drop SSH from
+      # the LAN. Follow nftables: restart with it and refill on its reloads.
+      partOf = [ "nftables.service" ];
+      unitConfig = {
+        RequiresMountsFor = firmware;
+        ReloadPropagatedFrom = "nftables.service";
+      };
       path = [
         pkgs.iproute2
         pkgs.nftables
@@ -223,6 +230,7 @@ in
         Type = "oneshot";
         RemainAfterExit = true;
         ExecStart = "${tools}/bin/pi-forge-lan";
+        ExecReload = "${tools}/bin/pi-forge-lan";
       };
     };
     networking.networkmanager.dispatcherScripts = [
