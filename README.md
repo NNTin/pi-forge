@@ -255,6 +255,60 @@ To start one by hand, run the workflow with **nightly** ticked. Only a run on
 the default branch publishes; on any other branch it builds every image and
 publishes nothing, which tests the build.
 
+### Building emeet-pixyd
+
+The **Build emeet-pixyd** workflow (`.github/workflows/emeet-pixyd.yml`,
+[emeet-onvif-bridge#16](https://github.com/NNTin/emeet-onvif-bridge/issues/16))
+builds emeet-pixyd natively from one commit of a repository, on
+`ubuntu-24.04-arm` for linux/arm64 and on `ubuntu-24.04` for linux/amd64. The
+images do not use it: they install the pinned release (`shared/pins.json`) or
+its flake. It is for other repositories' CI, which needs a daemon built from a
+branch or a fork.
+
+Inputs: `repository` (default `LarsArtmann/emeet-pixyd`; a fork such as
+`NNTin/emeet-pixyd` works too) and `ref` (a branch, tag or commit; empty for the
+repository's default branch). It builds like the upstream release: a static
+binary (`CGO_ENABLED=0`) with `-trimpath`, `-s -w` and the version from
+`git describe --tags` in `main.buildVersion`. Each runner uploads the artifact
+`emeet-pixyd-linux-ARCH-SHA` (ARCH `arm64` or `amd64`, SHA the full commit),
+kept for 14 days, with:
+
+- `emeet-pixyd`, the binary;
+- `openapi.json`, the API description that this binary served.
+
+Before the upload, each job smoke-tests the binary: `emeet-pixyd --version` must
+print the version, and the daemon, started on a runner without a camera, must
+serve `/openapi.json` on loopback within 30 seconds, with that version and at
+least one path. The daemon serves its API while it looks for a camera. Nothing
+else of the daemon is tested, and nothing with a camera.
+
+A pull request that changes the workflow runs it with the defaults. Start it by
+hand under **Actions → Build emeet-pixyd → Run workflow** (once it is on the
+default branch), or call it from another repository:
+
+```yaml
+jobs:
+  emeet-pixyd:
+    uses: NNTin/pi-forge/.github/workflows/emeet-pixyd.yml@main
+    with:
+      repository: NNTin/emeet-pixyd   # optional
+      ref: my-branch                  # optional
+  test:
+    needs: emeet-pixyd
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.emeet-pixyd.outputs.artifact-arm64 }}
+          path: emeet-pixyd
+      # Artifacts do not keep the executable bit.
+      - run: chmod +x emeet-pixyd/emeet-pixyd && emeet-pixyd/emeet-pixyd --version
+```
+
+The called workflow needs no secrets and only `contents: read`. Its outputs are
+`sha`, `version`, `artifact-arm64` and `artifact-amd64`. Pin `@main` to a commit
+of pi-forge for a reproducible call.
+
 ## AO usage
 
 This applies to pi-forge AO and pi-forge NixOS AO. The AO service runs as the unprivileged `ao` system account with its data in

@@ -1,0 +1,198 @@
+name: Build emeet-pixyd
+
+# Builds emeet-pixyd natively for linux/arm64 (ubuntu-24.04-arm) and
+# linux/amd64 (ubuntu-24.04) from one commit of a repository, smoke-tests each
+# binary and uploads it as the artifact emeet-pixyd-linux-ARCH-SHA:
+#
+#   emeet-pixyd    the static binary (CGO_ENABLED=0), built like the upstream
+#                  release (.goreleaser.yaml): -trimpath, -s -w and
+#                  -X main.buildVersion=VERSION;
+#   openapi.json   the API description that this binary served.
+#
+# The smoke test runs `emeet-pixyd --version`, then starts the daemon on a
+# runner without a camera and fetches /openapi.json from it. The daemon serves
+# its API while it looks for a camera, so the test fails if it does not.
+#
+# Other repositories call it with workflow_call (see README.md, "Building
+# emeet-pixyd"). It runs in the caller's context, so it checks out nothing of
+# pi-forge and uses no local action. A pull request that changes this file runs
+# it with the defaults.
+on:
+  workflow_call:
+    inputs:
+      repository:
+        description: The emeet-pixyd repository, as OWNER/NAME.
+        type: string
+        default: LarsArtmann/emeet-pixyd
+      ref:
+        description: The branch, tag or commit to build. Empty for the default branch.
+        type: string
+        default: ''
+    outputs:
+      sha:
+        description: The commit that was built.
+        value: ${{ jobs.resolve.outputs.sha }}
+      version:
+        description: The version the binaries report, from git describe.
+        value: ${{ jobs.resolve.outputs.version }}
+      artifact-arm64:
+        description: The name of the linux/arm64 artifact.
+        value: emeet-pixyd-linux-arm64-${{ jobs.resolve.outputs.sha }}
+      artifact-amd64:
+        description: The name of the linux/amd64 artifact.
+        value: emeet-pixyd-linux-amd64-${{ jobs.resolve.outputs.sha }}
+  workflow_dispatch:
+    inputs:
+      repository:
+        description: The emeet-pixyd repository, as OWNER/NAME.
+        type: string
+        default: LarsArtmann/emeet-pixyd
+      ref:
+        description: The branch, tag or commit to build. Empty for the default branch.
+        type: string
+        default: ''
+  pull_request:
+    paths:
+      - .github/workflows/emeet-pixyd.yml
+
+permissions:
+  contents: read
+
+jobs:
+  # One commit for both builds, even if the branch moves meanwhile.
+  resolve:
+    name: Resolve the commit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      repository: ${{ steps.resolve.outputs.repository }}
+      sha: ${{ steps.resolve.outputs.sha }}
+      version: ${{ steps.resolve.outputs.version }}
+    steps:
+      # A pull request run has no inputs: the defaults above apply.
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.repository || 'LarsArtmann/emeet-pixyd' }}
+          ref: ${{ inputs.ref }}
+          path: src
+          # The tags, for git describe.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Read the commit and version
+        id: resolve
+        working-directory: src
+        env:
+          REPOSITORY: ${{ inputs.repository || 'LarsArtmann/emeet-pixyd' }}
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse HEAD)
+          # As the upstream release names its tags (v0.7.0); a commit after a
+          # tag reads v0.7.0-3-g1234567, one without any tag its short SHA.
+          version=$(git describe --tags --always)
+          {
+            echo "repository=$REPOSITORY"
+            echo "sha=$sha"
+            echo "version=$version"
+          } >>"$GITHUB_OUTPUT"
+          echo "$REPOSITORY $sha $version"
+
+  build:
+    name: Build
+    needs: resolve
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+          - arch: amd64
+            runner: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ needs.resolve.outputs.repository }}
+          ref: ${{ needs.resolve.outputs.sha }}
+          path: src
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: src/go.mod
+          cache-dependency-path: src/go.sum
+
+      # Native: the runner's own architecture, not a cross-compile.
+      - name: Build the binary
+        working-directory: src
+        env:
+          ARCH: ${{ matrix.arch }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          CGO_ENABLED: '0'
+        run: |
+          set -euo pipefail
+          host=$(go env GOHOSTARCH)
+          if [ "$host" != "$ARCH" ]; then
+            echo "::error::runner is $host, expected $ARCH"
+            exit 1
+          fi
+          go build -trimpath -ldflags "-s -w -X main.buildVersion=$VERSION" \
+            -o "$RUNNER_TEMP/out/emeet-pixyd" .
+          file "$RUNNER_TEMP/out/emeet-pixyd"
+
+      - name: Smoke-test the binary
+        env:
+          BINARY: ${{ runner.temp }}/out/emeet-pixyd
+          VERSION: ${{ needs.resolve.outputs.version }}
+          OPENAPI: ${{ runner.temp }}/out/openapi.json
+        run: |
+          set -euo pipefail
+          reported=$("$BINARY" --version)
+          echo "$reported"
+          if [ "$reported" != "emeet-pixyd $VERSION" ]; then
+            echo "::error::--version printed '$reported', expected 'emeet-pixyd $VERSION'"
+            exit 1
+          fi
+
+          # The daemon on loopback, with its state, socket and log in a
+          # directory of its own, and no outbound update check.
+          work=$(mktemp -d)
+          addr=127.0.0.1:18095
+          EMEET_PIXYD_WEB_ADDR=$addr EMEET_PIXYD_STATE_DIR=$work/state \
+            XDG_RUNTIME_DIR=$work EMEET_PIXYD_UPDATE_CHECK=off \
+            "$BINARY" >"$work/daemon.log" 2>&1 &
+          pid=$!
+          served=false
+          for _ in $(seq 1 30); do
+            if ! kill -0 "$pid" 2>/dev/null; then
+              break
+            fi
+            if curl -fsS -o "$OPENAPI" "http://$addr/openapi.json"; then
+              served=true
+              break
+            fi
+            sleep 1
+          done
+          kill "$pid" 2>/dev/null || true
+          wait "$pid" || true
+          echo "--- daemon log"
+          cat "$work/daemon.log"
+          if [ "$served" != true ]; then
+            echo "::error::the daemon did not serve /openapi.json within 30 seconds"
+            exit 1
+          fi
+          served_version=$(jq -er '.info.version' "$OPENAPI")
+          paths=$(jq -er '.paths | length' "$OPENAPI")
+          echo "openapi.json: version $served_version, $paths paths"
+          if [ "$served_version" != "$VERSION" ] || [ "$paths" -eq 0 ]; then
+            echo "::error::openapi.json has version '$served_version' and $paths paths"
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: emeet-pixyd-linux-${{ matrix.arch }}-${{ needs.resolve.outputs.sha }}
+          path: ${{ runner.temp }}/out/*
+          if-no-files-found: error
+          retention-days: 14
