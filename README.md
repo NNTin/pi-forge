@@ -441,7 +441,42 @@ write it to that file (root only, mode 0600) and run
 The NixOS images have no `/etc/nixos`: the system comes from this flake. A
 running device follows a change by reflashing, which also creates a new
 password and HTTPS certificate, or by switching it to the configuration of its
-board from a checkout, for example
-`nixos-rebuild switch --flake ./os/nixos#rpi4-emeet --target-host <user>@<host> --build-host <user>@<host> --sudo`,
-which builds on the Pi itself and keeps the device's state. Switching a
-running device has not been tried yet.
+board, which keeps the device's state (see
+[Updating a running NixOS device](#updating-a-running-nixos-device)).
+
+### Updating a running NixOS device
+
+This was done once, on a Pi 4 with the NixOS EMEET image, to add
+emeet-onvif-bridge. The device has no Git and its Nix does not enable flakes,
+so copy the source and enable them per command; the Pi builds its own system
+(the vendor kernel comes from the nixos-raspberrypi cache):
+
+```sh
+git archive origin/main | ssh <user>@<host> 'rm -rf ~/pi-forge-deploy && mkdir ~/pi-forge-deploy && tar -x -C ~/pi-forge-deploy'
+ssh <user>@<host>
+export NIX_CONFIG='experimental-features = nix-command flakes'
+flake="path:$HOME/pi-forge-deploy?dir=os/nixos"
+# Build first and see what changes.
+new=$(nix build --no-link --print-out-paths "$flake#nixosConfigurations.rpi4-emeet.config.system.build.toplevel")
+nix store diff-closures /run/current-system "$new"
+# Switch in a detached unit, so activation finishes even if SSH drops.
+sudo systemd-run --unit=pi-forge-switch --collect --setenv=HOME=/root \
+  --setenv=PATH=/run/wrappers/bin:/run/current-system/sw/bin --setenv=NIX_CONFIG="$NIX_CONFIG" \
+  nixos-rebuild switch --flake "$flake#rpi4-emeet"
+journalctl -fu pi-forge-switch
+rm -rf ~/pi-forge-deploy
+```
+
+Use the configuration of the device's board and variant (`rpi3-emeet`,
+`rpi4-ao`...). The `path:` URL with `?dir=` keeps the whole tree, which the
+flake reads from (`shared/`). The switch reloads nftables, which empties the
+LAN allowlist; `pi-forge-lan` fills it again on every nftables reload or
+restart.
+
+A switch replaces only what NixOS manages. emeet-pixyd, a user service, kept
+running. State in home directories stays, including systemd user drop-ins: a
+drop-in under `~pixy/.config/systemd/user/emeet-pixyd.service.d/` that points
+emeet-pixyd at another build, such as one used to test a fork, keeps overriding
+the pinned emeet-pixyd until it is removed.
+`sudo systemctl --user -M pixy@ show emeet-pixyd -p DropInPaths -p ExecStart`
+shows it.
