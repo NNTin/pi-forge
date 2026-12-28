@@ -6,7 +6,6 @@
 let
   # emeet-pixyd's loopback address and port, as modules/emeet-pixyd.nix sets them.
   pixyd = (builtins.fromJSON (builtins.readFile ../../../shared/services.json)).emeet-pixyd;
-  system = pkgs.stdenv.hostPlatform.system;
   # Created on the device, never part of the image (verify-image.sh checks
   # that /var/lib/pi-forge is absent).
   passwordFile = "/var/lib/pi-forge/onvif-password";
@@ -26,9 +25,6 @@ in
       enable = true;
       inherit passwordFile;
       pixydUrl = "http://${pixyd.listen_address}:${toString pixyd.port}";
-      # go2rtc of the nixpkgs the bridge is tested with (its VM test), not
-      # of the image's older nixpkgs.
-      go2rtc.package = emeet-onvif-bridge.inputs.nixpkgs.legacyPackages.${system}.go2rtc;
       # The ports are opened for the LAN allowlist below, not for everyone.
       openFirewall = false;
     };

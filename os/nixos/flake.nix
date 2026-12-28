@@ -7,8 +7,13 @@
     # The daemon and its NixOS module, pinned to a release tag.
     emeet-pixyd.url = "github:LarsArtmann/emeet-pixyd/v0.7.0";
     # The ONVIF front end for Frigate on the emeet images, pinned to a commit.
-    # It keeps its own nixpkgs: its Go vendor hash and go2rtc are tested there.
-    emeet-onvif-bridge.url = "github:NNTin/emeet-onvif-bridge/53593cbe335d89c8531f46bb803bbd28dec3fc5f";
+    # It is built with the images' nixpkgs (its go.mod needs Go 1.26), so the
+    # Pi needs no second nixpkgs or Go toolchain. The check
+    # emeet-onvif-bridge-upstream-vm runs its own VM test with that nixpkgs.
+    emeet-onvif-bridge = {
+      url = "github:NNTin/emeet-onvif-bridge/53593cbe335d89c8531f46bb803bbd28dec3fc5f";
+      inputs.nixpkgs.follows = "nixos-raspberrypi/nixpkgs";
+    };
     # The NNTin AO ARM64 host bundle. The directory here is only a placeholder:
     # the images workflow overrides it with the bundle it builds.
     ao-host = {
@@ -113,6 +118,9 @@
               name: self.nixosConfigurations.${name}.config
             );
           };
+          # The bridge's own VM test (fake-pixyd, snapshots, RTSP, privacy mode),
+          # here with the images' nixpkgs and go2rtc.
+          emeet-onvif-bridge-upstream-vm = emeet-onvif-bridge.checks.x86_64-linux.vm;
           emeet-onvif-bridge-vm = pkgs.testers.runNixOSTest (
             import ./tests/emeet-onvif-bridge-vm.nix { inherit emeet-pixyd emeet-onvif-bridge; }
           );
