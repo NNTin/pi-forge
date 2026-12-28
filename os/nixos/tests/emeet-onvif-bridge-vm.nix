@@ -50,11 +50,14 @@ let
 
     class H(http.server.BaseHTTPRequestHandler):
         def reply(self, code, body=None):
+            # With a length, clients need not read to the end of the
+            # connection, which ssl closes without a TLS close_notify.
+            data = b"" if body is None else json.dumps(body).encode()
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
             self.end_headers()
-            if body is not None:
-                self.wfile.write(json.dumps(body).encode())
+            self.wfile.write(data)
 
         def do_POST(self):
             if self.path != "/application/o/token/":
