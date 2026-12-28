@@ -36,17 +36,17 @@
         ]
       },
       "locked": {
-        "lastModified": 1798486982,
-        "narHash": "sha256-VvSkSLlc8Mep5FGP3ej3XzexrtJgbS8n7QfX0k5Go9Q=",
+        "lastModified": 1798494814,
+        "narHash": "sha256-cGRSM+c6NmrbqKImrZRSE/RgXQlgrCOCSHvzxEQ+ypM=",
         "owner": "NNTin",
         "repo": "emeet-onvif-bridge",
-        "rev": "09f4d7bfa0d07ab1e177f3b8b890018cfdc8fd61",
+        "rev": "b5ef7c5c0d75dd815b522eb60f552fc102ccce21",
         "type": "github"
       },
       "original": {
         "owner": "NNTin",
         "repo": "emeet-onvif-bridge",
-        "rev": "09f4d7bfa0d07ab1e177f3b8b890018cfdc8fd61",
+        "rev": "b5ef7c5c0d75dd815b522eb60f552fc102ccce21",
         "type": "github"
       }
     },

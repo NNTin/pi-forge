@@ -11,7 +11,7 @@
     # Pi needs no second nixpkgs or Go toolchain. The check
     # emeet-onvif-bridge-upstream-vm runs its own VM test with that nixpkgs.
     emeet-onvif-bridge = {
-      url = "github:NNTin/emeet-onvif-bridge/09f4d7bfa0d07ab1e177f3b8b890018cfdc8fd61";
+      url = "github:NNTin/emeet-onvif-bridge/b5ef7c5c0d75dd815b522eb60f552fc102ccce21";
       inputs.nixpkgs.follows = "nixos-raspberrypi/nixpkgs";
     };
     # The NNTin AO ARM64 host bundle. The directory here is only a placeholder:
