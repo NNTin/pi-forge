@@ -487,7 +487,9 @@ set by the image) and gets the key only through systemd's `LoadCredential`.
 Other `EMEET_ONVIF_BRIDGE_FRIGATE_*` settings of the bridge, such as the
 assertion's claims, can go in the same file. `PI_FORGE_FRIGATE_NODE` takes
 addresses or CIDRs separated by spaces or commas; they must be in the LAN
-allowlist too. Without it, 8000 and 8554 stay open to the whole LAN allowlist.
+allowlist too. Invalid entries are ignored and logged by `pi-forge-lan`; with
+no valid entry, 8000 and 8554 are closed. Without the setting, they stay open
+to the whole LAN allowlist.
 Once the follower is on, a Frigate that cannot be read for 30 seconds puts the
 camera into privacy.
 

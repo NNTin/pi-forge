@@ -11,7 +11,8 @@ With no networks the sets stay empty and everything is dropped (fail closed).
 With --frigate-file FILE (the EMEET images' Frigate follower file), it also
 fills the sets frigate4 and frigate6 for the ports only Frigate needs: with the
 addresses or CIDRs of PI_FORGE_FRIGATE_NODE in FILE, or, without that setting,
-with the same networks as the LAN sets.
+with the same networks as the LAN sets. A setting with no valid entry leaves
+them empty (fail closed).
 """
 
 import argparse
@@ -23,6 +24,8 @@ import sys
 ALLOWED_FILE = "/boot/firmware/allowed-subnets"
 TABLE = "inet pi_forge_lan"
 LINK_LOCAL_V6 = ipaddress.ip_network("fe80::/10")
+# The Frigate sets get the LAN networks (no PI_FORGE_FRIGATE_NODE).
+LAN = "lan"
 
 
 def parse_allowed(text):
@@ -96,11 +99,12 @@ def set_lines(name, networks, link_local=True):
 def nft_script(networks, frigate=None):
     """Replace the sets with the given networks, in one nft transaction.
 
-    frigate: None when the table has no Frigate sets; [] to give them the LAN
-    networks; otherwise Frigate's node(s), and no link-local addresses.
+    frigate: None when the table has no Frigate sets; LAN to give them the
+    LAN networks; otherwise a list of Frigate's node(s), without link-local
+    addresses (an empty list leaves them empty).
     """
     lines = set_lines("lan", networks)
-    if frigate == []:
+    if frigate == LAN:
         lines += set_lines("frigate", networks)
     elif frigate is not None:
         lines += set_lines("frigate", frigate, link_local=False)
@@ -113,15 +117,23 @@ def ip_routes(family):
 
 
 def read_frigate(path):
-    """Frigate's node(s) from the follower file; [] without the setting."""
+    """Frigate's node(s) from the follower file; LAN without the setting.
+
+    A setting whose entries are all invalid gives no node, so the Frigate-only
+    ports are closed rather than open to the whole LAN.
+    """
     try:
         with open(path) as stream:
             value = parse_env(stream.read()).get("PI_FORGE_FRIGATE_NODE", "")
     except OSError:
-        return []
+        return LAN
+    if not value.strip():
+        return LAN
     nodes, rejected = frigate_nodes(value)
     for entry in rejected:
         print(f"ignored an invalid PI_FORGE_FRIGATE_NODE entry in {path}: {entry!r}", file=sys.stderr)
+    if not nodes:
+        print(f"PI_FORGE_FRIGATE_NODE in {path} has no valid entry: the Frigate-only ports are closed", file=sys.stderr)
     return nodes
 
 
@@ -141,8 +153,8 @@ def main(argv=None):
     script = nft_script(networks + extra, frigate)
     subprocess.run(["nft", "-f", "-"], input=script, text=True, check=True)
     print("allowed networks:", ", ".join(sorted({str(n) for n in networks + extra} | {str(LINK_LOCAL_V6)})))
-    if frigate:
-        print("Frigate-only ports allowed from:", ", ".join(sorted({str(n) for n in frigate})))
+    if frigate not in (None, LAN):
+        print("Frigate-only ports allowed from:", ", ".join(sorted({str(n) for n in frigate})) or "nowhere")
     return 0
 
 

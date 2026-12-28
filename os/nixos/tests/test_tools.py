@@ -110,7 +110,7 @@ class LanTest(unittest.TestCase):
         self.assertNotIn("frigate", lan.nft_script([ipaddress.ip_network("192.168.0.0/24")]))
 
     def test_frigate_sets_get_the_lan_networks_without_a_node(self):
-        script = lan.nft_script([ipaddress.ip_network("192.168.0.0/24")], [])
+        script = lan.nft_script([ipaddress.ip_network("192.168.0.0/24")], lan.LAN)
         self.assertIn("flush set inet pi_forge_lan frigate4", script)
         self.assertIn("add element inet pi_forge_lan frigate4 { 192.168.0.0/24 }", script)
         self.assertIn("frigate6 { fe80::/10 }", script)
@@ -132,12 +132,25 @@ class LanTest(unittest.TestCase):
         self.assertEqual(values["EMEET_ONVIF_BRIDGE_FRIGATE_URL"], "https://frigate.example")
         self.assertEqual(len(values), 2)
 
-    def test_a_missing_follower_file_means_no_node(self):
+    def test_a_missing_file_or_setting_gives_the_lan(self):
         with tempfile.TemporaryDirectory() as directory:
-            self.assertEqual(lan.read_frigate(str(Path(directory) / "missing.env")), [])
+            self.assertEqual(lan.read_frigate(str(Path(directory) / "missing.env")), lan.LAN)
             path = Path(directory) / "frigate-follower.env"
+            path.write_text("EMEET_ONVIF_BRIDGE_FRIGATE_URL=https://frigate.example\nPI_FORGE_FRIGATE_NODE=\n")
+            self.assertEqual(lan.read_frigate(str(path)), lan.LAN)
             path.write_text("PI_FORGE_FRIGATE_NODE=10.0.0.5\n")
             self.assertEqual([str(n) for n in lan.read_frigate(str(path))], ["10.0.0.5/32"])
+
+    def test_a_setting_without_a_valid_entry_closes_the_frigate_ports(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "frigate-follower.env"
+            path.write_text("PI_FORGE_FRIGATE_NODE=192.0.2.300, frigate\n")
+            self.assertEqual(lan.read_frigate(str(path)), [])
+        script = lan.nft_script([ipaddress.ip_network("192.168.0.0/24")], [])
+        self.assertIn("flush set inet pi_forge_lan frigate4", script)
+        self.assertIn("flush set inet pi_forge_lan frigate6", script)
+        self.assertNotIn("add element inet pi_forge_lan frigate", script)
+        self.assertIn("add element inet pi_forge_lan lan4 { 192.168.0.0/24 }", script)
 
 
 if __name__ == "__main__":
