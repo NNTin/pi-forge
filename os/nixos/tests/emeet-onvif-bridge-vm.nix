@@ -57,8 +57,13 @@
         assert re.fullmatch(r"[A-Za-z0-9_-]{24}", password), "not 24 base64url characters"
 
     with subtest("the password is kept when the unit runs again"):
+        # Both services require the unit, so systemd restarts them with it.
         pi.succeed("systemctl restart emeet-onvif-bridge-password.service")
         assert pi.succeed(f"cat {password_file}").strip() == password, "the password changed"
+        pi.wait_for_unit("emeet-onvif-bridge-go2rtc.service")
+        pi.wait_for_unit("emeet-onvif-bridge.service")
+        for port in (8000, 8554, 1984):
+            pi.wait_for_open_port(port)
 
     with subtest("ONVIF and RTSP on every address, go2rtc's API on loopback only"):
         listening = pi.succeed("ss -ltnH")
