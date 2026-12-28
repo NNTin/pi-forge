@@ -6,6 +6,9 @@
     nixos-raspberrypi.url = "github:nvmd/nixos-raspberrypi/main";
     # The daemon and its NixOS module, pinned to a release tag.
     emeet-pixyd.url = "github:LarsArtmann/emeet-pixyd/v0.7.0";
+    # The ONVIF front end for Frigate on the emeet images, pinned to a commit.
+    # It keeps its own nixpkgs: its Go vendor hash and go2rtc are tested there.
+    emeet-onvif-bridge.url = "github:NNTin/emeet-onvif-bridge/53593cbe335d89c8531f46bb803bbd28dec3fc5f";
     # The NNTin AO ARM64 host bundle. The directory here is only a placeholder:
     # the images workflow overrides it with the bundle it builds.
     ao-host = {
@@ -27,6 +30,7 @@
       self,
       nixos-raspberrypi,
       emeet-pixyd,
+      emeet-onvif-bridge,
       ...
     }@inputs:
     let
@@ -37,7 +41,7 @@
         rpi4 = "raspberry-pi-4";
       };
       # base: NixOS only. ao: NixOS with the NNTin AO host. emeet: NixOS with
-      # emeet-pixyd as a headless appliance.
+      # emeet-pixyd as a headless appliance and emeet-onvif-bridge for Frigate.
       variants = [
         "base"
         "ao"
@@ -61,7 +65,10 @@
           ]
           ++ lib.optional (board == "rpi3") ./modules/rpi3-hdmi.nix
           ++ lib.optional (variant == "ao") ./modules/ao.nix
-          ++ lib.optional (variant == "emeet") ./modules/emeet-pixyd.nix;
+          ++ lib.optionals (variant == "emeet") [
+            ./modules/emeet-pixyd.nix
+            ./modules/emeet-onvif-bridge.nix
+          ];
         };
 
       names = lib.concatMap (board: map (variant: { inherit board variant; }) variants) (
@@ -100,6 +107,15 @@
             );
           };
           ao-service-vm = pkgs.testers.runNixOSTest (import ./tests/ao-service-vm.nix { });
+          emeet-onvif-bridge = import ./tests/emeet-onvif-bridge.nix {
+            inherit lib pkgs;
+            configurations = lib.genAttrs [ "rpi3-emeet" "rpi4-emeet" ] (
+              name: self.nixosConfigurations.${name}.config
+            );
+          };
+          emeet-onvif-bridge-vm = pkgs.testers.runNixOSTest (
+            import ./tests/emeet-onvif-bridge-vm.nix { inherit emeet-pixyd emeet-onvif-bridge; }
+          );
           emeet-udev-rules = import ./tests/emeet-udev-rules.nix {
             inherit lib pkgs;
             configurations = lib.genAttrs [ "rpi3-emeet" "rpi4-emeet" ] (

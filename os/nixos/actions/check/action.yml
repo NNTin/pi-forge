@@ -49,6 +49,16 @@ runs:
       working-directory: os/nixos
       run: nix build --print-build-logs --no-link .#checks.x86_64-linux.emeet-udev-rules
 
+    - name: Check the ONVIF bridge settings and firewall of the emeet images
+      shell: bash
+      working-directory: os/nixos
+      run: nix build --print-build-logs --no-link .#checks.x86_64-linux.emeet-onvif-bridge
+
+    - name: Check in a NixOS VM that the ONVIF bridge starts with its own password
+      shell: bash
+      working-directory: os/nixos
+      run: nix build --print-build-logs --no-link .#checks.x86_64-linux.emeet-onvif-bridge-vm
+
     - name: Check in a NixOS VM that the AO service starts
       shell: bash
       working-directory: os/nixos

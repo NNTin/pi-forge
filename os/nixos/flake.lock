@@ -28,10 +28,29 @@
         "type": "github"
       }
     },
+    "emeet-onvif-bridge": {
+      "inputs": {
+        "nixpkgs": "nixpkgs"
+      },
+      "locked": {
+        "lastModified": 1798475891,
+        "narHash": "sha256-hLGuU5esUl5AphSpb1NjHhmz5W4ETBHVd3BSlMI1+Us=",
+        "owner": "NNTin",
+        "repo": "emeet-onvif-bridge",
+        "rev": "53593cbe335d89c8531f46bb803bbd28dec3fc5f",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NNTin",
+        "repo": "emeet-onvif-bridge",
+        "rev": "53593cbe335d89c8531f46bb803bbd28dec3fc5f",
+        "type": "github"
+      }
+    },
     "emeet-pixyd": {
       "inputs": {
         "flake-parts": "flake-parts",
-        "nixpkgs": "nixpkgs",
+        "nixpkgs": "nixpkgs_2",
         "treefmt-nix": "treefmt-nix"
       },
       "locked": {
@@ -116,7 +135,7 @@
         "argononed": "argononed",
         "flake-compat": "flake-compat",
         "nixos-images": "nixos-images",
-        "nixpkgs": "nixpkgs_2"
+        "nixpkgs": "nixpkgs_3"
       },
       "locked": {
         "lastModified": 1797282573,
@@ -135,6 +154,22 @@
     },
     "nixpkgs": {
       "locked": {
+        "lastModified": 1798271609,
+        "narHash": "sha256-RyqXT19cGiIB62mtaHsO+FqelbvC+LbF0q211xQyCxY=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "08188e72276848880a783b2a36619fe3766f3173",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "nixpkgs_2": {
+      "locked": {
         "lastModified": 1796840808,
         "narHash": "sha256-CiN1yJeCXmymj87irCF6TEvUCqZU7dRwN0C91bQ5t/Y=",
         "owner": "NixOS",
@@ -149,7 +184,7 @@
         "type": "github"
       }
     },
-    "nixpkgs_2": {
+    "nixpkgs_3": {
       "locked": {
         "lastModified": 1796961681,
         "narHash": "sha256-qKfKNbrQdLlr6oLhAnLBy0DauTxLahtUDAolnDLX+2s=",
@@ -168,6 +203,7 @@
     "root": {
       "inputs": {
         "ao-host": "ao-host",
+        "emeet-onvif-bridge": "emeet-onvif-bridge",
         "emeet-pixyd": "emeet-pixyd",
         "nixos-raspberrypi": "nixos-raspberrypi"
       }

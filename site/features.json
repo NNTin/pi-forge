@@ -65,6 +65,10 @@
         {
           "name": "Camera web page from the LAN (HTTPS, self-signed)",
           "cells": {"pi3-nixos": "✓", "pi3-raspios": "–", "pi4-nixos": "✓", "pi4-raspios": "–"}
+        },
+        {
+          "name": "ONVIF and RTSP for Frigate from the LAN (emeet-onvif-bridge)",
+          "cells": {"pi3-nixos": "✓", "pi3-raspios": "–", "pi4-nixos": "✓", "pi4-raspios": "–"}
         }
       ]
     }

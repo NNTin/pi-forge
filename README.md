@@ -15,8 +15,9 @@ or larger microSD card.
   camera, without AO (see [EMEET camera](#emeet-camera-on-raspberry-pi-os)).
 - **pi-forge NixOS AO**: NixOS with the same NNTin AO host bundle and a
   local-only systemd service (see [NixOS images](#nixos-images)).
-- **pi-forge NixOS EMEET**: NixOS with emeet-pixyd (see
-  [NixOS images](#nixos-images)).
+- **pi-forge NixOS EMEET**: NixOS with emeet-pixyd and
+  [emeet-onvif-bridge](https://github.com/NNTin/emeet-onvif-bridge), an ONVIF
+  camera for Frigate (see [NixOS images](#nixos-images)).
 - **Raspberry Pi OS Lite (64-bit)**: the plain OS. pi-forge does not build it;
   the Imager repository lists Raspberry Pi's official entry, which downloads
   straight from Raspberry Pi.
@@ -352,9 +353,38 @@ SSH login, and NetworkManager Wi-Fi profile before and after a reboot.
 `nix build --print-build-logs ./os/nixos#checks.x86_64-linux.emeet-pixyd-user`
 boots a VM without a camera and checks that only the `pixy` service account
 runs emeet-pixyd, also after another user logs in.
+`checks.x86_64-linux.emeet-onvif-bridge` evaluates the bridge and the firewall
+of the EMEET images, and `checks.x86_64-linux.emeet-onvif-bridge-vm` starts the
+bridge and go2rtc next to emeet-pixyd in a VM without a camera: the device
+creates its password, and ONVIF snapshots ask for it.
 `checks.x86_64-linux.ao-service` evaluates the AO service and firewall of the
 AO images, and `checks.x86_64-linux.ao-service-vm` starts that service in a VM
 with a stand-in for the ARM64 daemon. The image workflow also checks the
 board-specific SD images in its verify jobs; for the AO images it runs the bundled
 daemon, Node and tmux inside the image. The NixOS images have not been tested on
 a Raspberry Pi.
+
+### ONVIF and RTSP on the NixOS EMEET images
+
+The NixOS EMEET images also run
+[emeet-onvif-bridge](https://github.com/NNTin/emeet-onvif-bridge), pinned to a
+commit in `os/nixos/flake.nix`. It makes the camera an ONVIF camera with PTZ
+for Frigate or another NVR: ONVIF and snapshots on TCP port 8000, and the
+picture as MJPEG over RTSP on port 8554 (`rtsp://<host>:8554/pixy`), served by
+go2rtc, the only reader of emeet-pixyd's stream. Both ports use the same LAN
+allowlist as SSH; go2rtc's API stays on loopback.
+
+The user is `onvif`. The password is created on first boot, unique to the
+device, and kept on updates; neither the image nor this repository holds it.
+Read it for the NVR's camera settings with
+`sudo cat /var/lib/pi-forge/onvif-password`. To use a password of your own,
+write it to that file (root only, mode 0600) and run
+`sudo systemctl restart emeet-onvif-bridge-go2rtc emeet-onvif-bridge`.
+
+The NixOS images have no `/etc/nixos`: the system comes from this flake. A
+running device follows a change by reflashing, which also creates a new
+password and HTTPS certificate, or by switching it to the configuration of its
+board from a checkout, for example
+`nixos-rebuild switch --flake ./os/nixos#rpi4-emeet --target-host <user>@<host> --build-host <user>@<host> --sudo`,
+which builds on the Pi itself and keeps the device's state. Switching a
+running device has not been tried yet.

@@ -4,8 +4,8 @@
 #   verify-image.sh IMAGE.img.xz base|ao|emeet
 #
 # The image must hold no credentials, SSH host keys or device identity, the
-# NNTin AO host only in the ao variant and the emeet-pixyd daemon only in the
-# emeet variant. The image's root has no /etc and no system profile: NixOS
+# NNTin AO host only in the ao variant and the emeet-pixyd daemon and
+# emeet-onvif-bridge only in the emeet variant. The image's root has no /etc and no system profile: NixOS
 # creates them at boot from the system in the Nix store, so the root is checked
 # through the store. The checks that the Raspberry Pi OS images pass too are in
 # shared/image-checks.sh.
@@ -47,12 +47,15 @@ check_no_device_identity "$root"
 
 check_emeet() {
 	compgen -G "$root/nix/store/*-emeet-pixyd-*" >/dev/null || fail "emeet-pixyd is missing from the emeet image"
-	echo "ok: emeet-pixyd is in the store"
+	compgen -G "$root/nix/store/*-emeet-onvif-bridge-*" >/dev/null || fail "emeet-onvif-bridge is missing from the emeet image"
+	compgen -G "$root/nix/store/*-go2rtc-*" >/dev/null || fail "go2rtc is missing from the emeet image"
+	echo "ok: emeet-pixyd, emeet-onvif-bridge and go2rtc are in the store"
 }
 
 check_no_emeet() {
 	require_absent "emeet-pixyd is present in the $variant image" "$root" 'nix/store/*-emeet-pixyd-*'
-	echo "ok: no emeet-pixyd"
+	require_absent "emeet-onvif-bridge is present in the $variant image" "$root" 'nix/store/*-emeet-onvif-bridge-*'
+	echo "ok: no emeet-pixyd or emeet-onvif-bridge"
 }
 
 check_no_ao() {
