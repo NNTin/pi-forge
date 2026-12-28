@@ -121,8 +121,26 @@ in
             timeout=60,
         ).strip() == "imager-test"
 
+    def lan4():
+        return pi.succeed("nft list set inet pi_forge_lan lan4")
+
+    def check_allowlist(after):
+        # The VM's own subnet; empty sets would drop SSH from the LAN.
+        pi.wait_until_succeeds(
+            "nft list set inet pi_forge_lan lan4 | grep -q 'elements = '", timeout=30
+        )
+        print(f"allowlist {after}:", lan4())
+        assert pi.succeed("systemctl is-active pi-forge-lan.service").strip() == "active"
+
     pi.start()
     check_provisioning()
+    check_allowlist("after boot")
+    # nixos-rebuild switch reloads or restarts nftables, which recreates the
+    # table with empty sets: pi-forge-lan must fill them again.
+    pi.succeed("systemctl reload nftables.service")
+    check_allowlist("after an nftables reload")
+    pi.succeed("systemctl restart nftables.service")
+    check_allowlist("after an nftables restart")
     host_key = pi.succeed("cat /etc/ssh/ssh_host_ed25519_key.pub").strip()
     known_hosts.write_text(f"127.0.0.1 {host_key}\n")
     ssh_login()
