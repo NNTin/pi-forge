@@ -106,6 +106,39 @@ class LanTest(unittest.TestCase):
     def test_no_networks_leaves_the_ipv4_set_empty(self):
         self.assertNotIn("add element inet pi_forge_lan lan4", lan.nft_script([]))
 
+    def test_without_frigate_sets_the_script_leaves_them_alone(self):
+        self.assertNotIn("frigate", lan.nft_script([ipaddress.ip_network("192.168.0.0/24")]))
+
+    def test_frigate_sets_get_the_lan_networks_without_a_node(self):
+        script = lan.nft_script([ipaddress.ip_network("192.168.0.0/24")], [])
+        self.assertIn("flush set inet pi_forge_lan frigate4", script)
+        self.assertIn("add element inet pi_forge_lan frigate4 { 192.168.0.0/24 }", script)
+        self.assertIn("frigate6 { fe80::/10 }", script)
+
+    def test_frigate_sets_get_only_the_node(self):
+        nodes, rejected = lan.frigate_nodes(" 192.168.0.20, 2001:db8:1::20 nonsense ")
+        self.assertEqual(rejected, ["nonsense"])
+        script = lan.nft_script([ipaddress.ip_network("192.168.0.0/24")], nodes)
+        self.assertIn("add element inet pi_forge_lan frigate4 { 192.168.0.20/32 }", script)
+        self.assertIn("add element inet pi_forge_lan frigate6 { 2001:db8:1::20/128 }", script)
+        self.assertIn("add element inet pi_forge_lan lan4 { 192.168.0.0/24 }", script)
+
+    def test_follower_file_is_read_like_a_systemd_environment_file(self):
+        values = lan.parse_env(
+            "# Frigate follower\nEMEET_ONVIF_BRIDGE_FRIGATE_URL=https://frigate.example\n"
+            "PI_FORGE_FRIGATE_NODE=\"192.168.0.20\"\n\n; comment\nbroken line\n"
+        )
+        self.assertEqual(values["PI_FORGE_FRIGATE_NODE"], "192.168.0.20")
+        self.assertEqual(values["EMEET_ONVIF_BRIDGE_FRIGATE_URL"], "https://frigate.example")
+        self.assertEqual(len(values), 2)
+
+    def test_a_missing_follower_file_means_no_node(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(lan.read_frigate(str(Path(directory) / "missing.env")), [])
+            path = Path(directory) / "frigate-follower.env"
+            path.write_text("PI_FORGE_FRIGATE_NODE=10.0.0.5\n")
+            self.assertEqual([str(n) for n in lan.read_frigate(str(path))], ["10.0.0.5/32"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -16,6 +16,9 @@ let
       lanOnly = config.services.pi-forge.lanOnlyPorts;
       services = config.systemd.services;
       password = services.emeet-onvif-bridge-password;
+      frigateKey = services.emeet-onvif-bridge-frigate-key;
+      bridge = services.emeet-onvif-bridge.serviceConfig;
+      lanTable = config.networking.nftables.tables.pi_forge_lan.content;
       units = [
         "emeet-onvif-bridge.service"
         "emeet-onvif-bridge-go2rtc.service"
@@ -50,6 +53,27 @@ let
         "the password unit is not a oneshot" = (password.serviceConfig.Type or null) != "oneshot";
         "the password unit does not run before both services" = !lib.all (u: lib.elem u password.before) units;
         "both services do not require the password unit" = !lib.all (u: lib.elem u password.requiredBy) units;
+        "the key unit does not run before the bridge" =
+          !lib.elem "emeet-onvif-bridge.service" frigateKey.before
+          || !lib.elem "emeet-onvif-bridge.service" frigateKey.requiredBy;
+        "the key is not passed with LoadCredential" =
+          !lib.elem "frigate-key:/var/lib/pi-forge/frigate-jwt.key" bridge.LoadCredential;
+        "the follower file is not an optional EnvironmentFile" =
+          bridge.EnvironmentFile != "-/var/lib/pi-forge/frigate-follower.env";
+        # Deployment settings come from the device-local file only.
+        "Frigate settings are part of the image" =
+          cfg.frigate.url != null || cfg.frigate.tokenUrl != null || cfg.frigate.clientId != null;
+        "8000 and 8554 are not limited to Frigate's node" =
+          config.services.pi-forge.frigateOnlyPorts.ports != [
+            8000
+            8554
+          ]
+          || !lib.hasInfix "{ 8000, 8554 } meta nfproto ipv4 ip saddr != @frigate4 drop" lanTable
+          || !lib.hasInfix "{ 8000, 8554 } meta nfproto ipv6 ip6 saddr != @frigate6 drop" lanTable;
+        "pi-forge-lan does not read the follower file" =
+          !lib.hasInfix "--frigate-file /var/lib/pi-forge/frigate-follower.env" services.pi-forge-lan.serviceConfig.ExecStart;
+        # Outbound HTTPS to Frigate and authentik: nothing filters output.
+        "the LAN table filters outgoing traffic" = lib.hasInfix "hook output" lanTable;
       }
     );
   failures = lib.concatLists (

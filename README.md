@@ -410,7 +410,9 @@ runs emeet-pixyd, also after another user logs in.
 `checks.x86_64-linux.emeet-onvif-bridge` evaluates the bridge and the firewall
 of the EMEET images, and `checks.x86_64-linux.emeet-onvif-bridge-vm` starts the
 bridge and go2rtc next to emeet-pixyd in a VM without a camera: the device
-creates its password, and ONVIF snapshots ask for it.
+creates its password and Frigate login key, ONVIF snapshots ask for the
+password, the follower stays off without the follower file, and with it the
+bridge logs in over HTTPS to a stand-in for authentik and Frigate.
 `checks.x86_64-linux.emeet-onvif-bridge-upstream-vm` runs the bridge's own VM
 test (snapshots, RTSP and privacy mode with its fake emeet-pixyd) with the
 images' nixpkgs and go2rtc, which the bridge is built with.
@@ -443,6 +445,63 @@ running device follows a change by reflashing, which also creates a new
 password and HTTPS certificate, or by switching it to the configuration of its
 board, which keeps the device's state (see
 [Updating a running NixOS device](#updating-a-running-nixos-device)).
+
+### Frigate's camera switch as the privacy switch
+
+The bridge can follow the camera's on/off switch in Frigate: off puts the
+camera into privacy mode, on opens the lens. It reads the switch through
+Frigate's API and logs in with a key that the Pi makes itself (an OAuth2 client
+assertion, `private_key_jwt`): the identity provider in front of Frigate (for
+example authentik) trusts the Pi's public key, and no secret is in the image or
+this repository.
+
+On first boot the Pi creates an EC P-256 key at
+`/var/lib/pi-forge/frigate-jwt.key` (root, 0600), kept on updates, and writes
+its public half as a JWK, with the key's RFC 7638 thumbprint as `kid`, to
+`/var/lib/pi-forge/frigate-jwt.pub.jwk`. Give that JWK to the identity
+provider, as the key of the OAuth2 client the Pi uses:
+
+```sh
+sudo cat /var/lib/pi-forge/frigate-jwt.pub.jwk
+```
+
+The follower stays off, and the camera's mode is left alone, until the
+administrator writes the device-local file
+`/var/lib/pi-forge/frigate-follower.env` (root, 0600). It holds everything
+specific to the deployment, in systemd's `KEY=VALUE` format:
+
+```sh
+sudo install -m 0600 /dev/stdin /var/lib/pi-forge/frigate-follower.env <<'EOF'
+EMEET_ONVIF_BRIDGE_FRIGATE_URL=https://frigate.example
+EMEET_ONVIF_BRIDGE_FRIGATE_TOKEN_URL=https://auth.example/application/o/token/
+EMEET_ONVIF_BRIDGE_FRIGATE_CLIENT_ID=the-client-id
+EMEET_ONVIF_BRIDGE_FRIGATE_CAMERA=pixy
+# Optional: only Frigate's node may reach ONVIF (8000) and RTSP (8554).
+PI_FORGE_FRIGATE_NODE=192.0.2.20
+EOF
+sudo systemctl restart pi-forge-lan emeet-onvif-bridge
+```
+
+The bridge signs its assertions with the key (`FRIGATE_AUTH=client-assertion`,
+set by the image) and gets the key only through systemd's `LoadCredential`.
+Other `EMEET_ONVIF_BRIDGE_FRIGATE_*` settings of the bridge, such as the
+assertion's claims, can go in the same file. `PI_FORGE_FRIGATE_NODE` takes
+addresses or CIDRs separated by spaces or commas; they must be in the LAN
+allowlist too. Without it, 8000 and 8554 stay open to the whole LAN allowlist.
+Once the follower is on, a Frigate that cannot be read for 30 seconds puts the
+camera into privacy.
+
+The Pi connects out to the Frigate and identity provider hosts over HTTPS. The
+firewall filters only incoming connections, and the bridge trusts the CA
+certificates of NixOS; the VM test logs in over HTTPS from the bridge's
+sandbox. Names resolve with the DNS servers NetworkManager gets from the
+network, which the VM test does not cover (it uses `/etc/hosts`).
+
+A reflash makes a new key: register the new JWK, and write the follower file
+again. To revoke the Pi, remove its key or its client from the identity
+provider; the bridge then cannot read Frigate and keeps the camera in privacy.
+To switch the follower off on the Pi, remove the follower file and restart
+`emeet-onvif-bridge`.
 
 ### Updating a running NixOS device
 
