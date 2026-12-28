@@ -484,8 +484,11 @@ sudo systemctl restart pi-forge-lan emeet-onvif-bridge
 
 The bridge signs its assertions with the key (`FRIGATE_AUTH=client-assertion`,
 set by the image) and gets the key only through systemd's `LoadCredential`.
-Other `EMEET_ONVIF_BRIDGE_FRIGATE_*` settings of the bridge, such as the
-assertion's claims, can go in the same file. `PI_FORGE_FRIGATE_NODE` takes
+Other `EMEET_ONVIF_BRIDGE_*` settings that the image does not pass as flags
+can go in the same file, such as the assertion's claims or
+`EMEET_ONVIF_BRIDGE_GESTURE_PRESETS=true`, which lists two presets that switch
+the camera's gesture control on and off (Frigate reads presets when it
+starts). `PI_FORGE_FRIGATE_NODE` takes
 addresses or CIDRs separated by spaces or commas; they must be in the LAN
 allowlist too. Invalid entries are ignored and logged by `pi-forge-lan`; with
 no valid entry, 8000 and 8554 are closed. Without the setting, they stay open
