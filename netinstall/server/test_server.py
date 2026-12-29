@@ -75,6 +75,7 @@ class DnsmasqConfigTest(unittest.TestCase):
             "enable-tftp",
             "tftp-root=/x/tftp",
             "pid-file=",
+            "dhcp-leasefile=/x/run/dnsmasq.leases",
         ):
             self.assertIn(line, lines)
         # It never hands out addresses of its own.

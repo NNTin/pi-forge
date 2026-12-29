@@ -138,6 +138,9 @@ def dnsmasq_config(settings, network):
         # Proxy mode: the router keeps handing out the addresses; dnsmasq
         # only adds the boot server to its answers.
         f"dhcp-range={network.network.network_address},proxy",
+        # Proxy mode leases nothing, but dnsmasq opens the file anyway, and
+        # the root file system is read-only.
+        f"dhcp-leasefile={settings.run_dir}/dnsmasq.leases",
     ]
     # Only the listed devices get the boot server. Everyone else, PCs with
     # network boot included, gets no answer from this pod.

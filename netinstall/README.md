@@ -32,6 +32,7 @@ log-facility=-
 log-dhcp
 pid-file=
 dhcp-range=192.168.1.0,proxy
+dhcp-leasefile=/run/pi-forge/dnsmasq.leases
 dhcp-host=dc:a6:32:00:00:01,set:pi-forge-stub
 pxe-service=tag:pi-forge-stub,0,"Raspberry Pi Boot"
 enable-tftp
