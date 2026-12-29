@@ -1,0 +1,40 @@
+# The server's image. CI pins the digest of the image it built when it
+# publishes the chart; tag is then only informative.
+image:
+  repository: ghcr.io/nntin/pi-forge-netinstall
+  # Empty: the chart's appVersion.
+  tag: ""
+  digest: ""
+  pullPolicy: IfNotPresent
+
+# Pull secrets of the image, such as [{name: ghcr-read}].
+imagePullSecrets: []
+
+# The LAN interface of the node that dnsmasq and the HTTP endpoint listen on,
+# such as enp89s0. Required: with hostNetwork, listening everywhere would also
+# answer on Wi-Fi, VPN and pod interfaces.
+interface: ""
+
+# The TCP port of the HTTP endpoint on the interface's address.
+httpPort: 8067
+
+# The Secret with the device settings (pi-forge#56). Optional: the server
+# starts without it, and the Secret may be created later.
+devicesSecret: ""
+
+# The image cache, an emptyDir: every new pod starts with an empty one.
+cache:
+  sizeLimit: 10Gi
+
+# Until the device Secret exists (pi-forge#56), the devices that get the stub
+# installer, by MAC. Every other device gets no answer from the pod and boots
+# from its local disk. Empty: nobody gets an answer.
+stub:
+  macs: []
+
+resources:
+  requests:
+    cpu: 10m
+    memory: 32Mi
+  limits:
+    memory: 256Mi

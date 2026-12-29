@@ -1,0 +1,351 @@
+name: Network install server
+
+# The server of the Raspberry Pi 4 network install (pi-forge#30, #54): the
+# stub installer from the NixOS flake, the container image with dnsmasq and
+# the HTTP endpoint, and the Helm chart that NNTin/lair.nntin.xyz deploys.
+#
+# Every run builds and tests all three. Only two kinds of run publish them to
+# GitHub Container Registry, and then move the chart's OCI tag `deploy`,
+# which the cluster's Flux HelmRelease follows (NNTin/lair.nntin.xyz#31):
+#   - a vX.Y.Z tag push, as version X.Y.Z;
+#   - the scheduled nightly run on the default branch, as
+#     0.0.0-nightly.g<commit>, once per commit.
+# Pull requests, dispatches and other branches publish nothing. Release
+# assets and the nightly prerelease of images.yml are not touched.
+on:
+  pull_request:
+  push:
+    tags:
+      - 'v*'
+  schedule:
+    - cron: '23 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: netinstall-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE: ghcr.io/nntin/pi-forge-netinstall
+  CHART_REPOSITORY: ghcr.io/nntin/charts
+  CHART: pi-forge-netinstall
+  HELM_VERSION: v4.2.4
+  # helm-v4.2.4-linux-amd64.tar.gz, as in NNTin/lair.nntin.xyz's tools.lock.json.
+  HELM_SHA256: c306b46f719b0a4da32d0f78ee21bf90ce8d602f15b22ab753f0674d1670a7f3
+
+jobs:
+  # What the run publishes:
+  #   version  X.Y.Z for a vX.Y.Z tag, 0.0.0-nightly.g<commit> for the
+  #            nightly, 0.0.0-test for every other run;
+  #   publish  true for a tag push and the nightly of the default branch.
+  source:
+    name: Select what this run publishes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.select.outputs.version }}
+      publish: ${{ steps.select.outputs.publish }}
+    steps:
+      - name: Select what this run publishes
+        id: select
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          COMMIT: ${{ github.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          version=0.0.0-test publish=false
+          if [[ $EVENT == push && $REF == refs/tags/v* ]]; then
+            version=${REF#refs/tags/v}
+            if [[ ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::notice::$REF is not a vX.Y.Z tag; this run publishes nothing."
+              version=0.0.0-test
+            else
+              publish=true
+            fi
+          elif [[ $EVENT == schedule && $REF == "refs/heads/$DEFAULT_BRANCH" ]]; then
+            # The g keeps the identifier alphanumeric, as SemVer needs.
+            version=0.0.0-nightly.g${COMMIT:0:12}
+            publish=true
+          fi
+          {
+            echo "version=$version"
+            echo "publish=$publish"
+          } >>"$GITHUB_OUTPUT"
+          echo "version=$version publish=$publish"
+
+  # The stub installer: Pi 4 firmware, config.txt, kernel and initramfs.
+  stub:
+    name: Build the stub installer
+    needs: source
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: cachix/install-nix-action@v32
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            accept-flake-config = true
+
+      - name: Build the stub installer from the flake
+        working-directory: os/nixos
+        run: |
+          set -euo pipefail
+          nix build --print-build-logs --out-link stub .#packages.aarch64-linux.netinstall-stub
+          mkdir "$RUNNER_TEMP/stub"
+          cp -L stub/* "$RUNNER_TEMP/stub/"
+          for file in start4.elf fixup4.dat bcm2711-rpi-4-b.dtb config.txt kernel8.img initrd.img cmdline.txt; do
+            test -s "$RUNNER_TEMP/stub/$file"
+          done
+          ls -l "$RUNNER_TEMP/stub"
+          du -sh "$RUNNER_TEMP/stub"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: netinstall-stub
+          path: ${{ runner.temp }}/stub/
+          if-no-files-found: error
+          retention-days: 7
+
+  chart:
+    name: Check the Helm chart
+    needs: source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install helm
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSLo helm.tgz "https://get.helm.sh/helm-$HELM_VERSION-linux-amd64.tar.gz"
+          sha256sum -c - <<<"$HELM_SHA256  helm.tgz"
+          tar xzf helm.tgz --strip-components=1 linux-amd64/helm
+          sudo install -m 755 helm /usr/local/bin/helm
+          helm version
+
+      # The chart's unit tests (netinstall/chart/test_chart.py) run in the
+      # check job of build-os.yml, with every other unit test.
+      - name: Lint and package the chart
+        env:
+          VERSION: ${{ needs.source.outputs.version }}
+        run: |
+          set -euo pipefail
+          helm lint netinstall/chart --strict --set interface=enp89s0
+          helm package netinstall/chart --version "$VERSION" --app-version "$VERSION" --destination "$RUNNER_TEMP"
+          helm show chart "$RUNNER_TEMP/$CHART-$VERSION.tgz"
+
+  # Builds the image with the stub, starts it on the runner as the chart
+  # starts it (host network, read-only, exactly the five capabilities) and
+  # checks the ports, the TFTP files and the HTTP endpoint.
+  image:
+    name: Build and test the server image
+    needs: [source, stub]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: netinstall-stub
+          path: netinstall/server/stub
+
+      - name: Build the image
+        env:
+          VERSION: ${{ needs.source.outputs.version }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          docker build netinstall/server --tag "pi-forge-netinstall:$VERSION" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --label "org.opencontainers.image.revision=$COMMIT"
+          docker image ls pi-forge-netinstall
+
+      - name: Start the server as the chart starts it
+        env:
+          VERSION: ${{ needs.source.outputs.version }}
+        run: |
+          set -euo pipefail
+          iface=$(ip -4 route show default | awk '{print $5; exit}')
+          address=$(ip -4 -o addr show dev "$iface" | awk '{split($4, a, "/"); print a[1]; exit}')
+          echo "interface $iface, address $address"
+          docker run --detach --name netinstall --network host \
+            --read-only --tmpfs /srv/tftp --tmpfs /run/pi-forge --tmpfs /tmp \
+            --user 0:0 --security-opt no-new-privileges --cap-drop ALL \
+            --cap-add NET_BIND_SERVICE --cap-add NET_RAW --cap-add NET_ADMIN --cap-add SETUID --cap-add SETGID \
+            --env "PI_FORGE_INTERFACE=$iface" --env PI_FORGE_STUB_MACS=02:00:00:00:00:01 \
+            "pi-forge-netinstall:$VERSION"
+          for _ in $(seq 30); do
+            docker exec netinstall /usr/local/bin/pi-forge-netinstall health && break
+            sleep 1
+          done
+          docker exec netinstall /usr/local/bin/pi-forge-netinstall health
+
+      - name: Check the ports, TFTP and HTTP
+        run: |
+          set -euo pipefail
+          address=$(docker exec netinstall cat /run/pi-forge/http-address)
+          address=${address%:*}
+          sudo ss -lunp | tee udp.txt
+          sudo ss -ltnp | tee tcp.txt
+          for port in 67 69 4011; do
+            grep -E ":$port\s.*dnsmasq" udp.txt
+          done
+          grep -E "$address:8067\s" tcp.txt
+          # TFTP on the interface's IPv4 address only: not loopback, not IPv6.
+          grep -E "$address:69\s.*dnsmasq" udp.txt
+          if grep -E "(127\.0\.0\.1|\]):69\s" udp.txt; then
+            echo "dnsmasq listens on more than $address" >&2
+            exit 1
+          fi
+          # The stub, with the kernel command line that names this server.
+          curl -fsS "tftp://$address/config.txt" | grep -Fx 'arm_64bit=1'
+          curl -fsS "tftp://$address/cmdline.txt" | grep -F "pi_forge.server=$address:8067"
+          curl -fsS "tftp://$address/start4.elf" -o start4.elf && test -s start4.elf
+          code=$(curl -sS -o /dev/null -w '%{http_code}' "http://$address:8067/stub-up?serial=10000000abcdef01&mac=02:00:00:00:00:01")
+          test "$code" = 204
+          docker logs netinstall 2>&1 | tee server.log
+          grep -F '"event": "stub-up", "serial": "10000000abcdef01", "mac": "02:00:00:00:00:01"' server.log
+          grep -Fx 'dhcp-host=02:00:00:00:00:01,set:pi-forge-stub' server.log
+          grep -F 'TFTP root is /srv/tftp' server.log
+          grep -F 'sent /srv/tftp/config.txt' server.log
+
+      - name: Stop the server
+        if: always()
+        run: |
+          docker logs netinstall || true
+          docker rm -f netinstall || true
+
+      - name: Save the image
+        env:
+          VERSION: ${{ needs.source.outputs.version }}
+        run: |
+          set -euo pipefail
+          docker save "pi-forge-netinstall:$VERSION" | gzip -1 >"$RUNNER_TEMP/netinstall-image.tar.gz"
+          ls -l "$RUNNER_TEMP/netinstall-image.tar.gz"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: netinstall-image
+          path: ${{ runner.temp }}/netinstall-image.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  # Pushes the tested image, then the chart with that image's digest, then
+  # moves the chart's tag `deploy` to it. A version already published is
+  # left as it is, and so is `deploy`.
+  publish:
+    name: Publish the server image and chart
+    needs: [source, stub, chart, image]
+    if: needs.source.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    concurrency:
+      group: netinstall-publish
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: netinstall-image
+          path: ${{ runner.temp }}
+
+      - name: Install helm
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSLo helm.tgz "https://get.helm.sh/helm-$HELM_VERSION-linux-amd64.tar.gz"
+          sha256sum -c - <<<"$HELM_SHA256  helm.tgz"
+          tar xzf helm.tgz --strip-components=1 linux-amd64/helm
+          sudo install -m 755 helm /usr/local/bin/helm
+          helm version
+
+      - name: Log in to GitHub Container Registry
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          echo "$GH_TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
+          echo "$GH_TOKEN" | helm registry login ghcr.io --username "$ACTOR" --password-stdin
+
+      - name: Skip a version that is already published
+        id: published
+        env:
+          VERSION: ${{ needs.source.outputs.version }}
+        run: |
+          set -euo pipefail
+          if helm show chart "oci://$CHART_REPOSITORY/$CHART" --version "$VERSION" >/dev/null 2>&1; then
+            echo "::notice::$CHART $VERSION is already published; nothing to publish."
+            echo "skip=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >>"$GITHUB_OUTPUT"
+          fi
+
+      - name: Push the image
+        id: image
+        if: steps.published.outputs.skip == 'false'
+        env:
+          VERSION: ${{ needs.source.outputs.version }}
+        run: |
+          set -euo pipefail
+          docker load --input "$RUNNER_TEMP/netinstall-image.tar.gz"
+          docker tag "pi-forge-netinstall:$VERSION" "$IMAGE:$VERSION"
+          docker push "$IMAGE:$VERSION"
+          digest=$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE:$VERSION")
+          digest=${digest#*@}
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$digest" >>"$GITHUB_OUTPUT"
+          echo "$IMAGE:$VERSION@$digest"
+
+      - name: Push the chart with the image's digest
+        if: steps.published.outputs.skip == 'false'
+        env:
+          VERSION: ${{ needs.source.outputs.version }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          values=netinstall/chart/values.yaml
+          grep -qx '  tag: ""' "$values"
+          grep -qx '  digest: ""' "$values"
+          sed -i -e "s|^  tag: \"\"$|  tag: \"$VERSION\"|" -e "s|^  digest: \"\"$|  digest: \"$DIGEST\"|" "$values"
+          helm template netinstall netinstall/chart --set interface=enp89s0 | grep -F "image: \"$IMAGE@$DIGEST\""
+          helm package netinstall/chart --version "$VERSION" --app-version "$VERSION" --destination "$RUNNER_TEMP"
+          helm push "$RUNNER_TEMP/$CHART-$VERSION.tgz" "oci://$CHART_REPOSITORY"
+
+      - name: Move the tag deploy to this chart
+        if: steps.published.outputs.skip == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+          VERSION: ${{ needs.source.outputs.version }}
+        run: |
+          set -euo pipefail
+          repository=${CHART_REPOSITORY#ghcr.io/}/$CHART
+          token=$(curl -fsS -u "$ACTOR:$GH_TOKEN" \
+            "https://ghcr.io/token?service=ghcr.io&scope=repository:$repository:pull,push" | jq -r .token)
+          type=application/vnd.oci.image.manifest.v1+json
+          manifest="https://ghcr.io/v2/$repository/manifests"
+          curl -fsS -H "Authorization: Bearer $token" -H "Accept: $type" "$manifest/$VERSION" -o "$RUNNER_TEMP/manifest.json"
+          curl -fsS -X PUT -H "Authorization: Bearer $token" -H "Content-Type: $type" \
+            --data-binary "@$RUNNER_TEMP/manifest.json" "$manifest/deploy"
+          digest() {
+            curl -fsS -I -H "Authorization: Bearer $token" -H "Accept: $type" "$manifest/$1" |
+              tr -d '\r' | awk 'tolower($1) == "docker-content-digest:" {print $2}'
+          }
+          version_digest=$(digest "$VERSION")
+          deploy_digest=$(digest deploy)
+          echo "$CHART $VERSION: $version_digest; deploy: $deploy_digest"
+          [[ -n $version_digest && $version_digest == "$deploy_digest" ]]

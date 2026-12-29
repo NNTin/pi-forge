@@ -1,0 +1,25 @@
+{{- define "netinstall.labels" -}}
+app.kubernetes.io/name: pi-forge-netinstall
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | quote }}
+{{- end }}
+
+{{- define "netinstall.selector" -}}
+app.kubernetes.io/name: pi-forge-netinstall
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}
+
+{{- define "netinstall.image" -}}
+{{- if .Values.image.digest -}}
+{{ .Values.image.repository }}@{{ .Values.image.digest }}
+{{- else -}}
+{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}
+{{- end -}}
+{{- end }}
+
+{{/* The install record: its name must never change, or every device is installed again. */}}
+{{- define "netinstall.record" -}}
+{{ .Release.Name }}-installed
+{{- end }}

@@ -1,0 +1,13 @@
+apiVersion: v2
+name: pi-forge-netinstall
+description: >-
+  pi-forge network install server for Raspberry Pi 4: dnsmasq as proxyDHCP
+  and TFTP server and an HTTP endpoint, in a hostNetwork pod (pi-forge#30).
+type: application
+# CI sets the version and appVersion when it publishes: the vX.Y.Z of a tag
+# without its v, or 0.0.0-nightly.g<commit> for the nightly.
+version: 0.0.0-dev
+appVersion: 0.0.0-dev
+home: https://github.com/NNTin/pi-forge
+sources:
+  - https://github.com/NNTin/pi-forge

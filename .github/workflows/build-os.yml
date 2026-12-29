@@ -60,6 +60,10 @@ jobs:
           echo "matrix=$matrix" >>"$GITHUB_OUTPUT"
 
       - name: Run the unit tests
+        env:
+          # The chart's tests render it with the runner's helm; without helm
+          # they fail instead of skipping.
+          PI_FORGE_REQUIRE_HELM: '1'
         run: |
           pip install pyyaml
           python3 shared/run-tests.py
