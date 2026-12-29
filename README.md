@@ -342,20 +342,40 @@ the fork as `ref` (default `master`). The workflow:
    `os/nixos/flake.nix` (`python3 shared/pins.py set-emeet-pixyd COMMIT LABEL`),
    locks it in `flake.lock` (`nix flake update emeet-pixyd`) and fails unless
    `python3 shared/pins.py check` passes and only those three files changed;
-3. opens a pull request with them against the branch it ran on, from the branch
-   `emeet-pixyd-pin/SHA`, listing the fork's commits since the previous pin.
+3. as the pi-forge pin GitHub App, pushes the branch `emeet-pixyd-pin/SHA` and
+   opens a pull request with them against the branch it ran on, listing the
+   fork's commits since the previous pin;
+4. on the default branch, turns on auto-merge (squash) for it, provided the
+   branch requires status checks: the pull request merges itself once its
+   required checks have passed.
 
 Merging that pull request is the update. Nothing is written to the fork. A
 pull request that changes the workflow or `shared/pins.py` runs it without
-opening anything.
+opening anything and without the App.
 
-The workflow opens the pull request with `GITHUB_TOKEN`, and GitHub starts no
-workflow for a pull request opened with that token. **Close and reopen the pull
-request to start its CI**; its body says so too. CI then checks the pins and
-the flake: the NixOS checks build the new commit from source for x86_64 and run
-the VM tests with it. It builds no image and no Raspberry Pi OS binary: for
-that, run **Build Raspberry Pi images** on the pull request's branch with the
-image family `both` and **nightly** unticked, which publishes nothing.
+The App opens the pull request because GitHub starts no workflow for a pull
+request opened with `GITHUB_TOKEN`; one opened by the App gets its CI like any
+other. CI checks the pins and the flake: the NixOS checks build the new commit
+from source for x86_64 and run the VM tests with it. It builds no image and no
+Raspberry Pi OS binary: for that, run **Build Raspberry Pi images** on the pull
+request's branch with the image family `both` and **nightly** unticked, which
+publishes nothing.
+
+Without required status checks on the default branch, auto-merge would merge
+before CI has run, so the workflow then leaves the pull request open with a
+warning. On any other branch it never merges.
+
+What the workflow needs:
+
+- A GitHub App installed on this repository only, with the repository
+  permissions **Contents: Read and write** and **Pull requests: Read and
+  write** (and the mandatory **Metadata: Read-only**), no webhook. The workflow
+  asks for a token with only those two write permissions.
+- The repository variable `PIN_APP_CLIENT_ID`, the App's client ID, and the
+  repository secret `PIN_APP_PRIVATE_KEY`, a private key of the App.
+- For auto-merge: **Allow auto-merge** in the repository settings, and a branch
+  ruleset (or protection rule) on the default branch that requires the status
+  checks of the image workflow's pull request run.
 
 ## AO usage
 

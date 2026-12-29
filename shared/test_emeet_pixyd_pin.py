@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import re
 import tempfile
 import unittest
 
@@ -55,10 +56,29 @@ class Workflow(unittest.TestCase):
         self.assertEqual(pin.count("COMMIT: ${{ needs.build.outputs.sha }}"), 3)
         self.assertEqual(pin.count("VERSION: ${{ needs.build.outputs.version }}"), 3)
 
-    def test_only_the_pin_job_can_write_and_never_to_the_fork(self):
+    def test_only_the_app_token_can_write_and_never_to_the_fork(self):
         self.assertRegex(self.text, r"\npermissions:\n  contents: read\n")
-        self.assertEqual(self.text.count("contents: write"), 1)
-        self.assertIn("contents: write\n      pull-requests: write\n", job_block(WORKFLOW, "pin"))
+        self.assertNotRegex(self.text, r"\n +contents: write")
+        pin = job_block(WORKFLOW, "pin")
+        self.assertIn("    permissions:\n      contents: read\n", pin)
+        self.assertIn(
+            "      - uses: actions/checkout@v7\n        with:\n          persist-credentials: false\n", pin
+        )
+        # The App's token, made only for a dispatch that changes the pin,
+        # with only the two permissions it needs.
+        self.assertIn(
+            "        id: app\n"
+            "        if: github.event_name == 'workflow_dispatch' && steps.pin.outputs.changed == 'true'\n"
+            "        uses: actions/create-github-app-token@v3\n"
+            "        with:\n"
+            "          client-id: ${{ vars.PIN_APP_CLIENT_ID }}\n"
+            "          private-key: ${{ secrets.PIN_APP_PRIVATE_KEY }}\n"
+            "          permission-contents: write\n"
+            "          permission-pull-requests: write\n",
+            pin,
+        )
+        self.assertEqual(re.findall(r"secrets\.[\w-]+", self.text), ["secrets.PIN_APP_PRIVATE_KEY"])
+        self.assertIn("GH_TOKEN: ${{ steps.app.outputs.token }}\n", pin)
         self.assertIn(
             "          repository: NNTin/emeet-pixyd\n"
             "          ref: ${{ needs.build.outputs.sha }}\n"
@@ -71,7 +91,6 @@ class Workflow(unittest.TestCase):
         self.assertEqual(script.count("git push"), 1)
         self.assertIn('git push origin "HEAD:refs/heads/$branch"\n', script)
         self.assertNotIn(".emeet-pixyd", script)
-        self.assertNotRegex(self.text, r"secrets\.(?!GITHUB_TOKEN\b)")
 
     def test_opens_the_pull_request_only_for_a_dispatch(self):
         names = [step.name for step in steps(WORKFLOW)]
@@ -88,9 +107,11 @@ class Workflow(unittest.TestCase):
         # Exactly the three pin files are committed.
         self.assertIn("git add shared/pins.json os/nixos/flake.nix os/nixos/flake.lock\n", script)
 
-    def test_the_body_says_how_to_start_ci(self):
-        script = step_script(WORKFLOW, "Write the pull request body")
-        self.assertIn("Close and reopen it to run CI.", script)
+    def test_auto_merge_squashes_into_the_default_branch_only(self):
+        script = step_script(WORKFLOW, "Open the pull request")
+        self.assertIn('gh pr merge "$url" --auto --squash\n', script)
+        self.assertLess(script.index('[[ $BASE != "$DEFAULT_BRANCH" ]]'), script.index("gh pr merge"))
+        self.assertIn("DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}\n", job_block(WORKFLOW, "pin"))
 
 
 @unittest.skipUnless(shutil.which("git"), "needs git")
@@ -245,7 +266,6 @@ class Body(unittest.TestCase):
         self.assertEqual(listed, [f"{self.commits[2][:7]} feat: more", f"{self.commits[1][:7]} fix: a @name and #7"])
         # Mentions and issue numbers only inside the code block.
         self.assertEqual(text.count("@name"), 1)
-        self.assertIn("Close and reopen it to run CI.", text)
         self.assertIn("Nothing was tested with a camera.", text)
 
     def test_says_when_the_previous_pin_is_not_an_ancestor(self):
@@ -263,6 +283,110 @@ class Body(unittest.TestCase):
         self.assertLess(len(text), 65536)
         self.assertIn("## Fork commits since the previous pin (702)", text)
         self.assertRegex(text, r"The newest \d+ of 702 are listed; the compare link above has all of them.")
+
+
+# Stands in for gh: answers the calls of the open step and logs every call.
+FAKE_GH = """\
+#!/usr/bin/env bash
+set -eu
+printf '%s\\n' "$*" >>"$FAKE_GH_LOG"
+case "$1 $2" in
+"api users/"*) echo 4242 ;;
+"auth setup-git") ;;
+"pr create") echo "https://github.com/NNTin/pi-forge/pull/99" ;;
+"api repos/NNTin/pi-forge/branches/"*) echo "$FAKE_PROTECTED" ;;
+"api repos/NNTin/pi-forge/rules/"*) echo "$FAKE_RULED" ;;
+"pr merge") ;;
+*) echo "fake gh: unexpected $*" >&2; exit 99 ;;
+esac
+"""
+
+
+@unittest.skipUnless(shutil.which("git"), "needs git")
+class OpenStep(unittest.TestCase):
+    """The open step on a stand-in pi-forge, with a fake gh."""
+
+    def setUp(self):
+        self.work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.env = {**os.environ, **GIT_ENV}
+        self.origin = self.work / "origin.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(self.origin)], check=True, env=self.env)
+        self.tree = self.work / "tree"
+        subprocess.run(["git", "clone", "-q", str(self.origin), str(self.tree)], check=True, env=self.env, capture_output=True)
+        for path in PIN_FILES:
+            (self.tree / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.tree / path).write_text("old\n")
+        subprocess.run(["git", "-C", str(self.tree), "add", "-A"], check=True, env=self.env)
+        subprocess.run(["git", "-C", str(self.tree), "commit", "-q", "-m", "pins"], check=True, env=self.env)
+        subprocess.run(["git", "-C", str(self.tree), "push", "-q", "origin", "HEAD:refs/heads/main"], check=True, env=self.env)
+        for path in PIN_FILES:
+            (self.tree / path).write_text("new\n")
+        self.bin = self.work / "bin"
+        self.bin.mkdir()
+        (self.bin / "gh").write_text(FAKE_GH)
+        (self.bin / "gh").chmod(0o755)
+        self.log = self.work / "gh.log"
+        self.log.write_text("")
+        (self.work / "body.md").write_text("body\n")
+
+    def run_open(self, base="main", protected="0", ruled="0"):
+        # No GIT_AUTHOR_* or GIT_COMMITTER_*: the step sets the identity.
+        env = {
+            **{k: v for k, v in self.env.items() if not k.startswith(("GIT_AUTHOR", "GIT_COMMITTER"))},
+            "PATH": f"{self.bin}:{os.environ['PATH']}",
+            "FAKE_GH_LOG": str(self.log),
+            "FAKE_PROTECTED": protected,
+            "FAKE_RULED": ruled,
+            "GH_TOKEN": "app-token",
+            "APP_SLUG": "pi-forge-pins",
+            "BASE": base,
+            "DEFAULT_BRANCH": "main",
+            "COMMIT": "e" * 40,
+            "VERSION": "v0.8.0-3-geeeeeee",
+            "BODY": str(self.work / "body.md"),
+            "GITHUB_REPOSITORY": "NNTin/pi-forge",
+            "GITHUB_STEP_SUMMARY": str(self.work / "summary.md"),
+        }
+        result = subprocess.run(
+            ["bash", "-c", step_script(WORKFLOW, "Open the pull request")],
+            cwd=self.tree, env=env, capture_output=True, text=True, timeout=60,
+        )
+        return result, self.log.read_text().splitlines()
+
+    def test_pushes_the_app_commit_and_opens_the_pull_request(self):
+        result, calls = self.run_open(base="topic")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        branch = "emeet-pixyd-pin/" + "e" * 12
+        self.assertEqual(git(self.origin, "rev-parse", f"refs/heads/{branch}"), git(self.tree, "rev-parse", "HEAD"))
+        self.assertEqual(git(self.tree, "log", "-1", "--format=%an <%ae>%n%s"),
+                         "pi-forge-pins[bot] <4242+pi-forge-pins[bot]@users.noreply.github.com>\n"
+                         "build: bump emeet-pixyd to v0.8.0-3-geeeeeee")
+        self.assertEqual(git(self.tree, "show", "--name-only", "--format=", "HEAD").splitlines(), PIN_FILES)
+        self.assertIn(f"pr create --base topic --head {branch} --title build: bump emeet-pixyd to v0.8.0-3-geeeeeee "
+                      f"--body-file {self.work / 'body.md'}", calls)
+        self.assertIn("is not the default branch main", result.stdout)
+        self.assertFalse([call for call in calls if call.startswith("pr merge")])
+
+    def test_auto_merges_into_a_default_branch_that_requires_checks(self):
+        for protected, ruled in (("2", "0"), ("0", "1")):
+            with self.subTest(protected=protected, ruled=ruled):
+                self.setUp()
+                result, calls = self.run_open(protected=protected, ruled=ruled)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("pr merge https://github.com/NNTin/pi-forge/pull/99 --auto --squash", calls)
+
+    def test_leaves_it_open_without_required_checks(self):
+        result, calls = self.run_open()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("requires no status checks, so auto-merge would merge before CI", result.stdout)
+        self.assertFalse([call for call in calls if call.startswith("pr merge")])
+
+    def test_refuses_an_existing_branch(self):
+        self.run_open(base="topic")
+        subprocess.run(["git", "-C", str(self.tree), "switch", "-q", "-"], check=True, env=self.env)
+        result, _ = self.run_open(base="topic")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("exists already", result.stdout)
 
 
 if __name__ == "__main__":

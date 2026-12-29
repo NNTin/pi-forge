@@ -9,16 +9,24 @@ name: Pin emeet-pixyd
 #      --tags --always, the label the binaries report) to shared/pins.json,
 #      the commit to os/nixos/flake.nix, and locks it in flake.lock. Nothing
 #      else changes, and nothing is written to the fork.
-#   4. It opens a pull request with those three files against the branch the
-#      workflow ran on, listing the fork's commits since the previous pin.
-#      Merging it is the update.
+#   4. As the pi-forge pin GitHub App, it pushes the branch
+#      emeet-pixyd-pin/SHA and opens a pull request with those three files
+#      against the branch the workflow ran on, listing the fork's commits
+#      since the previous pin. Merging it is the update.
+#   5. On the default branch, it turns on auto-merge (squash), provided that
+#      branch requires status checks: the pull request then merges itself
+#      once its CI has passed. Without required checks, auto-merge would merge
+#      it before CI, so it stays open for a person to merge.
 #
-# The pull request is opened with GITHUB_TOKEN, and GitHub starts no workflow
-# for it: its CI starts when someone closes and reopens it (README.md,
-# "Updating the emeet-pixyd pin"). The body says so.
+# The App's token, not GITHUB_TOKEN, opens the pull request: GitHub starts no
+# workflow for a pull request opened with GITHUB_TOKEN, and this one needs its
+# CI. The App's client ID is the repository variable PIN_APP_CLIENT_ID, its
+# private key the secret PIN_APP_PRIVATE_KEY; the token gets only contents and
+# pull-requests write (README.md, "Updating the emeet-pixyd pin").
 #
-# A pull request that changes this file or shared/pins.py runs it without opening anything: it
-# pins the fork's master in its checkout and shows the change and the body.
+# A pull request that changes this file or shared/pins.py runs it without
+# opening anything and without the App: it pins the fork's master in its
+# checkout and shows the change and the body.
 on:
   workflow_dispatch:
     inputs:
@@ -52,12 +60,14 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    # GITHUB_TOKEN only reads: the App's token pushes and opens the pull
+    # request.
     permissions:
-      # To push the branch of the pull request to pi-forge and open it.
-      contents: write
-      pull-requests: write
+      contents: read
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       # The fork's history, for the commits since the previous pin. Read
       # only: no credentials stay in it.
@@ -153,18 +163,28 @@ jobs:
                 echo "The newest $shown of $count are listed; the compare link above has all of them."
               fi
             fi
-            echo
-            echo "## CI"
-            echo
-            echo "This pull request was opened by a workflow with \`GITHUB_TOKEN\`, which starts no workflow. Close and reopen it to run CI."
           } >"$BODY"
           cat "$BODY" >>"$GITHUB_STEP_SUMMARY"
+
+      # Only for a dispatch that changes the pin: a pull request's dry run
+      # needs no App and no secret.
+      - name: Create the App token
+        id: app
+        if: github.event_name == 'workflow_dispatch' && steps.pin.outputs.changed == 'true'
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.PIN_APP_CLIENT_ID }}
+          private-key: ${{ secrets.PIN_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
 
       - name: Open the pull request
         if: github.event_name == 'workflow_dispatch' && steps.pin.outputs.changed == 'true'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
           BASE: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           COMMIT: ${{ needs.build.outputs.sha }}
           VERSION: ${{ needs.build.outputs.version }}
           BODY: ${{ runner.temp }}/body.md
@@ -175,13 +195,37 @@ jobs:
             echo "::error::the branch $branch exists already: merge or close its pull request and delete it first"
             exit 1
           fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          # The commit is the App's, as its pull request is.
+          bot="${APP_SLUG}[bot]"
+          bot_id=$(gh api "users/$bot" --jq .id)
+          git config user.name "$bot"
+          git config user.email "$bot_id+$bot@users.noreply.github.com"
           git switch -c "$branch"
           git add shared/pins.json os/nixos/flake.nix os/nixos/flake.lock
           git commit -m "build: bump emeet-pixyd to $VERSION" \
             -m "Pins NNTin/emeet-pixyd $COMMIT ($VERSION) in shared/pins.json, os/nixos/flake.nix and flake.lock."
-          # To pi-forge, the checkout's origin; the fork has no credentials.
+          # To pi-forge, the checkout's origin, with the App's token; the fork
+          # has no credentials.
+          gh auth setup-git
           git push origin "HEAD:refs/heads/$branch"
-          gh pr create --base "$BASE" --head "$branch" \
-            --title "build: bump emeet-pixyd to $VERSION" --body-file "$BODY"
+          url=$(gh pr create --base "$BASE" --head "$branch" \
+            --title "build: bump emeet-pixyd to $VERSION" --body-file "$BODY")
+          echo "Opened $url" | tee -a "$GITHUB_STEP_SUMMARY"
+
+          # Auto-merge only into the default branch, and only when it
+          # requires status checks (a branch protection rule or a ruleset):
+          # otherwise auto-merge would merge before CI has run.
+          if [[ $BASE != "$DEFAULT_BRANCH" ]]; then
+            echo "::notice::$BASE is not the default branch $DEFAULT_BRANCH: the pull request is not merged automatically."
+            exit 0
+          fi
+          protected=$(gh api "repos/$GITHUB_REPOSITORY/branches/$BASE" \
+            --jq '(.protection.required_status_checks.checks // []) | length')
+          ruled=$(gh api "repos/$GITHUB_REPOSITORY/rules/branches/$BASE" \
+            --jq '[.[] | select(.type == "required_status_checks")] | length')
+          if [[ $protected -eq 0 && $ruled -eq 0 ]]; then
+            echo "::warning::$BASE requires no status checks, so auto-merge would merge before CI: merge $url by hand once its CI has passed."
+            exit 0
+          fi
+          gh pr merge "$url" --auto --squash
+          echo "Auto-merge is on: $url merges once its required checks pass." | tee -a "$GITHUB_STEP_SUMMARY"
