@@ -93,6 +93,7 @@ in
   testScript = ''
     import hashlib
     import json
+    import lzma
     import re
     import subprocess
     import tempfile
@@ -126,16 +127,20 @@ in
                     return False
         return True
 
-    def sha256_of(path, length):
-        digest = hashlib.sha256()
-        with path.open("rb") as disk:
-            remaining = length
-            while remaining:
-                chunk = disk.read(min(mib, remaining))
-                assert chunk, f"{path} is shorter than {length} bytes"
-                digest.update(chunk)
-                remaining -= len(chunk)
-        return digest.hexdigest()
+    image = lzma.decompress(Path("${testImage}/test.img.xz").read_bytes())
+    assert len(image) == size and hashlib.sha256(image).hexdigest() == manifest["extract_sha256"]
+
+    def assert_holds_image(path):
+        """The disk starts with the image's bytes; else where they differ."""
+        data = path.read_bytes()
+        if data[:size] == image:
+            return
+        first = next(i for i in range(size) if i >= len(data) or data[i] != image[i])
+        moved = data.find(image[mib:mib + 4096])
+        raise AssertionError(
+            f"{path} does not hold the image: the first difference is at byte {first}; "
+            f"blank: {is_blank(path)}; the image's second MiB starts at byte {moved} of the disk, not {mib}"
+        )
 
     def fat_file(path, name):
         # The boot partition starts at 1 MiB.
@@ -209,7 +214,7 @@ in
         assert reason is None, f"the install failed: {reason}"
         # -no-reboot: QEMU exits when the installer reboots.
         machine.wait_for_shutdown()
-        assert sha256_of(target, size) == manifest["extract_sha256"], f"{target} does not hold the image"
+        assert_holds_image(target)
         assert fat_file(target, "user-data") == USER_DATA
         assert fat_file(target, "network-config") == NETWORK_CONFIG
         # The image's own meta-data stays.
@@ -245,11 +250,11 @@ in
         for path in ([sd] if sd is not None else []) + list(usb):
             assert is_blank(path), f"{path} was written"
 
-    with subtest("installs onto the SD card and leaves the USB drive alone"):
-        expect_install(blank("sd1.img", 64), blank("usb1.img", 64), "sd")
-
     with subtest("installs onto the USB drive and leaves the SD card alone"):
-        expect_install(blank("usb2.img", 64), blank("sd2.img", 64), "usb")
+        expect_install(blank("usb1.img", 64), blank("sd1.img", 64), "usb")
+
+    with subtest("installs onto the SD card and leaves the USB drive alone"):
+        expect_install(blank("sd2.img", 64), blank("usb2.img", 64), "sd")
 
     with subtest("refuses a missing disk"):
         expect_refusal(
