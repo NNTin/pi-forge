@@ -58,17 +58,17 @@
         "treefmt-nix": "treefmt-nix"
       },
       "locked": {
-        "lastModified": 1798494505,
-        "narHash": "sha256-jcMRJgWQi5KpHLfCql9905UFlnajjSc9BCH7XuM4Mhk=",
+        "lastModified": 1798466019,
+        "narHash": "sha256-0Om1C9EvJP9WKv6i6ZoPYmqMqz/HcCkp2WoF+m/LqzU=",
         "owner": "NNTin",
         "repo": "emeet-pixyd",
-        "rev": "4a4352d5c989616d7f0adbeb929539ca438e7e8f",
+        "rev": "1c95dddc08bc376f6a1e6a4e6cb6ed7b2ee452a9",
         "type": "github"
       },
       "original": {
         "owner": "NNTin",
         "repo": "emeet-pixyd",
-        "rev": "4a4352d5c989616d7f0adbeb929539ca438e7e8f",
+        "rev": "1c95dddc08bc376f6a1e6a4e6cb6ed7b2ee452a9",
         "type": "github"
       }
     },
