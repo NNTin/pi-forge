@@ -83,8 +83,10 @@ pkgs.runCommand "pi-forge-netinstall-stub" { } ''
     exit 1
   fi
   cp ${configTxt} $out/config.txt
-  # The server appends pi_forge.server=ADDRESS:PORT.
-  echo "console=serial0,115200 console=tty1 rdinit=/init loglevel=6" >$out/cmdline.txt
+  # The server appends pi_forge.server=ADDRESS:PORT and pi_forge.after.
+  # panic=10: a stub that panics restarts instead of waiting for someone to
+  # power the Pi off and on.
+  echo "console=serial0,115200 console=tty1 rdinit=/init loglevel=6 panic=10" >$out/cmdline.txt
   test -s $out/bcm2711-rpi-4-b.dtb
   ls -l $out
 ''

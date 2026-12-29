@@ -46,6 +46,8 @@ spec:
               value: {{ $port | quote }}
             - name: PI_FORGE_STUB_MACS
               value: {{ join "," .Values.stub.macs | quote }}
+            - name: PI_FORGE_STUB_AFTER
+              value: {{ .Values.stub.after | default "poweroff" | quote }}
             - name: PI_FORGE_TFTP_ROOT
               value: /srv/tftp
             - name: PI_FORGE_RUN_DIR

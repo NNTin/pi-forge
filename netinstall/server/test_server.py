@@ -21,6 +21,7 @@ def settings(root, **changes):
         "interface": "enp89s0",
         "http_port": 8067,
         "stub_macs": (),
+        "stub_after": "poweroff",
         "stub_dir": root / "stub",
         "tftp_root": root / "tftp",
         "run_dir": root / "run",
@@ -44,6 +45,8 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(got.http_port, 8067)
         self.assertEqual(got.stub_macs, ("dc:a6:32:00:00:01", "dc:a6:32:00:00:02"))
         self.assertEqual(got.tftp_root, Path("/srv/tftp"))
+        self.assertEqual(got.stub_after, "poweroff")
+        self.assertEqual(server.Settings.from_env({"PI_FORGE_INTERFACE": "eth0", "PI_FORGE_STUB_AFTER": "reboot"}).stub_after, "reboot")
 
     def test_nobody_gets_the_stub_by_default(self):
         self.assertEqual(server.Settings.from_env({"PI_FORGE_INTERFACE": "eth0"}).stub_macs, ())
@@ -56,6 +59,7 @@ class SettingsTest(unittest.TestCase):
             {"PI_FORGE_INTERFACE": "eth0", "PI_FORGE_HTTP_PORT": "70000"},
             {"PI_FORGE_INTERFACE": "eth0", "PI_FORGE_STUB_MACS": "dc:a6:32:00:00"},
             {"PI_FORGE_INTERFACE": "eth0", "PI_FORGE_STUB_MACS": "dc:a6:32:00:00:01\ndhcp-range=x"},
+            {"PI_FORGE_INTERFACE": "eth0", "PI_FORGE_STUB_AFTER": "halt"},
         ):
             with self.subTest(env=env), self.assertRaises(ValueError):
                 server.Settings.from_env(env)
@@ -77,18 +81,51 @@ class DnsmasqConfigTest(unittest.TestCase):
             "tftp-root=/x/tftp",
             "pid-file=",
             "dhcp-leasefile=/x/run/dnsmasq.leases",
+            "dhcp-hostsfile=/x/run/stub-hosts",
+            "dhcp-ignore=tag:!pi-forge-stub",
         ):
             self.assertIn(line, lines)
         # It never hands out addresses of its own.
         self.assertEqual([line for line in lines if line.startswith("dhcp-range=")], ["dhcp-range=192.168.1.0,proxy"])
 
     def test_only_the_listed_devices_get_the_boot_server(self):
+        # The devices are in the hosts file, never in the configuration.
         self.assertFalse([line for line in self.config() if line.startswith("dhcp-host=")])
-        lines = self.config(stub_macs=("dc:a6:32:00:00:01", "dc:a6:32:00:00:02"))
-        self.assertIn("dhcp-host=dc:a6:32:00:00:01,set:pi-forge-stub", lines)
-        self.assertIn("dhcp-host=dc:a6:32:00:00:02,set:pi-forge-stub", lines)
+        self.assertEqual(server.hosts_lines(()), "")
+        self.assertEqual(
+            server.hosts_lines(("dc:a6:32:00:00:01", "dc:a6:32:00:00:02")),
+            "dc:a6:32:00:00:01,set:pi-forge-stub\ndc:a6:32:00:00:02,set:pi-forge-stub\n",
+        )
         # Every pxe-service needs the tag, so untagged devices get nothing.
+        lines = self.config()
         self.assertTrue(all("tag:pi-forge-stub" in line for line in lines if line.startswith("pxe-service=")))
+
+
+class PendingTest(unittest.TestCase):
+    def test_a_device_gets_the_stub_once(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "stub-hosts"
+            reloads = []
+            pending = server.Pending(path, ("dc:a6:32:00:00:01", "dc:a6:32:00:00:02"), lambda: reloads.append(1))
+            pending.write()
+            self.assertTrue(pending.done("dc:a6:32:00:00:01"))
+            self.assertEqual(path.read_text(), "dc:a6:32:00:00:02,set:pi-forge-stub\n")
+            self.assertEqual(reloads, [1])
+            # A second report, or one from a device that was never listed,
+            # changes nothing.
+            self.assertFalse(pending.done("dc:a6:32:00:00:01"))
+            self.assertFalse(pending.done("dc:a6:32:00:00:09"))
+            self.assertEqual(reloads, [1])
+
+    def test_a_failed_reload_is_logged(self):
+        with tempfile.TemporaryDirectory() as temp:
+            def reload():
+                raise PermissionError("Operation not permitted")
+
+            pending = server.Pending(Path(temp) / "stub-hosts", ("dc:a6:32:00:00:01",), reload)
+            with redirect_stdout(io.StringIO()) as out:
+                self.assertTrue(pending.done("dc:a6:32:00:00:01"))
+            self.assertIn('"event": "reload-failed"', out.getvalue())
 
 
 class TftpRootTest(unittest.TestCase):
@@ -111,14 +148,22 @@ class TftpRootTest(unittest.TestCase):
             sorted(str(path.relative_to(tftp)) for path in tftp.rglob("*")),
             ["cmdline.txt", "overlays", "overlays/x.dtbo", "start4.elf"],
         )
-        self.assertEqual((tftp / "cmdline.txt").read_text(), "console=tty1 pi_forge.server=192.168.1.23:8067\n")
+        self.assertEqual(
+            (tftp / "cmdline.txt").read_text(), "console=tty1 pi_forge.server=192.168.1.23:8067 pi_forge.after=poweroff\n"
+        )
         self.assertEqual((tftp / "start4.elf").stat().st_mode & 0o777, 0o644)
 
     def test_without_a_stub_it_still_starts(self):
         with redirect_stdout(io.StringIO()) as out:
             server.prepare_tftp_root(settings(self.root), "10.0.0.2")
         self.assertIn('"event": "stub-missing"', out.getvalue())
-        self.assertEqual((self.root / "tftp" / "cmdline.txt").read_text(), "pi_forge.server=10.0.0.2:8067\n")
+        self.assertEqual(
+            (self.root / "tftp" / "cmdline.txt").read_text(), "pi_forge.server=10.0.0.2:8067 pi_forge.after=poweroff\n"
+        )
+
+    def test_the_stub_may_reboot(self):
+        server.prepare_tftp_root(settings(self.root, stub_after="reboot"), "10.0.0.2")
+        self.assertIn(" pi_forge.after=reboot\n", (self.root / "tftp" / "cmdline.txt").read_text())
 
 
 class DevicesTest(unittest.TestCase):
@@ -135,6 +180,11 @@ class DevicesTest(unittest.TestCase):
 
 
 class StubReportTest(unittest.TestCase):
+    def test_reads_the_stub_uptime(self):
+        self.assertEqual(
+            server.stub_report("serial=abcdef01&mac=dc:a6:32:00:00:01&uptime=4.21", "10.0.0.5")["uptime"], 4.21
+        )
+
     def test_reads_serial_and_mac(self):
         self.assertEqual(
             server.stub_report("serial=10000000ABCDEF01&mac=DC:A6:32:00:00:01", "192.168.1.50"),
@@ -142,7 +192,13 @@ class StubReportTest(unittest.TestCase):
         )
 
     def test_invalid_reports_are_refused(self):
-        for query in ("", "serial=abcdef01", "mac=dc:a6:32:00:00:01", "serial=xyz&mac=dc:a6:32:00:00:01"):
+        for query in (
+            "",
+            "serial=abcdef01",
+            "mac=dc:a6:32:00:00:01",
+            "serial=xyz&mac=dc:a6:32:00:00:01",
+            "serial=abcdef01&mac=dc:a6:32:00:00:01&uptime=soon",
+        ):
             with self.subTest(query=query):
                 self.assertIsNone(server.stub_report(query, "192.168.1.50"))
 
@@ -150,7 +206,14 @@ class StubReportTest(unittest.TestCase):
 class HttpTest(unittest.TestCase):
     def setUp(self):
         self.healthy = True
-        handler = type("TestHandler", (server.Handler,), {"healthy": staticmethod(lambda: self.healthy)})
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.reloads = []
+        self.pending = server.Pending(Path(temp.name) / "stub-hosts", ("dc:a6:32:00:00:01",), lambda: self.reloads.append(1))
+        self.pending.write()
+        handler = type(
+            "TestHandler", (server.Handler,), {"healthy": staticmethod(lambda: self.healthy), "pending": self.pending}
+        )
         self.httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
         self.addCleanup(self.httpd.server_close)
         thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
@@ -181,6 +244,22 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(report[0]["serial"], "10000000abcdef01")
         self.assertEqual(report[0]["mac"], "dc:a6:32:00:00:01")
         self.assertEqual(report[0]["client"], "127.0.0.1")
+
+    def test_the_pod_stops_answering_a_device_after_its_stub_up(self):
+        query = "/stub-up?serial=10000000abcdef01&mac=dc:a6:32:00:00:01&uptime=3.5"
+        status, lines = self.get(query)
+        self.assertEqual(status, 204)
+        events = [line["event"] for line in lines]
+        self.assertEqual(events[:2], ["stub-up", "stub-done"])
+        self.assertEqual(lines[0]["uptime"], 3.5)
+        self.assertEqual(lines[1]["answering"], [])
+        self.assertEqual(self.pending.path.read_text(), "")
+        self.assertEqual(self.reloads, [1])
+        # A second report is logged but changes nothing.
+        status, lines = self.get(query)
+        self.assertEqual(status, 204)
+        self.assertNotIn("stub-done", [line["event"] for line in lines])
+        self.assertEqual(self.reloads, [1])
 
     def test_invalid_and_unknown_requests(self):
         status, lines = self.get("/stub-up?serial=nope")
