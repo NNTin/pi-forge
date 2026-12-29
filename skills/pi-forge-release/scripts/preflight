@@ -5,7 +5,9 @@
 # TAG exists on GitHub, COMMIT is the head of main on GitHub and in the local
 # checkout, and releases/TAG.md at COMMIT is valid release notes whose pinned
 # revisions are the pins at COMMIT (the image workflow publishes them as the
-# release body, pi-forge#27). Prints the previous tag for `changes`.
+# release body, pi-forge#27): the NNTin/ao and pi-gen commits, and the
+# NNTin/emeet-pixyd commit with its version label as the link text
+# (pi-forge#69). Prints the previous tag for `changes`.
 # Exit status: 0 all checks passed, 1 a check failed, 2 usage or lookup error.
 here=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source-path=SCRIPTDIR source=common.sh
@@ -79,17 +81,28 @@ if [[ -n "$commit" ]]; then
 		fail "no $NOTES_DIR/ or $NOTES_SCRIPT at the commit"
 	elif msg=$(notes_script "$notes_tmp" check "$NOTES_DIR" "$REPO" "$tag" "$commit"); then
 		pass "$msg at the commit"
-		# pin_linked LABEL URL: the notes link the pin.
+		# pin_linked LABEL URL [TEXT]: the notes link the pin, with TEXT as the
+		# link text if given.
 		pin_linked() {
-			if grep -qF -- "($2)" "$notes_tmp/$notes"; then
+			local link="($2)" wanted=$2
+			if [[ -n "${3:-}" ]]; then
+				link="[\`$3\`]$link"
+				wanted=$link
+			fi
+			if grep -qF -- "$link" "$notes_tmp/$notes"; then
 				pass "$notes links the $1 pin"
 			else
-				fail "$notes does not link the $1 pin: $2"
+				fail "$notes does not link the $1 pin: $wanted"
 			fi
 		}
 		pin_linked NNTin/ao "https://github.com/$AO_REPO/commit/$(ao_pin "$commit")"
 		pin_linked pi-gen "https://github.com/$PIGEN_REPO/commit/$(pigen_pin "$commit")"
-		pin_linked emeet-pixyd "https://github.com/$EMEET_REPO/releases/tag/$(emeet_pin_version "$commit")"
+		emeet_commit=$(emeet_pin_commit "$commit")
+		if [[ "$(emeet_pin_repository "$commit")" == "$EMEET_REPO" && -n "$emeet_commit" ]]; then
+			pin_linked emeet-pixyd "https://github.com/$EMEET_REPO/commit/$emeet_commit" "$(emeet_pin_version "$commit")"
+		else
+			fail "$PINS at the commit has no $EMEET_REPO commit for emeet-pixyd (pi-forge#69)"
+		fi
 	else
 		fail "$msg"
 	fi

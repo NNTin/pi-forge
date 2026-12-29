@@ -149,10 +149,12 @@ publishes only if the result is exactly the expected set of assets.
 what both need:
 
 - **Pins.** `shared/pins.json` holds the NNTin/ao commit of the AO bundle, the
-  pi-gen commit, and the emeet-pixyd release with the SHA-256 of its ARM64
-  archive. The workflow and the scripts read it with
+  pi-gen commit, and the emeet-pixyd commit of
+  [NNTin/emeet-pixyd](https://github.com/NNTin/emeet-pixyd) with its version
+  label (see [Updating the emeet-pixyd pin](#updating-the-emeet-pixyd-pin)).
+  The workflow and the scripts read it with
   `python3 shared/pins.py get NAME.FIELD`, for example `get ao.revision`. Nix
-  cannot read a flake input from a file, so the emeet-pixyd release is also in
+  cannot read a flake input from a file, so the emeet-pixyd commit is also in
   `os/nixos/flake.nix` and `flake.lock`; `python3 shared/pins.py check` fails
   when they differ, and CI runs it.
 - **Service settings.** `shared/services.json` holds what both operating
@@ -262,20 +264,24 @@ The **Build emeet-pixyd** workflow (`.github/workflows/emeet-pixyd.yml`,
 [emeet-onvif-bridge#16](https://github.com/NNTin/emeet-onvif-bridge/issues/16))
 builds emeet-pixyd natively from one commit of a repository, on
 `ubuntu-24.04-arm` for linux/arm64 and on `ubuntu-24.04` for linux/amd64. The
-images do not use it: they install the pinned release (`shared/pins.json`) or
-its flake. It is for other repositories' CI, which needs a daemon built from a
-branch or a fork.
+image workflow calls it once per run with the pinned commit of
+`shared/pins.json`: the Raspberry Pi OS EMEET image installs its linux/arm64
+binary, after checking that the binary reports the pinned label. The NixOS
+images build the same commit from source with their flake. The **Pin
+emeet-pixyd** workflow calls it too, and other repositories' CI can call it for
+a daemon built from a branch or a fork.
 
-Inputs: `repository` (default `LarsArtmann/emeet-pixyd`; a fork such as
-`NNTin/emeet-pixyd` works too) and `ref` (a branch, tag or commit; empty for the
-repository's default branch). It builds like the upstream release: a static
-binary (`CGO_ENABLED=0`) with `-trimpath`, `-s -w` and the version from
-`git describe --tags` in `main.buildVersion`. Each runner uploads the artifact
-`emeet-pixyd-linux-ARCH-SHA` (ARCH `arm64` or `amd64`, SHA the full commit),
-kept for 14 days, with:
+Inputs: `repository` (default `NNTin/emeet-pixyd`) and `ref` (a branch, tag or
+commit; empty for the repository's default branch). It builds like the upstream
+release: a static binary (`CGO_ENABLED=0`) with `-trimpath`, `-s -w` and the
+version from `git describe --tags --always` in `main.buildVersion`. Each runner
+uploads the artifact `emeet-pixyd-linux-ARCH-SHA` (ARCH `arm64` or `amd64`, SHA
+the full commit), kept for 14 days, with:
 
 - `emeet-pixyd`, the binary;
-- `openapi.json`, the API description that this binary served.
+- `openapi.json`, the API description that this binary served;
+- `LICENSE`, the licence of that commit, which the image installs as
+  `/usr/share/doc/emeet-pixyd/copyright`.
 
 Before the upload, each job smoke-tests the binary: `emeet-pixyd --version` must
 print the version, and the daemon, started on a runner without a camera, must
@@ -309,6 +315,47 @@ jobs:
 The called workflow needs no secrets and only `contents: read`. Its outputs are
 `sha`, `version`, `artifact-arm64` and `artifact-amd64`. Pin `@main` to a commit
 of pi-forge for a reproducible call.
+
+### Updating the emeet-pixyd pin
+
+Every EMEET image builds emeet-pixyd from one commit of
+[NNTin/emeet-pixyd](https://github.com/NNTin/emeet-pixyd), our fork of
+LarsArtmann/emeet-pixyd
+([#69](https://github.com/NNTin/pi-forge/issues/69)), so
+`emeet-pixyd --version` is the same on all of them. The fork makes no releases
+and gets no tags from pi-forge: pi-forge keeps the pin. `shared/pins.json` holds
+`emeet-pixyd.repository` (`NNTin/emeet-pixyd`), `emeet-pixyd.commit` (the full
+SHA) and `emeet-pixyd.version`, the label `git describe --tags --always` gives
+that commit, such as `v0.7.0-721-g4a4352d`. Both images' binaries report it:
+the Raspberry Pi OS build checks it, the NixOS package
+(`os/nixos/packages/emeet-pixyd.nix`) sets it, the flake check
+`emeet-pixyd-version` runs it, and both `verify-image.sh` scripts start the
+binary in the image and compare it with the pin.
+
+To pin another commit, run **Actions → Pin emeet-pixyd → Run workflow**
+(`.github/workflows/emeet-pixyd-pin.yml`) on `main`, with a branch or commit of
+the fork as `ref` (default `master`). The workflow:
+
+1. resolves the ref to one commit, builds it for linux/arm64 and linux/amd64
+   and smoke-tests both binaries, with **Build emeet-pixyd**;
+2. writes that commit and its label to `shared/pins.json` and
+   `os/nixos/flake.nix` (`python3 shared/pins.py set-emeet-pixyd COMMIT LABEL`),
+   locks it in `flake.lock` (`nix flake update emeet-pixyd`) and fails unless
+   `python3 shared/pins.py check` passes and only those three files changed;
+3. opens a pull request with them against the branch it ran on, from the branch
+   `emeet-pixyd-pin/SHA`, listing the fork's commits since the previous pin.
+
+Merging that pull request is the update. Nothing is written to the fork. A
+pull request that changes the workflow or `shared/pins.py` runs it without
+opening anything.
+
+The workflow opens the pull request with `GITHUB_TOKEN`, and GitHub starts no
+workflow for a pull request opened with that token. **Close and reopen the pull
+request to start its CI**; its body says so too. CI then checks the pins and
+the flake: the NixOS checks build the new commit from source for x86_64 and run
+the VM tests with it. It builds no image and no Raspberry Pi OS binary: for
+that, run **Build Raspberry Pi images** on the pull request's branch with the
+image family `both` and **nightly** unticked, which publishes nothing.
 
 ## AO usage
 
@@ -351,9 +398,9 @@ The image has not been tested with a real camera or Raspberry Pi.
 
 The **Build Raspberry Pi images** workflow builds board-specific NixOS AO and
 NixOS EMEET images for Pi 3 Model B v1.2 and Pi 4. The AO images bundle the
-NNTin AO host, the EMEET images
-[emeet-pixyd](https://github.com/LarsArtmann/emeet-pixyd) for the EMEET PIXY
-camera. The NixOS Base configurations are only evaluated and used by the
+NNTin AO host, the EMEET images emeet-pixyd for the EMEET PIXY camera, built
+from source from the pinned commit of
+[NNTin/emeet-pixyd](https://github.com/NNTin/emeet-pixyd). The NixOS Base configurations are only evaluated and used by the
 first-boot test. A manual run builds the Raspberry Pi OS images by default;
 choose the `nixos` or `both` image family to build the four NixOS images. Each
 image and its checksum line are in the workflow artifact
@@ -407,6 +454,9 @@ SSH login, and NetworkManager Wi-Fi profile before and after a reboot.
 `nix build --print-build-logs ./os/nixos#checks.x86_64-linux.emeet-pixyd-user`
 boots a VM without a camera and checks that only the `pixy` service account
 runs emeet-pixyd, also after another user logs in.
+`checks.x86_64-linux.emeet-pixyd-version` builds the pinned emeet-pixyd and
+checks that it, and the package of both EMEET configurations, report the label
+of `shared/pins.json`.
 `checks.x86_64-linux.emeet-onvif-bridge` evaluates the bridge and the firewall
 of the EMEET images, and `checks.x86_64-linux.emeet-onvif-bridge-vm` starts the
 bridge and go2rtc next to emeet-pixyd in a VM without a camera: the device
