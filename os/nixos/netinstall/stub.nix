@@ -73,7 +73,7 @@ pkgs.runCommand "pi-forge-netinstall-stub" { } ''
   cp $fw/start4.elf $fw/fixup4.dat $out/
   # The firmware picks the device tree of the board it runs on.
   cp $fw/bcm2711-*.dtb $out/
-  cp ${kernel}/${kernel.target} $out/kernel8.img
+  cp ${kernel}/${config.system.boot.loader.kernelFile} $out/kernel8.img
   cp ${initrd}/initrd $out/initrd.img
   cp ${configTxt} $out/config.txt
   # The server appends pi_forge.server=ADDRESS:PORT.
