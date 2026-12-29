@@ -1,9 +1,10 @@
 """netinstall/server/pi_forge_netinstall.py: the spike's network install server."""
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import ipaddress
 import json
 from pathlib import Path
+import socket
 import tempfile
 import threading
 import unittest
@@ -186,6 +187,25 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertEqual(lines[0]["event"], "stub-up-invalid")
         self.assertEqual(self.get("/devices")[0], 404)
+
+    def test_a_malformed_request_line_is_logged_as_json(self):
+        # Any LAN client can send one. The server fails such a request before
+        # it has a path, and must log it as JSON, without a traceback.
+        for request, status in ((b"GET / HTTP/9.9\r\n\r\n", b" 505 "), (b"GET /" + b"a" * 70000 + b" HTTP/1.1\r\n\r\n", b" 414 ")):
+            with self.subTest(status=status):
+                out, err = io.StringIO(), io.StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    with socket.create_connection(self.httpd.server_address, timeout=5) as sock:
+                        sock.sendall(request)
+                        reply = sock.recv(4096)
+                self.assertIn(status, reply.split(b"\r\n", 1)[0])
+                self.assertEqual(err.getvalue(), "")
+                lines = [json.loads(line) for line in out.getvalue().splitlines()]
+                self.assertEqual([line["event"] for line in lines], ["http-error", "http"])
+                self.assertIn(status.strip().decode(), lines[0]["error"])
+                self.assertIn(status.strip().decode(), lines[1]["request"])
+        # The server still answers.
+        self.assertEqual(self.get("/healthz"), (200, []))
 
 
 class InterfaceTest(unittest.TestCase):

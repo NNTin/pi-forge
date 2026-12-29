@@ -235,9 +235,14 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def log_error(self, format, *args):  # noqa: A002 - the name of the base class
+        # Malformed requests: a bad request line, a URI too long.
+        log("http-error", client=self.client_address[0], error=format % args)
+
     def log_message(self, format, *args):  # noqa: A002 - the name of the base class
-        # Health checks every few seconds would drown the log.
-        if not self.path.startswith("/healthz"):
+        # Health checks every few seconds would drown the log. A malformed
+        # request line is logged before the request has a path.
+        if not getattr(self, "path", "").startswith("/healthz"):
             log("http", client=self.client_address[0], request=format % args)
 
 
