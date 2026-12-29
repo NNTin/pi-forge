@@ -169,6 +169,10 @@ def dnsmasq_config(settings, network):
         # PCs with network boot included, gets no answer from this pod. The
         # server rewrites it and dnsmasq rereads it on SIGHUP.
         f"dhcp-hostsfile={hosts_file(settings)}",
+        # Without this, proxy mode answers every PXE client with an offer
+        # that has no boot service, measured on the spare Pi 4 (#54): the
+        # untagged ones must get nothing at all.
+        f"dhcp-ignore=tag:!{STUB_TAG}",
         f"pxe-service=tag:{STUB_TAG},{PXE_SERVICE}",
         "enable-tftp",
         # The Pi 4 asks for <serial>/start4.elf first and falls back to the

@@ -82,6 +82,7 @@ class DnsmasqConfigTest(unittest.TestCase):
             "pid-file=",
             "dhcp-leasefile=/x/run/dnsmasq.leases",
             "dhcp-hostsfile=/x/run/stub-hosts",
+            "dhcp-ignore=tag:!pi-forge-stub",
         ):
             self.assertIn(line, lines)
         # It never hands out addresses of its own.
