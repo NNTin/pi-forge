@@ -214,23 +214,70 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # The emeet-pixyd pin of shared/pins.json: the commit of NNTin/emeet-pixyd
+  # that both image families build, and its version label.
+  emeet-pixyd-pin:
+    name: Read the emeet-pixyd pin
+    needs: [source, release-notes]
+    if: >-
+      needs.source.outputs.images == 'true' &&
+      (inputs.nightly || github.event_name != 'workflow_dispatch' || inputs.image_family != 'nixos')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      repository: ${{ steps.pins.outputs.repository }}
+      commit: ${{ steps.pins.outputs.commit }}
+      version: ${{ steps.pins.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Read the emeet-pixyd pin
+        id: pins
+        run: |
+          set -euo pipefail
+          {
+            echo "repository=$(python3 shared/pins.py get emeet-pixyd.repository)"
+            echo "commit=$(python3 shared/pins.py get emeet-pixyd.commit)"
+            echo "version=$(python3 shared/pins.py get emeet-pixyd.version)"
+          } >>"$GITHUB_OUTPUT"
+          cat "$GITHUB_OUTPUT"
+
+  # The one emeet-pixyd binary of the Raspberry Pi OS EMEET image, built and
+  # smoke-tested once per run from the pinned commit. NixOS builds the same
+  # commit from source with its flake (os/nixos/packages/emeet-pixyd.nix), so
+  # a run that builds only NixOS skips it. A composite action cannot call a
+  # workflow, hence this job here.
+  emeet-pixyd:
+    name: Build emeet-pixyd
+    needs: [release-notes, emeet-pixyd-pin]
+    uses: ./.github/workflows/emeet-pixyd.yml
+    with:
+      repository: ${{ needs.emeet-pixyd-pin.outputs.repository }}
+      ref: ${{ needs.emeet-pixyd-pin.outputs.commit }}
+      # The label of the pin, fixed when the pin was made: not git describe,
+      # which a later tag in the fork would change.
+      version: ${{ needs.emeet-pixyd-pin.outputs.version }}
+
   # Each OS is built by the same jobs, those of build-os.yml: check, build,
   # verify and package. A dispatch builds the OSes of its image family; every
   # other run takes both. A called workflow waits as a whole, so on a run that
   # builds images the checks also start after the AO bundle. A pull request
-  # skips the bundle, hence the conditions on the result of each job.
+  # skips the bundle and emeet-pixyd, hence the conditions on the result of
+  # each job. Only Raspberry Pi OS gets the emeet-pixyd artifact.
   raspios:
     name: Raspberry Pi OS
-    needs: [source, release-notes, ao]
+    needs: [source, release-notes, ao, emeet-pixyd]
     if: >-
       !cancelled() && needs.release-notes.result == 'success' &&
       (needs.ao.result == 'success' || needs.source.outputs.images == 'false') &&
+      (needs.emeet-pixyd.result == 'success' || needs.source.outputs.images == 'false') &&
       (inputs.nightly || github.event_name != 'workflow_dispatch' || inputs.image_family != 'nixos')
     uses: ./.github/workflows/build-os.yml
     with:
       os: raspios
       tag: ${{ needs.source.outputs.tag }}
       build: ${{ needs.source.outputs.images == 'true' }}
+      emeet-pixyd-artifact: ${{ needs.emeet-pixyd.outputs.artifact-arm64 }}
 
   nixos:
     name: NixOS

@@ -22,6 +22,8 @@ export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.invalid
 AO_PIN=1746bc5f95e11ccb17cfc4fc1bb9b6c57bd5d832
 PIGEN_PIN=ac7da68984dee90bee0e581a3dd2af067ec824bd
 EMEET_SHA256=df582d5b495326f2caea0870bcd4635587435c4f135c0492d92bad9071e4061d
+EMEET_COMMIT=4a4352d5c989616d7f0adbeb929539ca438e7e8f
+EMEET_LABEL=v0.7.0-721-g4a4352d
 
 tmp_root=$(mktemp -d)
 trap 'rm -rf "$tmp_root"' EXIT
@@ -44,15 +46,18 @@ lacks() { if grep -qF -- "$1" <<<"$out"; then fail "$2: output has: $1"; else ok
 
 # ------------------------------------------------------------ test repository
 # v0.2.1 -> (#30 website) -> (#31 manifest) = v0.3.0 -> (#45 layout) = OS_COMMIT
-#   -> (#46 pins) = PINS_COMMIT -> (#32 skill) -> (#33 notes for v0.3.1) = main
-#   -> (notes for v0.4.0) = V040_COMMIT
+#   -> (#46 pins) = PINS_COMMIT -> (#69 fork pin) = FORK_COMMIT -> (#32 skill)
+#   -> (#33 notes for v0.3.1) = main -> (notes for v0.4.0) = V040_COMMIT
 # and, also on top of main, (#34 pi-gen config) -> (#35 checksums) ->
 # (#47 build workflow) = LAYOUT_COMMIT.
 # The pins are where pi-forge had them at each time:
 #   up to v0.3.0     checkout refs in images.yml, image/emeet-pixyd.pin and
 #                    nixos/flake.nix;
 #   OS_COMMIT        the same files in os/raspios/ and os/nixos/ (pi-forge#45);
-#   from PINS_COMMIT shared/pins.json and os/nixos/flake.nix (pi-forge#46).
+#   PINS_COMMIT      shared/pins.json and os/nixos/flake.nix (pi-forge#46),
+#                    with the LarsArtmann/emeet-pixyd release;
+#   from FORK_COMMIT the same files with the NNTin/emeet-pixyd commit and its
+#                    label (pi-forge#69).
 # OS_COMMIT also adds this checkout's release-notes.py and releases/common.md.
 
 REPO_DIR=$tmp_root/repo
@@ -80,16 +85,16 @@ write_workflow() { # AO_REF PIGEN_REF
 	          path: pi-gen
 	EOF
 }
-write_flake() { # DIRECTORY VERSION
+write_flake() { # DIRECTORY OWNER/REPO/REF
 	mkdir -p "$REPO_DIR/$1"
-	printf '{\n  inputs = {\n    emeet-pixyd.url = "github:LarsArtmann/emeet-pixyd/%s";\n  };\n}\n' "$2" >"$REPO_DIR/$1/flake.nix"
+	printf '{\n  inputs = {\n    emeet-pixyd.url = "github:%s";\n  };\n}\n' "$2" >"$REPO_DIR/$1/flake.nix"
 }
 # write_old_pins PIN_DIRECTORY FLAKE_DIRECTORY: the pins before pi-forge#46.
 write_old_pins() {
 	write_workflow "$AO_PIN" "$PIGEN_PIN"
 	mkdir -p "$REPO_DIR/$1"
 	printf '# pin\nversion=v0.7.0\nsha256=%s\n' "$EMEET_SHA256" >"$REPO_DIR/$1/emeet-pixyd.pin"
-	write_flake "$2" v0.7.0
+	write_flake "$2" LarsArtmann/emeet-pixyd/v0.7.0
 }
 # write_pins: the pins since pi-forge#46. The workflow reads them in a step.
 write_pins() {
@@ -99,7 +104,15 @@ write_pins() {
 	jq -n --arg ao "$AO_PIN" --arg pigen "$PIGEN_PIN" --arg sha "$EMEET_SHA256" '{
 		ao: {revision: $ao}, "pi-gen": {revision: $pigen},
 		"emeet-pixyd": {version: "v0.7.0", linux_arm64_sha256: $sha}}' >"$REPO_DIR/shared/pins.json"
-	write_flake os/nixos v0.7.0
+	write_flake os/nixos LarsArtmann/emeet-pixyd/v0.7.0
+}
+# write_fork_pins: the pins since pi-forge#69, a commit of the fork.
+write_fork_pins() {
+	jq --arg commit "$EMEET_COMMIT" --arg version "$EMEET_LABEL" '.["emeet-pixyd"] =
+		{repository: "NNTin/emeet-pixyd", commit: $commit, version: $version}' \
+		"$REPO_DIR/shared/pins.json" >"$REPO_DIR/shared/pins.json.new"
+	mv "$REPO_DIR/shared/pins.json.new" "$REPO_DIR/shared/pins.json"
+	write_flake os/nixos "NNTin/emeet-pixyd/$EMEET_COMMIT"
 }
 commit_file() { # PATH SUBJECT
 	mkdir -p "$(dirname "$REPO_DIR/$1")"
@@ -107,7 +120,8 @@ commit_file() { # PATH SUBJECT
 	git -C "$REPO_DIR" add -A
 	git -C "$REPO_DIR" commit -q -m "$2"
 }
-# notes_md AO PIGEN EMEET: release notes as the skill's template has them.
+# notes_md AO PIGEN EMEET_COMMIT EMEET_LABEL: release notes as the skill's
+# template has them.
 notes_md() {
 	cat <<-EOF
 	## Image changes
@@ -118,7 +132,7 @@ notes_md() {
 
 	- NNTin/ao [\`${1:0:7}\`](https://github.com/NNTin/ao/commit/$1)
 	- pi-gen [\`${2:0:7}\`](https://github.com/RPi-Distro/pi-gen/commit/$2)
-	- emeet-pixyd [\`$3\`](https://github.com/LarsArtmann/emeet-pixyd/releases/tag/$3)
+	- emeet-pixyd [\`$4\`](https://github.com/NNTin/emeet-pixyd/commit/$3)
 
 	## Misc (no image impact)
 
@@ -126,7 +140,7 @@ notes_md() {
 	EOF
 }
 commit_notes() { # TAG SUBJECT [TEXT]: writes releases/TAG.md and commits it
-	printf '%s\n' "${3:-$(notes_md "$AO_PIN" "$PIGEN_PIN" v0.7.0)}" >"$REPO_DIR/releases/$1.md"
+	printf '%s\n' "${3:-$(notes_md "$AO_PIN" "$PIGEN_PIN" "$EMEET_COMMIT" "$EMEET_LABEL")}" >"$REPO_DIR/releases/$1.md"
 	git -C "$REPO_DIR" add -A
 	git -C "$REPO_DIR" commit -q -m "$2"
 }
@@ -149,6 +163,9 @@ git -C "$REPO_DIR" rm -q os/raspios/emeet-pixyd.pin
 write_pins
 commit_file README.md "refactor: shared pins (#46)"
 PINS_COMMIT=$(git -C "$REPO_DIR" rev-parse HEAD)
+write_fork_pins
+commit_file README.md "build: emeet-pixyd from the NNTin/emeet-pixyd fork (#69)"
+FORK_COMMIT=$(git -C "$REPO_DIR" rev-parse HEAD)
 commit_file skills/x/SKILL.md "feat: add an agent skill (#32)"
 commit_notes v0.3.1 "docs: release notes for v0.3.1 (#33)"
 MAIN=$(git -C "$REPO_DIR" rev-parse HEAD)
@@ -201,6 +218,7 @@ new_github() {
 	cp "$fixtures/api/compare-ao.json" "$G/api/repos_NNTin_ao_compare_$AO_PIN...main.json"
 	cp "$fixtures/api/compare-pigen.json" "$G/api/repos_RPi-Distro_pi-gen_compare_$PIGEN_PIN...arm64.json"
 	cp "$fixtures/api/emeet-latest.json" "$G/api/repos_LarsArtmann_emeet-pixyd_releases_latest.json"
+	cp "$fixtures/api/compare-emeet.json" "$G/api/repos_NNTin_emeet-pixyd_compare_$EMEET_COMMIT...master.json"
 	cp "$fixtures/api/runs-images.json" "$G/api/run-list-images.yml.json"
 	cp "$fixtures/api/runs-pages.json" "$G/api/run-list-pages.yml.json"
 	export FAKE_GH_DIR=$G FAKE_CURL_DIR=$G/site FAKE_GH_LOG=$G/calls
@@ -467,50 +485,74 @@ expect_rc 2 "verify-release: unknown option"
 
 new_github
 run pins
-expect_rc 0 "pins: origin/main, with shared/pins.json"
+expect_rc 0 "pins: origin/main, with the fork pin in shared/pins.json"
 has "Pins at origin/main (${MAIN:0:7})" "pins: the default commit is origin/main"
 has "NNTin/ao: ${AO_PIN:0:7} ($AO_PIN)" "pins: NNTin/ao pin from pins.json"
 has "NNTin/ao main: ahead, 1 ahead, 0 behind" "pins: NNTin/ao comparison"
 has "d084076 2026-12-21 feat(nntin): run the AO host without a persistent volume" "pins: lists the newer AO commit"
 has "pi-gen: ${PIGEN_PIN:0:7} ($PIGEN_PIN)" "pins: pi-gen pin from pins.json"
 has "RPi-Distro/pi-gen arm64: identical, 0 ahead, 0 behind" "pins: pi-gen comparison"
-has "emeet-pixyd: v0.7.0 (sha256 $EMEET_SHA256)" "pins: emeet-pixyd pin from pins.json"
-has "ok    shared/pins.json and os/nixos/flake.nix both use v0.7.0" "pins: pins.json matches the flake"
-has "latest release: v0.7.0, published 2026-12-14 (the pin)" "pins: emeet latest release"
+has "emeet-pixyd version: $EMEET_LABEL" "pins: the emeet-pixyd label from pins.json"
+has "ok    shared/pins.json and os/nixos/flake.nix both use NNTin/emeet-pixyd ${EMEET_COMMIT:0:7}" "pins: pins.json matches the flake"
+has "emeet-pixyd: ${EMEET_COMMIT:0:7} ($EMEET_COMMIT)" "pins: the emeet-pixyd commit"
+has "https://github.com/NNTin/emeet-pixyd/commit/$EMEET_COMMIT" "pins: links the fork commit"
+has "NNTin/emeet-pixyd master: ahead, 1 ahead, 0 behind" "pins: compares with the fork's master"
+has "5b5463e 2026-12-28 fix(stream): a newer commit of the fork" "pins: lists the newer fork commit"
+has "A bump is a run of .github/workflows/emeet-pixyd-pin.yml" "pins: names the workflow of a bump"
+has "it opens the pull request that changes shared/pins.json, os/nixos/flake.nix and its flake.lock." "pins: names the files of a bump"
+lacks "LarsArtmann" "pins: no upstream release for the fork pin"
+lacks "latest release" "pins: no release lookup for the fork pin"
 read_only_calls pins
-current=$out
+if grep -q 'LarsArtmann' "$FAKE_GH_LOG"; then out=$(cat "$FAKE_GH_LOG"); fail "pins: asked upstream for the fork pin"; else ok "pins: asks only the fork"; fi
 
-# pins_like_main COMMIT NAME: the pins of an older layout are the same pins.
-pins_like_main() {
+# The release pins of pi-forge#46 and before.
+new_github
+run pins "$PINS_COMMIT"
+expect_rc 0 "pins: pi-forge#46, with the release pin in shared/pins.json"
+has "emeet-pixyd: v0.7.0 (sha256 $EMEET_SHA256)" "pins: emeet-pixyd release pin from pins.json"
+has "ok    shared/pins.json and os/nixos/flake.nix both use v0.7.0" "pins: pins.json matches the flake"
+has "https://github.com/LarsArtmann/emeet-pixyd/releases/tag/v0.7.0" "pins: links the release"
+has "latest release: v0.7.0, published 2026-12-14 (the pin)" "pins: emeet latest release"
+has "note  this commit is from before pi-forge#69: since then the images build a commit of NNTin/emeet-pixyd" "pins: says the images now build the fork"
+release_pins=$out
+
+# pins_like_release COMMIT NAME: the pins of an older layout are the same pins.
+pins_like_release() {
 	run pins "$1"
 	expect_rc 0 "pins: $2"
-	if [[ "$(sed 1d <<<"$out")" == "$(sed -e 1d -e "s|ok    shared/pins.json and os/nixos/flake.nix|$3|" <<<"$current")" ]]; then
-		ok "pins: $2 shows the pins as origin/main does"
+	if [[ "$(sed 1d <<<"$out")" == "$(sed -e 1d -e "s|ok    shared/pins.json and os/nixos/flake.nix|$3|" <<<"$release_pins")" ]]; then
+		ok "pins: $2 shows the pins as pi-forge#46 does"
 	else
-		fail "pins: $2 differs from origin/main beyond the file names"
+		fail "pins: $2 differs from pi-forge#46 beyond the file names"
 	fi
 }
 new_github
-pins_like_main v0.3.0 "v0.3.0, with image/ and nixos/" "ok    image/emeet-pixyd.pin and nixos/flake.nix"
+pins_like_release v0.3.0 "v0.3.0, with image/ and nixos/" "ok    image/emeet-pixyd.pin and nixos/flake.nix"
 has "ok    image/emeet-pixyd.pin and nixos/flake.nix both use v0.7.0" "pins: the pin file in image/ matches the flake in nixos/"
-pins_like_main "$OS_COMMIT" "pi-forge#45, with os/raspios/ and os/nixos/" "ok    os/raspios/emeet-pixyd.pin and os/nixos/flake.nix"
+pins_like_release "$OS_COMMIT" "pi-forge#45, with os/raspios/ and os/nixos/" "ok    os/raspios/emeet-pixyd.pin and os/nixos/flake.nix"
 has "ok    os/raspios/emeet-pixyd.pin and os/nixos/flake.nix both use v0.7.0" "pins: the pin file in os/raspios/ matches the flake"
-pins_like_main "$PINS_COMMIT" "pi-forge#46" "ok    shared/pins.json and os/nixos/flake.nix"
 
 new_github
 jq '.tag_name = "v0.8.0"' "$fixtures/api/emeet-latest.json" >"$G/api/repos_LarsArtmann_emeet-pixyd_releases_latest.json"
-run pins
+run pins "$PINS_COMMIT"
 expect_rc 0 "pins: newer emeet-pixyd release"
 has "latest release: v0.8.0" "pins: shows the newer release"
-has "A bump changes emeet-pixyd.version and emeet-pixyd.linux_arm64_sha256" "pins: explains a bump"
-has "in shared/pins.json, and the version in os/nixos/flake.nix and its" "pins: names the files of a bump"
+has "https://github.com/LarsArtmann/emeet-pixyd/releases/tag/v0.8.0" "pins: links the newer release"
 
 # The emeet-pixyd pin and the flake differ, in each layout.
 new_github
-commit_on "$MAIN" sed -i 's|/v0.7.0"|/v0.6.0"|' os/nixos/flake.nix
+commit_on "$MAIN" sed -i "s|/$EMEET_COMMIT\"|/$AO_PIN\"|" os/nixos/flake.nix
 run pins "$CASE"
-expect_rc 1 "pins: pins.json and the flake differ"
-has "FAIL  shared/pins.json has v0.7.0, os/nixos/flake.nix has v0.6.0; they must match" "pins: reports the mismatch with pins.json"
+expect_rc 1 "pins: the fork commit in pins.json and the flake differ"
+has "FAIL  shared/pins.json has NNTin/emeet-pixyd/$EMEET_COMMIT, os/nixos/flake.nix has NNTin/emeet-pixyd/$AO_PIN; they must match" "pins: reports the mismatch with pins.json"
+commit_on "$MAIN" sed -i "s|NNTin/emeet-pixyd/|LarsArtmann/emeet-pixyd/|" os/nixos/flake.nix
+run pins "$CASE"
+expect_rc 1 "pins: the flake names upstream"
+has "os/nixos/flake.nix has LarsArtmann/emeet-pixyd/$EMEET_COMMIT; they must match" "pins: reports the upstream flake input"
+commit_on "$PINS_COMMIT" sed -i 's|/v0.7.0"|/v0.6.0"|' os/nixos/flake.nix
+run pins "$CASE"
+expect_rc 1 "pins: the release pin in pins.json and the flake differ"
+has "FAIL  shared/pins.json has v0.7.0, os/nixos/flake.nix has v0.6.0; they must match" "pins: reports the release mismatch with pins.json"
 commit_on "$OS_COMMIT" sed -i 's|^version=.*|version=v0.6.0|' os/raspios/emeet-pixyd.pin
 run pins "$CASE"
 expect_rc 1 "pins: the pin file in os/raspios/ and the flake differ"
@@ -522,7 +564,11 @@ has "FAIL  image/emeet-pixyd.pin has v0.7.0, nixos/flake.nix has v0.6.0; they mu
 commit_on "$MAIN" git rm -q os/nixos/flake.nix
 run pins "$CASE"
 expect_rc 1 "pins: pins.json without a flake"
-has "FAIL  shared/pins.json has v0.7.0, the NixOS flake has nothing; they must match" "pins: reports the missing flake"
+has "FAIL  shared/pins.json has NNTin/emeet-pixyd/$EMEET_COMMIT, the NixOS flake has nothing; they must match" "pins: reports the missing flake"
+commit_on "$PINS_COMMIT" git rm -q os/nixos/flake.nix
+run pins "$CASE"
+expect_rc 1 "pins: a release pin without a flake"
+has "FAIL  shared/pins.json has v0.7.0, the NixOS flake has nothing; they must match" "pins: reports the missing flake of a release pin"
 
 # Commits from before the EMEET images.
 new_github
@@ -549,7 +595,15 @@ run pins "$CASE"
 expect_rc 1 "pins: pins.json without the NNTin/ao pin"
 has "FAIL  NNTin/ao: no pin for NNTin/ao in shared/pins.json" "pins: names pins.json"
 has "RPi-Distro/pi-gen arm64: identical" "pins: still compares the other pins"
-commit_on "$MAIN" sed -i 's|"linux_arm64_sha256"|"sha256"|' shared/pins.json
+commit_on "$MAIN" sed -i 's|"repository": "NNTin/emeet-pixyd"|"repository": "LarsArtmann/emeet-pixyd"|' shared/pins.json
+run pins "$CASE"
+expect_rc 1 "pins: a fork pin of another repository"
+has "FAIL  emeet-pixyd: shared/pins.json pins it from LarsArtmann/emeet-pixyd, not NNTin/emeet-pixyd" "pins: reports the repository"
+commit_on "$MAIN" sed -i 's|"version"|"label"|' shared/pins.json
+run pins "$CASE"
+expect_rc 1 "pins: a fork pin without its label"
+has "FAIL  emeet-pixyd: shared/pins.json lacks the version label of $EMEET_COMMIT" "pins: reports the missing label"
+commit_on "$PINS_COMMIT" sed -i 's|"linux_arm64_sha256"|"sha256"|' shared/pins.json
 run pins "$CASE"
 expect_rc 1 "pins: pins.json without the emeet-pixyd SHA-256"
 has "FAIL  emeet-pixyd: shared/pins.json lacks the version or the SHA-256" "pins: reports the incomplete emeet-pixyd pin"
@@ -564,13 +618,16 @@ has "pins: cannot read shared/pins.json at $CASE" "pins: reports the unreadable 
 run pins no-such-commit
 expect_rc 2 "pins: unknown commit"
 
-# The readers also read the real pins of this repository.
+# The readers also read the real pins of this repository: the fork commit
+# with its label, the same commit in flake.nix, and no release SHA-256.
 real=$(cd "$here" && git rev-parse --show-toplevel 2>/dev/null) || real=
 if [[ -n "$real" && -f "$real/shared/pins.json" ]]; then
 	# shellcheck source-path=SCRIPTDIR source=../scripts/common.sh
-	out=$(cd "$real" && . "$scripts/common.sh" && ao_pin HEAD && pigen_pin HEAD && emeet_pin_version HEAD && flake_emeet_version HEAD && emeet_pin_sha256 HEAD)
-	if [[ $(sed -n 1,2p <<<"$out" | grep -cE '^[0-9a-f]{40}$') -eq 2 && $(sed -n 3p <<<"$out") == "$(sed -n 4p <<<"$out")" &&
-		$(sed -n 3p <<<"$out") == v* && $(sed -n 5p <<<"$out") =~ ^[0-9a-f]{64}$ ]]; then
+	out=$(cd "$real" && . "$scripts/common.sh" && ao_pin HEAD && pigen_pin HEAD && emeet_pin_repository HEAD &&
+		emeet_pin_commit HEAD && emeet_pin_version HEAD && flake_emeet_input HEAD && echo "sha256=$(emeet_pin_sha256 HEAD)")
+	if [[ $(sed -n 1,2p <<<"$out" | grep -cE '^[0-9a-f]{40}$') -eq 2 && $(sed -n 3p <<<"$out") == NNTin/emeet-pixyd &&
+		$(sed -n 4p <<<"$out") =~ ^[0-9a-f]{40}$ && $(sed -n 5p <<<"$out") == v* &&
+		$(sed -n 6p <<<"$out") == "NNTin/emeet-pixyd/$(sed -n 4p <<<"$out")" && $(sed -n 7p <<<"$out") == "sha256=" ]]; then
 		ok "pins: reads this repository's pins and flake.nix"
 	else
 		fail "pins: cannot read this repository's pins"
@@ -588,18 +645,19 @@ has "    image/create-imager-manifest.py" "changes: changed paths"
 has "2 change(s) since v0.2.1, 1 with image paths." "changes: summary"
 if [[ "$(grep -n '(#30)' <<<"$out" | cut -d: -f1)" -lt "$(grep -n '(#31)' <<<"$out" | cut -d: -f1)" ]]; then ok "changes: oldest first"; else fail "changes: order"; fi
 
-run changes "$PINS_COMMIT"
-expect_rc 3 "changes: only misc since the pins moved"
-has "2 change(s) since $PINS_COMMIT, 0 with image paths." "changes: counts the misc changes"
+run changes "$FORK_COMMIT"
+expect_rc 3 "changes: only misc since the fork pin"
+has "2 change(s) since $FORK_COMMIT, 0 with image paths." "changes: counts the misc changes"
 has "no release is warranted" "changes: says no release is warranted"
 
 run changes v0.3.0 "$LAYOUT_COMMIT"
 expect_rc 0 "changes: v0.3.0..LAYOUT_COMMIT has image changes"
 has "refactor: shared pins (#46)  [hint: image]" "changes: shared/pins.json change is image"
+has "build: emeet-pixyd from the NNTin/emeet-pixyd fork (#69)  [hint: image]" "changes: the fork pin is image"
 has "feat: a larger root partition (#34)  [hint: image]" "changes: os/ change is image"
 has "fix: sort SHA256SUMS (#35)  [hint: image]" "changes: shared/ change is image"
 has "refactor: one build workflow for both OSes (#47)  [hint: image]" "changes: build-os.yml change is image"
-has "7 change(s) since v0.3.0, 5 with image paths." "changes: summary in the os/ and shared/ layout"
+has "8 change(s) since v0.3.0, 6 with image paths." "changes: summary in the os/ and shared/ layout"
 
 run changes v0.0.1
 expect_rc 2 "changes: unknown tag"
@@ -642,16 +700,32 @@ notes_at_main() {
 	set_main "$(git -C "$REPO_DIR" rev-parse HEAD)"
 }
 new_github
-notes_at_main "$(notes_md d0840767a9c52bdb46552341c6acfc6665e6530a "$PIGEN_PIN" v0.6.0)"
+emeet_link="[\`$EMEET_LABEL\`](https://github.com/NNTin/emeet-pixyd/commit/$EMEET_COMMIT)"
+notes_at_main "$(notes_md d0840767a9c52bdb46552341c6acfc6665e6530a "$PIGEN_PIN" "$EMEET_COMMIT" v0.7.0)"
 run preflight v0.3.1 origin/main
 expect_rc 1 "preflight: the notes name other pins"
 has "FAIL  releases/v0.3.1.md does not link the NNTin/ao pin: https://github.com/NNTin/ao/commit/$AO_PIN" "preflight: wrong AO pin"
 has "ok    releases/v0.3.1.md links the pi-gen pin" "preflight: right pi-gen pin"
-has "FAIL  releases/v0.3.1.md does not link the emeet-pixyd pin: https://github.com/LarsArtmann/emeet-pixyd/releases/tag/v0.7.0" "preflight: wrong emeet-pixyd pin"
-notes_at_main "$(notes_md "$AO_PIN" "$PIGEN_PIN" v0.7.0 | sed '/^## Pinned/,/^## Misc/d')"
+has "FAIL  releases/v0.3.1.md does not link the emeet-pixyd pin: $emeet_link" "preflight: the fork commit with another label"
+notes_at_main "$(notes_md "$AO_PIN" "$PIGEN_PIN" "$AO_PIN" "$EMEET_LABEL")"
+run preflight v0.3.1 origin/main
+expect_rc 1 "preflight: the notes link another fork commit"
+has "FAIL  releases/v0.3.1.md does not link the emeet-pixyd pin: $emeet_link" "preflight: wrong fork commit"
+notes_at_main "$(notes_md "$AO_PIN" "$PIGEN_PIN" "$EMEET_COMMIT" "$EMEET_LABEL" |
+	sed "s|^- emeet-pixyd .*|- emeet-pixyd [\`v0.7.0\`](https://github.com/LarsArtmann/emeet-pixyd/releases/tag/v0.7.0)|")"
+run preflight v0.3.1 origin/main
+expect_rc 1 "preflight: the notes link an upstream release"
+has "FAIL  releases/v0.3.1.md does not link the emeet-pixyd pin: $emeet_link" "preflight: an upstream release page is not the pin"
+notes_at_main "$(notes_md "$AO_PIN" "$PIGEN_PIN" "$EMEET_COMMIT" "$EMEET_LABEL" | sed '/^## Pinned/,/^## Misc/d')"
 run preflight v0.3.1 origin/main
 expect_rc 1 "preflight: invalid notes"
 has "FAIL  releases/v0.3.1.md: the section '## Pinned revisions' is missing" "preflight: reports the invalid notes"
+new_github
+git -C "$REPO_DIR" checkout -q "$PINS_COMMIT" -- shared/pins.json
+notes_at_main "$(notes_md "$AO_PIN" "$PIGEN_PIN" "$EMEET_COMMIT" "$EMEET_LABEL")"
+run preflight v0.3.1 origin/main
+expect_rc 1 "preflight: a release commit with the upstream release pin"
+has "FAIL  shared/pins.json at the commit has no NNTin/emeet-pixyd commit for emeet-pixyd (pi-forge#69)" "preflight: needs the fork pin"
 git -C "$REPO_DIR" reset -q --hard "$MAIN"
 git -C "$REPO_DIR" update-ref refs/remotes/origin/main "$MAIN"
 

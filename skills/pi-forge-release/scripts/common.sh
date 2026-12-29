@@ -13,19 +13,30 @@ SITE="${PI_FORGE_SITE:-https://nntin.xyz/pi-forge}"
 DOWNLOAD_PREFIX="https://github.com/$REPO/releases/download"
 
 # Upstream repositories and the branch each pin follows. The pi-gen pin follows
-# the arm64 branch (64-bit images); master is the 32-bit branch.
+# the arm64 branch (64-bit images); master is the 32-bit branch. Since
+# pi-forge#69 both image families build emeet-pixyd from a commit of the fork
+# EMEET_REPO, pinned in PINS with its version label; the workflow
+# EMEET_PIN_WORKFLOW opens the pull request of a bump. Before, they used a
+# release of EMEET_UPSTREAM_REPO, which older commits still pin.
 AO_REPO=NNTin/ao
 AO_BRANCH=main
 PIGEN_REPO=RPi-Distro/pi-gen
 PIGEN_BRANCH=arm64
-EMEET_REPO=LarsArtmann/emeet-pixyd
+EMEET_REPO=NNTin/emeet-pixyd
+EMEET_BRANCH=master
+EMEET_PIN_WORKFLOW=.github/workflows/emeet-pixyd-pin.yml
+EMEET_UPSTREAM_REPO=LarsArtmann/emeet-pixyd
 
 WORKFLOW=.github/workflows/images.yml
 # The jobs that build the images of each OS, since pi-forge#47.
 BUILD_WORKFLOW=.github/workflows/build-os.yml
 # The pins of a commit are read from where that commit has them:
-#   - since pi-forge#46, all in PINS; the NixOS flake repeats the emeet-pixyd
-#     version, because Nix cannot read a flake input from a file;
+#   - since pi-forge#69, all in PINS, the emeet-pixyd pin as repository,
+#     commit and version label; the NixOS flake repeats the commit, because Nix
+#     cannot read a flake input from a file;
+#   - from pi-forge#46, all in PINS, the emeet-pixyd pin as the version of an
+#     EMEET_UPSTREAM_REPO release and the SHA-256 of its ARM64 archive; the
+#     flake repeats the version;
 #   - before, the NNTin/ao and pi-gen pins are the checkout refs in WORKFLOW,
 #     and the emeet-pixyd pin is a pin file with version= and sha256= lines:
 #     in os/raspios/ since pi-forge#45, in image/ before. The flake was in
@@ -168,17 +179,25 @@ notes_script() {
 # REF has none.
 emeet_pin_file() { first_file "$1" "$PINS" "${OLD_EMEET_PINS[@]}"; }
 
-# emeet_pin_version REF, emeet_pin_sha256 REF: the pinned release and the
-# SHA-256 of its ARM64 archive; nothing if REF has no pin.
+# emeet_pin_version REF: the version label of the pinned fork commit, or for a
+# commit from before pi-forge#69 the pinned EMEET_UPSTREAM_REPO release;
+# nothing if REF has no pin.
 emeet_pin_version() { emeet_pin "$1" version version; }
+# emeet_pin_commit REF, emeet_pin_repository REF: the pinned commit of the
+# fork and its repository; nothing for a commit from before pi-forge#69.
+emeet_pin_commit() { emeet_pin "$1" commit ""; }
+emeet_pin_repository() { emeet_pin "$1" repository ""; }
+# emeet_pin_sha256 REF: the SHA-256 of the pinned release's ARM64 archive, for
+# a commit from before pi-forge#69; nothing since.
 emeet_pin_sha256() { emeet_pin "$1" linux_arm64_sha256 sha256; }
-# emeet_pin REF FIELD KEY: FIELD of the pin in PINS, KEY of an older pin file.
+# emeet_pin REF FIELD KEY: FIELD of the pin in PINS, KEY of an older pin file
+# (nothing for an empty KEY: those files have only version= and sha256=).
 emeet_pin() {
 	local file
 	file=$(emeet_pin_file "$1") || return 0
 	if [[ "$file" == "$PINS" ]]; then
 		pins_json "$1" ".[\"emeet-pixyd\"].$2"
-	else
+	elif [[ -n "$3" ]]; then
 		file_at "$1" "$file" | sed -n "s/^$3=//p"
 	fi
 }
@@ -186,12 +205,22 @@ emeet_pin() {
 # flake_file REF: the NixOS flake at REF; fails if REF has none.
 flake_file() { first_file "$1" "${FLAKES[@]}"; }
 
-# flake_emeet_version REF: the emeet-pixyd release of the flake's input;
-# nothing if REF has no flake or the flake has no such input.
-flake_emeet_version() {
+# flake_emeet_input REF: OWNER/REPO/REF of the flake's github: input
+# emeet-pixyd, such as NNTin/emeet-pixyd/COMMIT; nothing if REF has no flake
+# or the flake has no such input.
+flake_emeet_input() {
 	local file
 	file=$(flake_file "$1") || return 0
-	file_at "$1" "$file" | sed -n 's|.*emeet-pixyd\.url *= *"github:LarsArtmann/emeet-pixyd/\([^"]*\)".*|\1|p'
+	file_at "$1" "$file" | sed -n 's|.*emeet-pixyd\.url *= *"github:\([^"]*\)".*|\1|p'
+}
+
+# flake_emeet_version REF: the EMEET_UPSTREAM_REPO release of the flake's
+# input, for a commit from before pi-forge#69; nothing otherwise.
+flake_emeet_version() {
+	local input
+	input=$(flake_emeet_input "$1")
+	[[ "$input" == "$EMEET_UPSTREAM_REPO/"* ]] && printf '%s\n' "${input#"$EMEET_UPSTREAM_REPO/"}"
+	return 0
 }
 
 # Releases up to v0.3.0 came before pi-forge#26: their SHA256SUMS names the

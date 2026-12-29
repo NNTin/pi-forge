@@ -207,6 +207,31 @@ class AoBundleTest(ImageChecksTest):
         self.assert_fails(self.check(), "the AO bundle has no REVISION")
 
 
+class EmeetPixydVersionTest(ImageChecksTest):
+    def setUp(self):
+        super().setUp()
+        self.label = pins.get(pins.load(), "emeet-pixyd.version")
+
+    def check(self, reported):
+        return run('check_emeet_pixyd_version "$1"', reported)
+
+    def test_the_pinned_label_passes(self):
+        self.assert_ok(self.check(f"emeet-pixyd {self.label}"), f"ok: emeet-pixyd reports the pinned version: emeet-pixyd {self.label}")
+
+    def test_another_label_fails(self):
+        for reported in ("emeet-pixyd v0.0.1", self.label, f"emeet-pixyd {self.label}-dirty", "", "emeet-pixyd " + "c" * 40):
+            with self.subTest(reported=reported):
+                self.assert_fails(self.check(reported), f"expected emeet-pixyd {self.label}, got: {reported}")
+
+    def test_both_scripts_check_the_version_they_started(self):
+        for script in VERIFY_SCRIPTS:
+            with self.subTest(script=script.parent.name):
+                text = script.read_text(encoding="utf-8")
+                self.assertEqual(text.count('check_emeet_pixyd_version "$reported"\n'), 1)
+                self.assertIn('--version)" || fail "emeet-pixyd does not start"\n', text)
+                self.assertNotIn("pin emeet-pixyd.version", text)
+
+
 class VerifyScriptsTest(unittest.TestCase):
     """Both verify-image.sh scripts run every shared check."""
 

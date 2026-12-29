@@ -1,0 +1,19 @@
+{
+  "status": "ahead",
+  "ahead_by": 1,
+  "behind_by": 0,
+  "base_commit": {
+    "sha": "4a4352d5c989616d7f0adbeb929539ca438e7e8f"
+  },
+  "commits": [
+    {
+      "sha": "5b5463e0a1b2c3d4e5f60718293a4b5c6d7e8f90",
+      "commit": {
+        "message": "fix(stream): a newer commit of the fork\n\nA stand-in for the tests.",
+        "committer": {
+          "date": "2026-12-28T12:00:00Z"
+        }
+      }
+    }
+  ]
+}

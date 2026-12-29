@@ -80,14 +80,18 @@ both in one message when you can.
    comparison from `<skill>/scripts/pins` (step 3):
    - NNTin/ao: `ao.revision` in `shared/pins.json`, against NNTin/ao `main`;
    - pi-gen: `pi-gen.revision`, against its `arm64` branch;
-   - emeet-pixyd: `emeet-pixyd.version`, which must equal the version in
-     `os/nixos/flake.nix` and its `flake.lock`, against the latest emeet-pixyd
-     release.
+   - emeet-pixyd: `emeet-pixyd.commit` of NNTin/emeet-pixyd, the fork both
+     image families build, with its version label `emeet-pixyd.version`,
+     against the fork's `master`. `os/nixos/flake.nix` and its `flake.lock`
+     must name the same commit. The fork has no releases: pi-forge keeps the
+     label ([pi-forge#69](https://github.com/NNTin/pi-forge/issues/69)).
 
    For v0.3.0, AO `1746bc5` was kept although NNTin/ao `main` was one commit
    ahead. A bump is a change to the images: it goes through its own pull
    request, not this release. If the maintainer wants a bump, stop; start again
-   from step 1 once it is merged.
+   from step 1 once it is merged. An emeet-pixyd bump is a run of the **Pin
+   emeet-pixyd** workflow (`.github/workflows/emeet-pixyd-pin.yml`), which
+   opens that pull request; see README.md, "Updating the emeet-pixyd pin".
 2. **The version and the exact commit to release.** Propose the next version
    (before 1.0: a minor bump for new or removed images or features, a patch
    bump for fixes only) and the full SHA of `origin/main`'s head, `BASE`. The
@@ -161,15 +165,19 @@ step 4.
 
 It prints each pin, how far upstream is ahead (with the newer commits) and
 whether `shared/pins.json` and `os/nixos/flake.nix` name the same emeet-pixyd
-release. A mismatch (exit 1) is a failure: stop and report.
+commit of NNTin/emeet-pixyd. A mismatch (exit 1) is a failure: stop and report.
 
 `pins` reads any commit, also an old release such as `pins v0.3.0`: before
 [pi-forge#46](https://github.com/NNTin/pi-forge/issues/46) the NNTin/ao and
 pi-gen pins were the checkout `ref:` lines in `images.yml` and the emeet-pixyd
 pin was `emeet-pixyd.pin`, in `os/raspios/` and before
 [pi-forge#45](https://github.com/NNTin/pi-forge/issues/45) in `image/`, with
-the flake in `nixos/`. The output names the files it read. A commit from before
-the EMEET images has no emeet-pixyd pin; `pins` says so and does not fail.
+the flake in `nixos/`. Up to pi-forge#69 the emeet-pixyd pin was a
+LarsArtmann/emeet-pixyd release (`emeet-pixyd.version` and
+`emeet-pixyd.linux_arm64_sha256`), which `pins` compares with that
+repository's latest release. The output names the files it read. A commit from
+before the EMEET images has no emeet-pixyd pin; `pins` says so and does not
+fail.
 
 ### 4. Ask the maintainer
 
@@ -217,7 +225,8 @@ checks that `TAG` is semver and above every existing tag, that no tag and no
 release (drafts included) exist for it on GitHub, that `COMMIT` is the head of
 `main` on GitHub and in the local `origin/main`, and that `releases/TAG.md` at
 `COMMIT` is valid (checked by `shared/release-notes.py` of `COMMIT`, as the
-workflow will) and links the NNTin/ao, pi-gen and emeet-pixyd pins of `COMMIT`.
+workflow will) and links the NNTin/ao, pi-gen and emeet-pixyd pins of `COMMIT`
+(emeet-pixyd: the NNTin/emeet-pixyd commit, with its label as the link text).
 Every line must be `ok`; otherwise stop and report. A notes problem is fixed
 with another pull request, then start this step again with its merge commit.
 
@@ -329,7 +338,7 @@ there is nothing to list. Every item links its PR.
 
 - NNTin/ao [`SHORT`](https://github.com/NNTin/ao/commit/FULL_SHA)
 - pi-gen [`SHORT`](https://github.com/RPi-Distro/pi-gen/commit/FULL_SHA)
-- emeet-pixyd [`vX.Y.Z`](https://github.com/LarsArtmann/emeet-pixyd/releases/tag/vX.Y.Z)
+- emeet-pixyd [`LABEL`](https://github.com/NNTin/emeet-pixyd/commit/FULL_SHA)
 
 ## Misc (no image impact)
 
@@ -337,7 +346,11 @@ there is nothing to list. Every item links its PR.
 ```
 
 Take the pinned revisions from `pins BASE`, not from memory; `preflight`
-checks the links against the pins of the release commit. The notes cannot name
+checks the links against the pins of the release commit. The emeet-pixyd link
+is the pinned commit of NNTin/emeet-pixyd with its label as the link text, such
+as ``[`v0.7.0-721-g4a4352d`](https://github.com/NNTin/emeet-pixyd/commit/4a4352d5c989616d7f0adbeb929539ca438e7e8f)``;
+`releases/v0.3.0.md` links an upstream release page, as the images of that
+release used. The notes cannot name
 the release commit, since they are part of it: the workflow adds
 ``- Release commit [`SHORT`](https://github.com/NNTin/pi-forge/commit/FULL_SHA)``
 as the first pinned revision. (`releases/v0.3.0.md`, written after its tag,

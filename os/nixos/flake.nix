@@ -4,8 +4,10 @@
   inputs = {
     # Pi 3 and 4 boards: vendor kernels, firmware, bootloader and SD images.
     nixos-raspberrypi.url = "github:nvmd/nixos-raspberrypi/main";
-    # The daemon and its NixOS module, pinned to a release tag.
-    emeet-pixyd.url = "github:LarsArtmann/emeet-pixyd/v0.7.0";
+    # The daemon and its NixOS module: the commit of NNTin/emeet-pixyd that
+    # shared/pins.json pins (emeet-pixyd.commit). shared/pins.py check compares
+    # them; the workflow emeet-pixyd-pin.yml changes both, and flake.lock.
+    emeet-pixyd.url = "github:NNTin/emeet-pixyd/4a4352d5c989616d7f0adbeb929539ca438e7e8f";
     # The ONVIF front end for Frigate on the emeet images, pinned to a commit.
     # It is built with the images' nixpkgs (its go.mod needs Go 1.26), so the
     # Pi needs no second nixpkgs or Go toolchain. The check
@@ -105,6 +107,14 @@
           emeet-pixyd-user = pkgs.testers.runNixOSTest (
             import ./tests/emeet-pixyd-user.nix { inherit emeet-pixyd; }
           );
+          # The pinned commit builds from source and reports the label of
+          # shared/pins.json, here and in both emeet image configurations.
+          emeet-pixyd-version = import ./tests/emeet-pixyd-version.nix {
+            inherit lib pkgs emeet-pixyd;
+            configurations = lib.genAttrs [ "rpi3-emeet" "rpi4-emeet" ] (
+              name: self.nixosConfigurations.${name}.config
+            );
+          };
           ao-service = import ./tests/ao-service.nix {
             inherit lib pkgs;
             configurations = lib.genAttrs [ "rpi3-ao" "rpi4-ao" ] (

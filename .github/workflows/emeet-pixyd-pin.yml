@@ -1,0 +1,231 @@
+name: Pin emeet-pixyd
+
+# Pins another commit of NNTin/emeet-pixyd, the fork every EMEET image builds
+# emeet-pixyd from (pi-forge#69):
+#   1. A dispatch names a branch or commit of the fork (default master).
+#   2. emeet-pixyd.yml resolves it to one commit, builds it for linux/arm64
+#      and linux/amd64 and smoke-tests both binaries.
+#   3. The job pin writes that commit and its version label (git describe
+#      --tags --always, the label the binaries report) to shared/pins.json,
+#      the commit to os/nixos/flake.nix, and locks it in flake.lock. Nothing
+#      else changes, and nothing is written to the fork.
+#   4. As the pi-forge pin GitHub App, it pushes the branch
+#      emeet-pixyd-pin/SHA and opens a pull request with those three files
+#      against the branch the workflow ran on, listing the fork's commits
+#      since the previous pin. Merging it is the update.
+#   5. On the default branch, it turns on auto-merge (squash), provided that
+#      branch requires status checks: the pull request then merges itself
+#      once its CI has passed. Without required checks, auto-merge would merge
+#      it before CI, so it stays open for a person to merge.
+#
+# The App's token, not GITHUB_TOKEN, opens the pull request: GitHub starts no
+# workflow for a pull request opened with GITHUB_TOKEN, and this one needs its
+# CI. The App's client ID is the repository variable PIN_APP_CLIENT_ID, its
+# private key the secret PIN_APP_PRIVATE_KEY; the token gets only contents and
+# pull-requests write (README.md, "Updating the emeet-pixyd pin").
+#
+# A pull request that changes this file or shared/pins.py runs it without
+# opening anything and without the App: it pins the fork's master in its
+# checkout and shows the change and the body.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: The branch or commit of NNTin/emeet-pixyd to pin.
+        type: string
+        default: master
+  pull_request:
+    paths:
+      - .github/workflows/emeet-pixyd-pin.yml
+      - shared/pins.py
+
+permissions:
+  contents: read
+
+# One pin of a branch at a time.
+concurrency:
+  group: emeet-pixyd-pin-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build emeet-pixyd
+    uses: ./.github/workflows/emeet-pixyd.yml
+    with:
+      repository: NNTin/emeet-pixyd
+      ref: ${{ inputs.ref || 'master' }}
+
+  pin:
+    name: Pin the commit
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # GITHUB_TOKEN only reads: the App's token pushes and opens the pull
+    # request.
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # The fork's history, for the commits since the previous pin. Read
+      # only: no credentials stay in it.
+      - uses: actions/checkout@v7
+        with:
+          repository: NNTin/emeet-pixyd
+          ref: ${{ needs.build.outputs.sha }}
+          path: .emeet-pixyd
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: cachix/install-nix-action@v32
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            accept-flake-config = true
+
+      - name: Write the pin
+        id: pin
+        env:
+          COMMIT: ${{ needs.build.outputs.sha }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          {
+            echo "previous=$(python3 shared/pins.py get emeet-pixyd.commit)"
+            echo "previous-version=$(python3 shared/pins.py get emeet-pixyd.version)"
+          } >>"$GITHUB_OUTPUT"
+          python3 shared/pins.py set-emeet-pixyd "$COMMIT" "$VERSION"
+          (cd os/nixos && nix flake update emeet-pixyd)
+          python3 shared/pins.py check
+          git diff --stat
+          changed=$(git diff --name-only | sort | paste -sd ' ' -)
+          if [[ -z $changed ]]; then
+            echo "::notice::NNTin/emeet-pixyd $COMMIT ($VERSION) is already pinned; nothing to open."
+            echo "changed=false" >>"$GITHUB_OUTPUT"
+          elif [[ $changed == "os/nixos/flake.lock os/nixos/flake.nix shared/pins.json" ]]; then
+            echo "changed=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "::error::the pin changed more than the three pin files: $changed"
+            exit 1
+          fi
+
+      - name: Write the pull request body
+        if: steps.pin.outputs.changed == 'true'
+        env:
+          FORK: NNTin/emeet-pixyd
+          FORK_DIR: .emeet-pixyd
+          REF: ${{ inputs.ref || 'master' }}
+          COMMIT: ${{ needs.build.outputs.sha }}
+          VERSION: ${{ needs.build.outputs.version }}
+          PREVIOUS: ${{ steps.pin.outputs.previous }}
+          PREVIOUS_VERSION: ${{ steps.pin.outputs.previous-version }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          BODY: ${{ runner.temp }}/body.md
+        run: |
+          set -euo pipefail
+          # The list is in a code block: commit subjects can hold @names and
+          # #numbers, which GitHub would turn into mentions and links to
+          # pi-forge's own issues. A pull request body holds 65536 characters
+          # at most, so the list holds 55000 at most, the newest first.
+          fence='````'
+          {
+            echo "Pins NNTin/emeet-pixyd [\`$VERSION\`](https://github.com/$FORK/commit/$COMMIT), \`$REF\` when this ran, for every EMEET image: the Raspberry Pi OS build and the NixOS flake build this commit, and both report \`emeet-pixyd $VERSION\`."
+            echo
+            echo "- \`shared/pins.json\`: \`emeet-pixyd.commit\` $COMMIT and \`emeet-pixyd.version\` \`$VERSION\`."
+            echo "- \`os/nixos/flake.nix\` and \`flake.lock\`: the flake input \`github:$FORK/$COMMIT\`."
+            echo
+            echo "[Built and smoke-tested]($RUN_URL) for linux/arm64 and linux/amd64 by \`emeet-pixyd.yml\`. Nothing was tested with a camera."
+            echo
+            echo "Previous pin: [\`$PREVIOUS_VERSION\`](https://github.com/$FORK/commit/$PREVIOUS) ([compare](https://github.com/$FORK/compare/$PREVIOUS...$COMMIT))."
+            echo
+            if ! git -C "$FORK_DIR" cat-file -e "$PREVIOUS^{commit}" 2>/dev/null; then
+              echo "The previous pin is not in the history of the fork's branches, so its commits are not listed."
+            else
+              count=$(git -C "$FORK_DIR" rev-list --count "$PREVIOUS..$COMMIT")
+              behind=$(git -C "$FORK_DIR" rev-list --count "$COMMIT..$PREVIOUS")
+              if [[ $behind -gt 0 ]]; then
+                echo "The previous pin has $behind commit(s) that this one lacks: it is not an ancestor of this commit."
+                echo
+              fi
+              # awk reads to the end: git log must not end on a closed pipe.
+              git -C "$FORK_DIR" log --format='%h %s' "$PREVIOUS..$COMMIT" |
+                awk -v max=55000 '!full { size += length($0) + 1; if (size > max) full = 1; else print }' >"$RUNNER_TEMP/commits.txt"
+              shown=$(wc -l <"$RUNNER_TEMP/commits.txt")
+              echo "## Fork commits since the previous pin ($count)"
+              echo
+              echo "$fence"
+              cat "$RUNNER_TEMP/commits.txt"
+              echo "$fence"
+              if [[ $shown -lt $count ]]; then
+                echo
+                echo "The newest $shown of $count are listed; the compare link above has all of them."
+              fi
+            fi
+          } >"$BODY"
+          cat "$BODY" >>"$GITHUB_STEP_SUMMARY"
+
+      # Only for a dispatch that changes the pin: a pull request's dry run
+      # needs no App and no secret.
+      - name: Create the App token
+        id: app
+        if: github.event_name == 'workflow_dispatch' && steps.pin.outputs.changed == 'true'
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.PIN_APP_CLIENT_ID }}
+          private-key: ${{ secrets.PIN_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Open the pull request
+        if: github.event_name == 'workflow_dispatch' && steps.pin.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          BASE: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          COMMIT: ${{ needs.build.outputs.sha }}
+          VERSION: ${{ needs.build.outputs.version }}
+          BODY: ${{ runner.temp }}/body.md
+        run: |
+          set -euo pipefail
+          branch="emeet-pixyd-pin/${COMMIT:0:12}"
+          if [[ -n $(git ls-remote origin "refs/heads/$branch") ]]; then
+            echo "::error::the branch $branch exists already: merge or close its pull request and delete it first"
+            exit 1
+          fi
+          # The commit is the App's, as its pull request is.
+          bot="${APP_SLUG}[bot]"
+          bot_id=$(gh api "users/$bot" --jq .id)
+          git config user.name "$bot"
+          git config user.email "$bot_id+$bot@users.noreply.github.com"
+          git switch -c "$branch"
+          git add shared/pins.json os/nixos/flake.nix os/nixos/flake.lock
+          git commit -m "build: bump emeet-pixyd to $VERSION" \
+            -m "Pins NNTin/emeet-pixyd $COMMIT ($VERSION) in shared/pins.json, os/nixos/flake.nix and flake.lock."
+          # To pi-forge, the checkout's origin, with the App's token; the fork
+          # has no credentials.
+          gh auth setup-git
+          git push origin "HEAD:refs/heads/$branch"
+          url=$(gh pr create --base "$BASE" --head "$branch" \
+            --title "build: bump emeet-pixyd to $VERSION" --body-file "$BODY")
+          echo "Opened $url" | tee -a "$GITHUB_STEP_SUMMARY"
+
+          # Auto-merge only into the default branch, and only when it
+          # requires status checks (a branch protection rule or a ruleset):
+          # otherwise auto-merge would merge before CI has run.
+          if [[ $BASE != "$DEFAULT_BRANCH" ]]; then
+            echo "::notice::$BASE is not the default branch $DEFAULT_BRANCH: the pull request is not merged automatically."
+            exit 0
+          fi
+          protected=$(gh api "repos/$GITHUB_REPOSITORY/branches/$BASE" \
+            --jq '(.protection.required_status_checks.checks // []) | length')
+          ruled=$(gh api "repos/$GITHUB_REPOSITORY/rules/branches/$BASE" \
+            --jq '[.[] | select(.type == "required_status_checks")] | length')
+          if [[ $protected -eq 0 && $ruled -eq 0 ]]; then
+            echo "::warning::$BASE requires no status checks, so auto-merge would merge before CI: merge $url by hand once its CI has passed."
+            exit 0
+          fi
+          gh pr merge "$url" --auto --squash
+          echo "Auto-merge is on: $url merges once its required checks pass." | tee -a "$GITHUB_STEP_SUMMARY"

@@ -7,14 +7,18 @@ name: Build emeet-pixyd
 #   emeet-pixyd    the static binary (CGO_ENABLED=0), built like the upstream
 #                  release (.goreleaser.yaml): -trimpath, -s -w and
 #                  -X main.buildVersion=VERSION;
-#   openapi.json   the API description that this binary served.
+#   openapi.json   the API description that this binary served;
+#   LICENSE        the licence of that commit, which the images install with
+#                  the binary.
 #
 # The smoke test runs `emeet-pixyd --version`, then starts the daemon on a
 # runner without a camera and fetches /openapi.json from it. The daemon serves
 # its API while it looks for a camera, so the test fails if it does not.
 #
-# Other repositories call it with workflow_call (see README.md, "Building
-# emeet-pixyd"). It runs in the caller's context, so it checks out nothing of
+# images.yml calls it once per run with the commit of shared/pins.json, for
+# the Raspberry Pi OS EMEET image; emeet-pixyd-pin.yml calls it to build and
+# smoke-test a commit before it pins it. Other repositories call it with
+# workflow_call too (see README.md, "Building emeet-pixyd"). It runs in the caller's context, so it checks out nothing of
 # pi-forge and uses no local action. A pull request that changes this file runs
 # it with the defaults.
 on:
@@ -23,9 +27,15 @@ on:
       repository:
         description: The emeet-pixyd repository, as OWNER/NAME.
         type: string
-        default: LarsArtmann/emeet-pixyd
+        default: NNTin/emeet-pixyd
       ref:
         description: The branch, tag or commit to build. Empty for the default branch.
+        type: string
+        default: ''
+      version:
+        description: >-
+          The version the binaries report (main.buildVersion). Empty for git
+          describe --tags --always of the commit.
         type: string
         default: ''
     outputs:
@@ -33,7 +43,7 @@ on:
         description: The commit that was built.
         value: ${{ jobs.resolve.outputs.sha }}
       version:
-        description: The version the binaries report, from git describe.
+        description: The version the binaries report, the input version or git describe.
         value: ${{ jobs.resolve.outputs.version }}
       artifact-arm64:
         description: The name of the linux/arm64 artifact.
@@ -46,9 +56,15 @@ on:
       repository:
         description: The emeet-pixyd repository, as OWNER/NAME.
         type: string
-        default: LarsArtmann/emeet-pixyd
+        default: NNTin/emeet-pixyd
       ref:
         description: The branch, tag or commit to build. Empty for the default branch.
+        type: string
+        default: ''
+      version:
+        description: >-
+          The version the binaries report (main.buildVersion). Empty for git
+          describe --tags --always of the commit.
         type: string
         default: ''
   pull_request:
@@ -72,7 +88,7 @@ jobs:
       # A pull request run has no inputs: the defaults above apply.
       - uses: actions/checkout@v7
         with:
-          repository: ${{ inputs.repository || 'LarsArtmann/emeet-pixyd' }}
+          repository: ${{ inputs.repository || 'NNTin/emeet-pixyd' }}
           ref: ${{ inputs.ref }}
           path: src
           # The tags, for git describe.
@@ -83,13 +99,21 @@ jobs:
         id: resolve
         working-directory: src
         env:
-          REPOSITORY: ${{ inputs.repository || 'LarsArtmann/emeet-pixyd' }}
+          REPOSITORY: ${{ inputs.repository || 'NNTin/emeet-pixyd' }}
+          VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
           sha=$(git rev-parse HEAD)
           # As the upstream release names its tags (v0.7.0); a commit after a
           # tag reads v0.7.0-3-g1234567, one without any tag its short SHA.
-          version=$(git describe --tags --always)
+          # A caller that keeps its own label, as images.yml keeps the one of
+          # shared/pins.json, passes it as the input version: a tag added to
+          # the repository later then changes nothing of the build.
+          if [[ -n $VERSION ]]; then
+            version=$VERSION
+          else
+            version=$(git describe --tags --always)
+          fi
           {
             echo "repository=$REPOSITORY"
             echo "sha=$sha"
@@ -139,6 +163,7 @@ jobs:
           fi
           go build -trimpath -ldflags "-s -w -X main.buildVersion=$VERSION" \
             -o "$RUNNER_TEMP/out/emeet-pixyd" .
+          cp LICENSE "$RUNNER_TEMP/out/LICENSE"
           file "$RUNNER_TEMP/out/emeet-pixyd"
 
       - name: Smoke-test the binary

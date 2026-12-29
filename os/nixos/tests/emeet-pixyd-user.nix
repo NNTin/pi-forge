@@ -29,6 +29,9 @@
     };
 
   testScript = ''
+    import json
+
+
     def uid(user):
         return pi.succeed(f"id -u {user}").strip()
 
@@ -70,8 +73,14 @@
 
     # It is what answers on the port. Without a camera the stream says why.
     pi.succeed(journal("pixy") + " | grep -F 'EMEET PIXY daemon started'")
+    # The pinned emeet-pixyd answers with an RFC 9457 problem document.
     response = pi.succeed("curl -sS -i -m 10 http://127.0.0.1:8090/api/stream")
     assert "503 Service Unavailable" in response, response
-    assert "[infrastructure:stream.no_device] no camera device" in response, response
+    head, _, body = response.replace("\r\n", "\n").partition("\n\n")
+    assert "content-type: application/problem+json" in head.lower(), response
+    problem = json.loads(body)
+    assert problem["code"] == "stream.no_device", problem
+    assert problem["family"] == "infrastructure", problem
+    assert problem["detail"] == "no camera device", problem
   '';
 }

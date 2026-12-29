@@ -100,7 +100,7 @@ class ActionsTest(unittest.TestCase):
     def test_the_actions_of_every_os_have_the_same_inputs_and_outputs(self):
         expected = {
             "check": ([], []),
-            "build": (["variant", "board", "ao-artifact", "output"], []),
+            "build": (["variant", "board", "ao-artifact", "emeet-pixyd", "output"], []),
             "verify": (["image", "variant", "board"], []),
             "package": (["directory", "tag"], ["manifest"]),
         }
@@ -131,8 +131,8 @@ class BuildOsTest(unittest.TestCase):
     def test_is_called_with_the_os_the_tag_and_whether_to_build(self):
         on = self.text.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
         self.assertTrue(on.startswith("  workflow_call:\n    inputs:\n"))
-        self.assertEqual(re.findall(r"^      ([\w-]+):$", on, re.M), ["os", "tag", "build"])
-        self.assertEqual(re.findall(r"^        type: (\w+)$", on, re.M), ["string", "string", "boolean"])
+        self.assertEqual(re.findall(r"^      ([\w-]+):$", on, re.M), ["os", "tag", "build", "emeet-pixyd-artifact"])
+        self.assertEqual(re.findall(r"^        type: (\w+)$", on, re.M), ["string", "string", "boolean", "string"])
 
     def test_has_the_four_jobs_in_order(self):
         jobs = re.findall(r"^  ([\w-]+):$", self.text.split("\njobs:\n", 1)[1], re.M)

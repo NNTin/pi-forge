@@ -13,6 +13,12 @@ inputs:
   ao-artifact:
     description: The directory of the downloaded ao-host artifact (variant ao).
     required: false
+  emeet-pixyd:
+    description: >-
+      The directory of the downloaded emeet-pixyd.yml artifact (variant
+      emeet): the linux/arm64 emeet-pixyd of the pinned NNTin/emeet-pixyd
+      commit and its LICENSE.
+    required: false
   output:
     description: The path of the .img.xz to write.
     required: true
@@ -35,22 +41,38 @@ runs:
         ref: ${{ steps.pins.outputs.revision }}
         path: pi-gen
 
-    - name: Download the pinned emeet-pixyd release
+    # The binary must report the label of shared/pins.json, as the NixOS one
+    # does. images.yml builds it with that label (emeet-pixyd.yml's input
+    # version), not with git describe, so a tag the fork gets later changes
+    # nothing; this checks that the artifact is that build. The runner is
+    # ARM64, like the binary.
+    - name: Check the emeet-pixyd build against the pin
       if: inputs.variant == 'emeet'
       shell: bash
+      env:
+        EMEET_PIXYD: ${{ inputs.emeet-pixyd }}
       run: |
         set -euo pipefail
         version=$(python3 shared/pins.py get emeet-pixyd.version)
-        sha256=$(python3 shared/pins.py get emeet-pixyd.linux_arm64_sha256)
-        curl -fsSL --retry 3 -o emeet-pixyd.tar.gz \
-          "https://github.com/LarsArtmann/emeet-pixyd/releases/download/${version}/emeet-pixyd_linux_arm64.tar.gz"
-        echo "${sha256}  emeet-pixyd.tar.gz" | sha256sum -c -
+        for file in emeet-pixyd LICENSE; do
+          [[ -s "$EMEET_PIXYD/$file" ]] || { echo "::error::$file is not in the emeet-pixyd artifact" >&2; exit 1; }
+        done
+        # An artifact does not keep the mode of its files.
+        chmod 755 "$EMEET_PIXYD/emeet-pixyd"
+        file -b "$EMEET_PIXYD/emeet-pixyd"
+        reported=$("$EMEET_PIXYD/emeet-pixyd" --version)
+        if [[ "$reported" != "emeet-pixyd $version" ]]; then
+          echo "::error::emeet-pixyd reports '$reported', the pin is 'emeet-pixyd $version'" >&2
+          exit 1
+        fi
+        echo "$reported"
 
     - name: Prepare the image stage
       shell: bash
       env:
         VARIANT: ${{ inputs.variant }}
         AO_ARTIFACT: ${{ inputs.ao-artifact }}
+        EMEET_PIXYD: ${{ inputs.emeet-pixyd }}
       run: |
         set -euo pipefail
         stage="stage-$VARIANT"
@@ -68,7 +90,7 @@ runs:
             python3 os/raspios/render-unit.py ao "$files/ao.service"
             ;;
           emeet)
-            tar -xzf emeet-pixyd.tar.gz -C "$files" emeet-pixyd LICENSE
+            cp "$EMEET_PIXYD/emeet-pixyd" "$EMEET_PIXYD/LICENSE" "$files/"
             python3 os/raspios/render-unit.py emeet-pixyd "$files/emeet-pixyd.service"
             cp os/raspios/70-emeet-pixy.rules "$files/"
             ;;

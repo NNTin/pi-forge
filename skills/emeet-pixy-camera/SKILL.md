@@ -5,8 +5,15 @@ description: Connect this Linux development machine over SSH to Raspberry Pis ru
 
 # EMEET PIXY camera on a pi-forge Pi
 
-The pi-forge EMEET images run [emeet-pixyd](https://github.com/LarsArtmann/emeet-pixyd)
-v0.7.0 as the locked service account `pixy`. The daemon listens on the Pi's
+The pi-forge EMEET images run emeet-pixyd, built from one pinned commit of the
+fork [NNTin/emeet-pixyd](https://github.com/NNTin/emeet-pixyd), as the locked
+service account `pixy`. The fork makes no releases: pi-forge keeps the commit
+and its version label in `shared/pins.json` (`emeet-pixyd.commit` and
+`emeet-pixyd.version`, such as `v0.7.0-721-g4a4352d`), and both image families
+report that label in `emeet-pixyd --version`. To move the images to another commit of the fork, run the
+**Pin emeet-pixyd** workflow of pi-forge (`.github/workflows/emeet-pixyd-pin.yml`,
+see pi-forge's README, "Updating the emeet-pixyd pin"); the change reaches a Pi
+with a new image or, on NixOS, a rebuild. This skill changes neither. The daemon listens on the Pi's
 `127.0.0.1:8090` only and has no authentication. This skill reaches it from this
 machine over SSH with a key of its own.
 

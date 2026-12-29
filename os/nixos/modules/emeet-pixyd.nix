@@ -21,7 +21,11 @@ in
   config = {
     hardware.emeet-pixy = {
       enable = true;
-      package = emeet-pixyd.packages.${pkgs.stdenv.hostPlatform.system}.emeet-pixyd;
+      # The pinned commit, reporting the label of shared/pins.json.
+      package = import ../packages/emeet-pixyd.nix {
+        inherit emeet-pixyd;
+        inherit (pkgs.stdenv.hostPlatform) system;
+      };
       user = settings.user;
       port = settings.port;
       # No call software runs on the Pi, so call detection has nothing to see:

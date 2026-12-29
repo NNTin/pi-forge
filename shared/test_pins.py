@@ -16,17 +16,17 @@ SCRIPT = Path(pins.__file__)
 PINS = {
     "ao": {"revision": "a" * 40},
     "pi-gen": {"revision": "b" * 40},
-    "emeet-pixyd": {"version": "v1.2.3", "linux_arm64_sha256": "c" * 64},
+    "emeet-pixyd": {"repository": "NNTin/emeet-pixyd", "commit": "c" * 40, "version": "v1.2.3-4-gccccccc"},
 }
-FLAKE = '{\n  inputs = {\n    emeet-pixyd.url = "github:LarsArtmann/emeet-pixyd/%s";\n  };\n}\n'
+FLAKE = '{\n  inputs = {\n    emeet-pixyd.url = "github:NNTin/emeet-pixyd/%s";\n  };\n}\n'
 
 
-def lock(ref="v1.2.3", rev="d" * 40, repo="emeet-pixyd"):
+def lock(rev="c" * 40, locked_rev=None, repo="emeet-pixyd", owner="NNTin"):
     return {
         "nodes": {
             "emeet-pixyd": {
-                "locked": {"owner": "LarsArtmann", "repo": repo, "rev": rev, "type": "github"},
-                "original": {"owner": "LarsArtmann", "ref": ref, "repo": repo, "type": "github"},
+                "locked": {"owner": owner, "repo": repo, "rev": locked_rev or rev, "type": "github"},
+                "original": {"owner": owner, "repo": repo, "rev": rev, "type": "github"},
             },
             "root": {"inputs": {"emeet-pixyd": "emeet-pixyd"}},
         },
@@ -55,12 +55,28 @@ class LoadTest(TempDirTest):
         loaded = self.load(PINS)
         self.assertEqual(pins.get(loaded, "ao.revision"), "a" * 40)
         self.assertEqual(pins.get(loaded, "pi-gen.revision"), "b" * 40)
-        self.assertEqual(pins.get(loaded, "emeet-pixyd.version"), "v1.2.3")
-        self.assertEqual(pins.get(loaded, "emeet-pixyd.linux_arm64_sha256"), "c" * 64)
+        self.assertEqual(pins.get(loaded, "emeet-pixyd.repository"), "NNTin/emeet-pixyd")
+        self.assertEqual(pins.get(loaded, "emeet-pixyd.commit"), "c" * 40)
+        self.assertEqual(pins.get(loaded, "emeet-pixyd.version"), "v1.2.3-4-gccccccc")
+
+    def test_accepts_every_form_of_git_describe(self):
+        for version in ("v0.7.0", "v0.7.0-721-gccccccc", "v0.7.0-1-g" + "c" * 12, "ccccccc", "c" * 40):
+            with self.subTest(version=version):
+                content = copy.deepcopy(PINS)
+                content["emeet-pixyd"]["version"] = version
+                self.assertEqual(self.load(content)["emeet-pixyd"]["version"], version)
+
+    def test_rejects_a_label_of_another_commit(self):
+        for version in ("v1.2.3-4-gddddddd", "ddddddd"):
+            with self.subTest(version=version):
+                content = copy.deepcopy(PINS)
+                content["emeet-pixyd"]["version"] = version
+                with self.assertRaisesRegex(pins.PinError, "names commit ddddddd"):
+                    self.load(content)
 
     def test_rejects_an_unknown_pin(self):
         loaded = self.load(PINS)
-        for key in ("ao", "ao.version", "emeet-pixyd.revision", "nixpkgs.revision", ""):
+        for key in ("ao", "ao.version", "emeet-pixyd.revision", "emeet-pixyd.linux_arm64_sha256", "nixpkgs.revision", ""):
             with self.subTest(key=key), self.assertRaisesRegex(pins.PinError, "no pin"):
                 pins.get(loaded, key)
 
@@ -75,13 +91,18 @@ class LoadTest(TempDirTest):
             "a list": [],
             "a missing pin": changed(lambda p: p.pop("pi-gen")),
             "an extra pin": changed(lambda p: p.update(nixpkgs={"revision": "e" * 40})),
-            "a missing field": changed(lambda p: p["emeet-pixyd"].pop("linux_arm64_sha256")),
+            "a missing field": changed(lambda p: p["emeet-pixyd"].pop("commit")),
+            "the old release pin": changed(lambda p: p.update({"emeet-pixyd": {"version": "v0.7.0", "linux_arm64_sha256": "c" * 64}})),
+            "the upstream repository": changed(lambda p: p["emeet-pixyd"].update(repository="LarsArtmann/emeet-pixyd")),
+            "another fork": changed(lambda p: p["emeet-pixyd"].update(repository="NNTin/emeet-pixydx")),
+            "a branch as the commit": changed(lambda p: p["emeet-pixyd"].update(commit="master")),
             "an extra field": changed(lambda p: p["ao"].update(branch="main")),
             "a branch name": changed(lambda p: p["ao"].update(revision="main")),
             "a short commit": changed(lambda p: p["pi-gen"].update(revision="ac7da68")),
             "an upper-case commit": changed(lambda p: p["ao"].update(revision="A" * 40)),
             "a version without v": changed(lambda p: p["emeet-pixyd"].update(version="1.2.3")),
-            "a short hash": changed(lambda p: p["emeet-pixyd"].update(linux_arm64_sha256="c" * 40)),
+            "a dirty label": changed(lambda p: p["emeet-pixyd"].update(version="v1.2.3-4-gccccccc-dirty")),
+            "an empty label": changed(lambda p: p["emeet-pixyd"].update(version="")),
             "a number": changed(lambda p: p["ao"].update(revision=1)),
             "a trailing newline": changed(lambda p: p["ao"].update(revision="a" * 40 + "\n")),
         }
@@ -95,45 +116,54 @@ class LoadTest(TempDirTest):
 
 
 class FlakeCheckTest(TempDirTest):
-    def problems(self, flake_version="v1.2.3", flake=None, **lock_args):
-        (self.dir / "flake.nix").write_text(flake if flake is not None else FLAKE % flake_version)
+    def problems(self, flake_commit="c" * 40, flake=None, **lock_args):
+        (self.dir / "flake.nix").write_text(flake if flake is not None else FLAKE % flake_commit)
         (self.dir / "flake.lock").write_text(json.dumps(lock(**lock_args)))
         return pins.flake_problems(PINS, self.dir / "flake.nix")
 
-    def test_a_flake_and_lock_of_the_pinned_version_agree(self):
+    def test_a_flake_and_lock_of_the_pinned_commit_agree(self):
         self.assertEqual(self.problems(), [])
 
-    def test_another_version_in_flake_nix_is_a_problem(self):
-        (problem,) = self.problems(flake_version="v1.2.4")
-        self.assertIn("flake.nix has github:LarsArtmann/emeet-pixyd/v1.2.4", problem)
-        self.assertIn("need github:LarsArtmann/emeet-pixyd/v1.2.3", problem)
+    def test_another_commit_in_flake_nix_is_a_problem(self):
+        (problem,) = self.problems(flake_commit="d" * 40)
+        self.assertIn("flake.nix has github:NNTin/emeet-pixyd/" + "d" * 40, problem)
+        self.assertIn("need github:NNTin/emeet-pixyd/" + "c" * 40, problem)
+
+    def test_the_upstream_repository_in_flake_nix_is_a_problem(self):
+        (problem,) = self.problems(flake=FLAKE.replace("NNTin", "LarsArtmann") % ("c" * 40))
+        self.assertIn("flake.nix has github:LarsArtmann/emeet-pixyd/", problem)
 
     def test_flake_nix_without_the_input_is_a_problem(self):
         cases = {
             "no input": "{ inputs = { }; }\n",
-            "a commented input": "{\n  # " + (FLAKE % "v1.2.3").splitlines()[2].strip() + "\n}\n",
-            "two inputs": FLAKE % "v1.2.3" + FLAKE % "v1.2.3",
-            "a branch": '{\n  emeet-pixyd.url = "github:LarsArtmann/emeet-pixyd";\n}\n',
+            "a commented input": "{\n  # " + (FLAKE % ("c" * 40)).splitlines()[2].strip() + "\n}\n",
+            "two inputs": FLAKE % ("c" * 40) + FLAKE % ("c" * 40),
+            "the default branch": '{\n  emeet-pixyd.url = "github:NNTin/emeet-pixyd";\n}\n',
+            "a release tag": FLAKE % "v1.2.3",
+            "the label": FLAKE % "v1.2.3-4-gccccccc",
         }
         for name, flake in cases.items():
             with self.subTest(case=name):
                 (problem,) = self.problems(flake=flake)
                 self.assertIn("flake.nix has", problem)
 
-    def test_a_lock_of_another_version_is_a_problem(self):
-        (problem,) = self.problems(ref="v1.2.2")
-        self.assertIn("flake.lock locks emeet-pixyd from", problem)
-        self.assertIn("nix flake update emeet-pixyd", problem)
+    def test_a_lock_of_another_commit_is_a_problem(self):
+        problems = self.problems(rev="d" * 40)
+        self.assertEqual(len(problems), 2)
+        self.assertIn("flake.lock locks emeet-pixyd from", problems[0])
+        self.assertIn("nix flake update emeet-pixyd", problems[0])
+        self.assertIn("flake.lock does not lock emeet-pixyd to NNTin/emeet-pixyd " + "c" * 40, problems[1])
 
-    def test_a_lock_without_a_commit_is_a_problem(self):
-        (problem,) = self.problems(rev="v1.2.3")
-        self.assertIn("flake.lock does not lock emeet-pixyd to a commit", problem)
+    def test_a_lock_of_another_locked_commit_is_a_problem(self):
+        (problem,) = self.problems(locked_rev="d" * 40)
+        self.assertIn("flake.lock does not lock emeet-pixyd to NNTin/emeet-pixyd", problem)
 
     def test_a_lock_of_another_repository_is_a_problem(self):
         self.assertEqual(len(self.problems(repo="emeet-pixyd-fork")), 2)
+        self.assertEqual(len(self.problems(owner="LarsArtmann")), 2)
 
     def test_a_lock_without_the_input_is_a_problem(self):
-        (self.dir / "flake.nix").write_text(FLAKE % "v1.2.3")
+        (self.dir / "flake.nix").write_text(FLAKE % ("c" * 40))
         (self.dir / "flake.lock").write_text(json.dumps({"nodes": {"root": {"inputs": {}}}, "root": "root"}))
         self.assertEqual(len(pins.flake_problems(PINS, self.dir / "flake.nix")), 2)
 
@@ -144,12 +174,12 @@ class FlakeCheckTest(TempDirTest):
             pins.flake_problems(PINS, self.dir / "flake.nix")
 
     def test_a_missing_flake_lock_is_an_error(self):
-        (self.dir / "flake.nix").write_text(FLAKE % "v1.2.3")
+        (self.dir / "flake.nix").write_text(FLAKE % ("c" * 40))
         with self.assertRaisesRegex(pins.PinError, r"cannot read .*flake\.lock"):
             pins.flake_problems(PINS, self.dir / "flake.nix")
 
     def test_a_lock_without_the_expected_keys_is_an_error(self):
-        (self.dir / "flake.nix").write_text(FLAKE % "v1.2.3")
+        (self.dir / "flake.nix").write_text(FLAKE % ("c" * 40))
         complete = lock()
         cases = {
             "not JSON": ("{", "is not JSON"),
@@ -167,7 +197,7 @@ class FlakeCheckTest(TempDirTest):
                     pins.flake_problems(PINS, self.dir / "flake.nix")
 
     def test_a_locked_input_without_the_expected_keys_is_a_problem(self):
-        (self.dir / "flake.nix").write_text(FLAKE % "v1.2.3")
+        (self.dir / "flake.nix").write_text(FLAKE % ("c" * 40))
         for node in ({}, {"locked": "x", "original": None}, "emeet-pixyd"):
             with self.subTest(node=node):
                 content = lock()
@@ -183,7 +213,7 @@ class FlakeCheckTest(TempDirTest):
         (self.dir / "shared/pins.json").write_text(json.dumps(PINS))
         for write in (
             lambda: None,
-            lambda: (self.dir / "os/nixos/flake.nix").write_text(FLAKE % "v1.2.3"),
+            lambda: (self.dir / "os/nixos/flake.nix").write_text(FLAKE % ("c" * 40)),
             lambda: (self.dir / "os/nixos/flake.lock").write_text("{}"),
         ):
             write()
@@ -194,6 +224,47 @@ class FlakeCheckTest(TempDirTest):
                 self.assertTrue(result.stderr.startswith("pins: "), result.stderr)
                 self.assertEqual(len(result.stderr.splitlines()), 1)
                 self.assertNotIn("Traceback", result.stderr)
+
+
+class SetEmeetPixydTest(TempDirTest):
+    def setUp(self):
+        super().setUp()
+        self.pins = self.dir / "pins.json"
+        self.flake = self.dir / "flake.nix"
+        self.pins.write_text(json.dumps(PINS, indent=2) + "\n")
+        self.flake.write_text("{\n  # The daemon.\n" + FLAKE[2:] % ("c" * 40))
+
+    def test_pins_the_commit_and_label_in_both_files(self):
+        before = self.flake.read_text()
+        pins.set_emeet_pixyd("d" * 40, "v1.3.0-2-gddddddd", self.pins, self.flake)
+        written = pins.load(self.pins)
+        self.assertEqual(
+            written["emeet-pixyd"],
+            {"repository": "NNTin/emeet-pixyd", "commit": "d" * 40, "version": "v1.3.0-2-gddddddd"},
+        )
+        self.assertEqual({k: v for k, v in written.items() if k != "emeet-pixyd"}, {k: v for k, v in PINS.items() if k != "emeet-pixyd"})
+        self.assertEqual(self.flake.read_text(), before.replace("c" * 40, "d" * 40))
+        self.assertTrue(self.pins.read_text().endswith("}\n"))
+        # The lock still names the old commit: check says how to update it.
+        (self.dir / "flake.lock").write_text(json.dumps(lock()))
+        problems = pins.flake_problems(written, self.flake)
+        self.assertEqual(len(problems), 2)
+        self.assertIn("nix flake update emeet-pixyd", problems[0])
+
+    def test_writes_nothing_for_a_bad_pin(self):
+        before = (self.pins.read_text(), self.flake.read_text())
+        for commit, version in (("master", "v1.3.0"), ("d" * 40, "v1.3.0-2-geeeeeee"), ("d" * 40, "")):
+            with self.subTest(commit=commit, version=version), self.assertRaises(pins.PinError):
+                pins.set_emeet_pixyd(commit, version, self.pins, self.flake)
+            self.assertEqual((self.pins.read_text(), self.flake.read_text()), before)
+
+    def test_writes_nothing_without_exactly_one_flake_input(self):
+        for text in ("{ }\n", FLAKE % ("c" * 40) * 2):
+            self.flake.write_text(text)
+            before = self.pins.read_text()
+            with self.subTest(text=text), self.assertRaisesRegex(pins.PinError, "exactly one emeet-pixyd.url"):
+                pins.set_emeet_pixyd("d" * 40, "v1.3.0", self.pins, self.flake)
+            self.assertEqual(self.pins.read_text(), before)
 
 
 class RepositoryTest(unittest.TestCase):
@@ -228,13 +299,25 @@ class RepositoryTest(unittest.TestCase):
         self.assertEqual(
             checkouts,
             [
+                # emeet-pixyd-pin.yml: the ref it is to pin, and the commit
+                # that emeet-pixyd.yml resolved it to.
+                ("NNTin/emeet-pixyd", "${{ inputs.ref || 'master' }}"),
+                ("NNTin/emeet-pixyd", "${{ needs.build.outputs.sha }}"),
                 ("NNTin/ao", "${{ steps.pins.outputs.revision }}"),
                 ("RPi-Distro/pi-gen", "${{ steps.pins.outputs.revision }}"),
             ],
         )
-        for pin in ("ao.revision", "pi-gen.revision", "emeet-pixyd.version", "emeet-pixyd.linux_arm64_sha256"):
+        for pin in ("ao.revision", "pi-gen.revision", "emeet-pixyd.repository", "emeet-pixyd.commit", "emeet-pixyd.version"):
             with self.subTest(pin=pin):
                 self.assertIn(f"$(python3 shared/pins.py get {pin})", text)
+        # images.yml builds the pinned commit of the pinned repository.
+        self.assertIn(
+            "      repository: ${{ needs.emeet-pixyd-pin.outputs.repository }}\n"
+            "      ref: ${{ needs.emeet-pixyd-pin.outputs.commit }}\n",
+            text,
+        )
+        self.assertNotIn("linux_arm64_sha256", text)
+        self.assertNotIn("LarsArtmann", text)
 
     def test_the_workflow_compares_the_flake_with_the_pins(self):
         self.assertIn("run: python3 shared/pins.py check\n", action("nixos", "check").read_text(encoding="utf-8"))
