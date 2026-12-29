@@ -102,7 +102,7 @@ def healthy_guest(sudo):
         answer(r"^ps -C emeet-pixyd ", "pixy         740\n"),
         answer(r"^cat /proc/740/cgroup$", PIXY_CGROUP),
         answer(r"(?s)^python3 -c .* http://127\.0\.0\.1:8090/api/stream$",
-               "503\n[infrastructure:stream.no_device] no camera device\n"),
+               "503\n{\"title\":\"Service Unavailable\",\"status\":503,\"detail\":\"no camera device\",\"code\":\"stream.no_device\",\"family\":\"infrastructure\"}\n"),
     ]
 
 
