@@ -9,7 +9,7 @@ FROM alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada1
 RUN apk add --no-cache 'dnsmasq~2.91' python3 \
     && dnsmasq --version | head -n 1
 
-COPY pi_forge_netinstall.py /usr/local/bin/pi-forge-netinstall
+COPY --chmod=0755 pi_forge_netinstall.py /usr/local/bin/pi-forge-netinstall
 COPY stub/ /usr/share/pi-forge-netinstall/stub/
 
 LABEL org.opencontainers.image.source="https://github.com/NNTin/pi-forge" \
