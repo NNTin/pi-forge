@@ -254,6 +254,9 @@ jobs:
     with:
       repository: ${{ needs.emeet-pixyd-pin.outputs.repository }}
       ref: ${{ needs.emeet-pixyd-pin.outputs.commit }}
+      # The label of the pin, fixed when the pin was made: not git describe,
+      # which a later tag in the fork would change.
+      version: ${{ needs.emeet-pixyd-pin.outputs.version }}
 
   # Each OS is built by the same jobs, those of build-os.yml: check, build,
   # verify and package. A dispatch builds the OSes of its image family; every

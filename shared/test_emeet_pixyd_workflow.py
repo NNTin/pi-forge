@@ -122,6 +122,60 @@ class Smoke(unittest.TestCase):
         self.assertIn("0 paths", result.stdout)
 
 
+@unittest.skipUnless(shutil.which("git"), "needs git")
+class Resolve(unittest.TestCase):
+    """The commit and the version, on a stand-in repository with a tag."""
+
+    def setUp(self):
+        self.src = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.env = {
+            **os.environ,
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_AUTHOR_NAME": "test",
+            "GIT_AUTHOR_EMAIL": "test@example.invalid",
+            "GIT_COMMITTER_NAME": "test",
+            "GIT_COMMITTER_EMAIL": "test@example.invalid",
+        }
+        for args in (["init", "-q"], ["commit", "-q", "--allow-empty", "-m", "a"], ["tag", "v0.7.0"],
+                     ["commit", "-q", "--allow-empty", "-m", "b"]):
+            subprocess.run(["git", *args], cwd=self.src, env=self.env, check=True)
+        self.sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.src, env=self.env,
+                                  check=True, capture_output=True, text=True).stdout.strip()
+
+    def resolve(self, version=""):
+        output = self.src / ".output"
+        env = {**self.env, "REPOSITORY": "NNTin/emeet-pixyd", "VERSION": version, "GITHUB_OUTPUT": str(output)}
+        result = subprocess.run(["bash", "-c", step_script(WORKFLOW, "Read the commit and version")],
+                                cwd=self.src, env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return dict(line.split("=", 1) for line in output.read_text().splitlines())
+
+    def test_without_a_version_it_is_git_describe(self):
+        self.assertEqual(self.resolve()["version"], f"v0.7.0-1-g{self.sha[:7]}")
+        self.assertEqual(self.resolve()["sha"], self.sha)
+
+    def test_a_given_version_wins_over_a_later_tag(self):
+        # The pinned label of this commit, then the fork tags a later release
+        # on it: the build still gets the pinned label, so the image build's
+        # check against shared/pins.json still passes.
+        label = f"v0.7.0-1-g{self.sha[:7]}"
+        subprocess.run(["git", "tag", "v0.8.0"], cwd=self.src, env=self.env, check=True)
+        self.assertEqual(self.resolve()["version"], "v0.8.0")
+        resolved = self.resolve(label)
+        self.assertEqual(resolved["version"], label)
+        self.assertEqual(resolved["sha"], self.sha)
+
+    def test_both_triggers_take_the_version(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        for trigger in ("workflow_call", "workflow_dispatch"):
+            block = text.split(f"  {trigger}:\n", 1)[1]
+            self.assertRegex(block, r"      version:\n.*\n.*\n.*\n +type: string\n +default: ''")
+        self.assertIn("VERSION: ${{ inputs.version }}\n", job_block(WORKFLOW, "resolve"))
+        # The binary and its smoke test use the resolved version.
+        self.assertIn("VERSION: ${{ needs.resolve.outputs.version }}", job_block(WORKFLOW, "build"))
+
+
 class ImagesCall(unittest.TestCase):
     """images.yml builds the pinned commit once, for Raspberry Pi OS."""
 
@@ -132,6 +186,8 @@ class ImagesCall(unittest.TestCase):
         self.assertIn("\n    needs: [release-notes, emeet-pixyd-pin]\n    uses: ./.github/workflows/emeet-pixyd.yml\n", call)
         self.assertIn("      repository: ${{ needs.emeet-pixyd-pin.outputs.repository }}\n", call)
         self.assertIn("      ref: ${{ needs.emeet-pixyd-pin.outputs.commit }}\n", call)
+        # With the pinned label, fixed when the pin was made: not git describe.
+        self.assertIn("      version: ${{ needs.emeet-pixyd-pin.outputs.version }}\n", call)
         script = step_script(IMAGES, "Read the emeet-pixyd pin")
         for field in ("repository", "commit", "version"):
             self.assertIn(f'echo "{field}=$(python3 shared/pins.py get emeet-pixyd.{field})"', script)

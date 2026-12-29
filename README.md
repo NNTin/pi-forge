@@ -271,10 +271,12 @@ images build the same commit from source with their flake. The **Pin
 emeet-pixyd** workflow calls it too, and other repositories' CI can call it for
 a daemon built from a branch or a fork.
 
-Inputs: `repository` (default `NNTin/emeet-pixyd`) and `ref` (a branch, tag or
-commit; empty for the repository's default branch). It builds like the upstream
-release: a static binary (`CGO_ENABLED=0`) with `-trimpath`, `-s -w` and the
-version from `git describe --tags --always` in `main.buildVersion`. Each runner
+Inputs: `repository` (default `NNTin/emeet-pixyd`), `ref` (a branch, tag or
+commit; empty for the repository's default branch) and `version` (the label the
+binary reports; empty for `git describe --tags --always` of the commit). It
+builds like the upstream release: a static binary (`CGO_ENABLED=0`) with
+`-trimpath`, `-s -w` and that version in `main.buildVersion`. The image workflow
+passes the pinned label as `version`. Each runner
 uploads the artifact `emeet-pixyd-linux-ARCH-SHA` (ARCH `arm64` or `amd64`, SHA
 the full commit), kept for 14 days, with:
 
@@ -330,7 +332,9 @@ that commit, such as `v0.7.0-721-g4a4352d`. Both images' binaries report it:
 the Raspberry Pi OS build checks it, the NixOS package
 (`os/nixos/packages/emeet-pixyd.nix`) sets it, the flake check
 `emeet-pixyd-version` runs it, and both `verify-image.sh` scripts start the
-binary in the image and compare it with the pin.
+binary in the image and compare it with the pin. The label is fixed when the
+pin is made: image builds pass it to **Build emeet-pixyd** as `version` and never
+run `git describe`, so a tag the fork gets later does not break them.
 
 To pin another commit, run **Actions → Pin emeet-pixyd → Run workflow**
 (`.github/workflows/emeet-pixyd-pin.yml`) on `main`, with a branch or commit of

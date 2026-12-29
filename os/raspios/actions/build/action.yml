@@ -42,8 +42,10 @@ runs:
         path: pi-gen
 
     # The binary must report the label of shared/pins.json, as the NixOS one
-    # does: git describe in the build would give another one if the fork got
-    # a new tag. The runner is ARM64, like the binary.
+    # does. images.yml builds it with that label (emeet-pixyd.yml's input
+    # version), not with git describe, so a tag the fork gets later changes
+    # nothing; this checks that the artifact is that build. The runner is
+    # ARM64, like the binary.
     - name: Check the emeet-pixyd build against the pin
       if: inputs.variant == 'emeet'
       shell: bash

@@ -32,12 +32,18 @@ on:
         description: The branch, tag or commit to build. Empty for the default branch.
         type: string
         default: ''
+      version:
+        description: >-
+          The version the binaries report (main.buildVersion). Empty for git
+          describe --tags --always of the commit.
+        type: string
+        default: ''
     outputs:
       sha:
         description: The commit that was built.
         value: ${{ jobs.resolve.outputs.sha }}
       version:
-        description: The version the binaries report, from git describe.
+        description: The version the binaries report, the input version or git describe.
         value: ${{ jobs.resolve.outputs.version }}
       artifact-arm64:
         description: The name of the linux/arm64 artifact.
@@ -53,6 +59,12 @@ on:
         default: NNTin/emeet-pixyd
       ref:
         description: The branch, tag or commit to build. Empty for the default branch.
+        type: string
+        default: ''
+      version:
+        description: >-
+          The version the binaries report (main.buildVersion). Empty for git
+          describe --tags --always of the commit.
         type: string
         default: ''
   pull_request:
@@ -88,12 +100,20 @@ jobs:
         working-directory: src
         env:
           REPOSITORY: ${{ inputs.repository || 'NNTin/emeet-pixyd' }}
+          VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
           sha=$(git rev-parse HEAD)
           # As the upstream release names its tags (v0.7.0); a commit after a
           # tag reads v0.7.0-3-g1234567, one without any tag its short SHA.
-          version=$(git describe --tags --always)
+          # A caller that keeps its own label, as images.yml keeps the one of
+          # shared/pins.json, passes it as the input version: a tag added to
+          # the repository later then changes nothing of the build.
+          if [[ -n $VERSION ]]; then
+            version=$VERSION
+          else
+            version=$(git describe --tags --always)
+          fi
           {
             echo "repository=$REPOSITORY"
             echo "sha=$sha"
