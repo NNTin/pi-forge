@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""Run every Python unit test of the images: those in shared/ and os/*/.
+"""Run every Python unit test of the images: those in shared/, os/*/ and
+netinstall/.
 
     python3 shared/run-tests.py
 
 Each directory that holds test_*.py files runs in a Python of its own, with
 that directory as the import path, as `python3 -m unittest discover -s
 DIRECTORY` would run it: the tests of a directory import each other by name.
-The tests of os/nixos need PyYAML. The website's tests are in site/ and run
+The tests of os/nixos and
+netinstall/chart need PyYAML; those of the chart also need helm, and skip
+without it. The website's tests are in site/ and run
 with the website (see README.md).
 """
 from pathlib import Path
@@ -18,8 +21,12 @@ PATTERN = "test_*.py"
 
 
 def test_directories(root=ROOT):
-    """Every directory with tests in shared/ and in os/*/, at any depth."""
-    tops = [root / "shared", *sorted(path for path in (root / "os").glob("*") if path.is_dir())]
+    """Every directory with tests in shared/, os/*/ and netinstall/, at any depth."""
+    tops = [
+        root / "shared",
+        *sorted(path for path in (root / "os").glob("*") if path.is_dir()),
+        root / "netinstall",
+    ]
     return sorted({test.parent for top in tops for test in top.rglob(PATTERN)})
 
 
@@ -38,7 +45,7 @@ def main():
             failed.append(str(directory.relative_to(ROOT)))
     print()
     if not directories:
-        print(f"No {PATTERN} in shared/ or os/*/.")
+        print(f"No {PATTERN} in shared/, os/*/ or netinstall/.")
         return 1
     if failed:
         print(f"Failed: {', '.join(failed)}")

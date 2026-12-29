@@ -1,0 +1,83 @@
+# The stub installer of the network install spike (pi-forge#54): the files a
+# Raspberry Pi 4 loads over TFTP. The Pi 4 firmware, config.txt, the vendor
+# kernel of the rpi4 images and an initramfs whose only program is
+# stub-init.sh. The server adds cmdline.txt with its own address at start
+# (netinstall/server). Sub-issue 2 (pi-forge#55) replaces the initramfs with
+# the real installer.
+#
+#   nix build .#packages.aarch64-linux.netinstall-stub
+{
+  lib,
+  pkgs,
+  # The configuration of an rpi4 image: its kernel, modules and firmware.
+  config,
+}:
+let
+  kernel = config.boot.kernelPackages.kernel;
+  firmware = config.boot.loader.raspberry-pi.firmwarePackage;
+  busybox = pkgs.busybox;
+
+  # The Pi 4's Ethernet (GENET), its MDIO bus and its PHY. Those built into
+  # the kernel are not missing.
+  modules = pkgs.makeModulesClosure {
+    kernel = config.system.modulesTree;
+    firmware = config.hardware.firmware;
+    rootModules = [
+      "genet"
+      "mdio-bcm-unimac"
+      "broadcom"
+    ];
+    allowMissing = true;
+  };
+
+  init = pkgs.replaceVarsWith {
+    src = ./stub-init.sh;
+    isExecutable = true;
+    replacements = {
+      path = lib.makeBinPath [
+        busybox
+        pkgs.kmod
+      ];
+      inherit modules;
+    };
+  };
+
+  initrd = pkgs.makeInitrd {
+    name = "pi-forge-netinstall-stub-initrd";
+    contents = [
+      {
+        object = init;
+        symlink = "/init";
+      }
+      {
+        object = "${busybox}/bin/sh";
+        symlink = "/bin/sh";
+      }
+    ];
+  };
+
+  configTxt = pkgs.writeText "config.txt" ''
+    # pi-forge stub installer (pi-forge#54), loaded over TFTP.
+    [pi4]
+    arm_64bit=1
+    kernel=kernel8.img
+    initramfs initrd.img followkernel
+    enable_uart=1
+    [all]
+  '';
+in
+pkgs.runCommand "pi-forge-netinstall-stub" { } ''
+  set -euo pipefail
+  fw=${firmware}/share/raspberrypi/boot
+  mkdir -p $out
+  cp $fw/start4.elf $fw/fixup4.dat $out/
+  # The firmware picks the device tree of the board it runs on.
+  cp $fw/bcm2711-*.dtb $out/
+  cp ${kernel}/${kernel.target} $out/kernel8.img
+  cp ${initrd}/initrd $out/initrd.img
+  cp ${configTxt} $out/config.txt
+  # The server appends pi_forge.server=ADDRESS:PORT.
+  echo "console=serial0,115200 console=tty1 rdinit=/init loglevel=6" >$out/cmdline.txt
+  test -s $out/bcm2711-rpi-4-b.dtb
+  ls -l $out
+''

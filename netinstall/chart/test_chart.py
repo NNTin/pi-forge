@@ -1,0 +1,160 @@
+"""netinstall/chart: what NNTin/lair.nntin.xyz#31 needs of the chart.
+
+The tests render the chart with `helm template`. Without helm they are
+skipped, unless PI_FORGE_REQUIRE_HELM is set, as the netinstall workflow does.
+"""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import unittest
+
+import yaml
+
+CHART = Path(__file__).resolve().parent
+HELM = shutil.which("helm")
+# The values of the cluster's HelmRelease (clusters/nuc/apps/pi-forge/release.yaml).
+RELEASE_VALUES = {
+    "imagePullSecrets": [{"name": "ghcr-read"}],
+    "interface": "enp89s0",
+    "httpPort": 8067,
+    "devicesSecret": "pi-forge-devices",
+    "cache": {"sizeLimit": "10Gi"},
+}
+# What the namespace's admission policy pi-forge-pods allows.
+ALLOWED_CAPABILITIES = {"NET_BIND_SERVICE", "NET_RAW", "NET_ADMIN", "CHOWN", "SETUID", "SETGID"}
+ALLOWED_VOLUMES = {"emptyDir", "configMap", "secret", "projected", "downwardAPI"}
+
+
+def render(values, check=True):
+    path = CHART / ".test-values.yaml"
+    path.write_text(yaml.safe_dump(values), encoding="utf-8")
+    try:
+        result = subprocess.run(
+            [HELM, "template", "netinstall", str(CHART), "--namespace", "pi-forge", "-f", str(path)],
+            capture_output=True,
+            text=True,
+        )
+    finally:
+        path.unlink()
+    if check and result.returncode:
+        raise AssertionError(result.stderr)
+    return result
+
+
+def objects(values):
+    return {(doc["kind"], doc["metadata"]["name"]): doc for doc in yaml.safe_load_all(render(values).stdout) if doc}
+
+
+@unittest.skipUnless(HELM or os.environ.get("PI_FORGE_REQUIRE_HELM"), "helm is not installed")
+class ChartTest(unittest.TestCase):
+    def setUp(self):
+        if not HELM:
+            self.fail("PI_FORGE_REQUIRE_HELM is set, but helm is not installed")
+        self.objects = objects(RELEASE_VALUES)
+        self.pod = self.objects["Deployment", "netinstall"]["spec"]["template"]["spec"]
+        self.container = self.pod["containers"][0]
+
+    def env(self, container=None):
+        return {item["name"]: item["value"] for item in (container or self.container)["env"]}
+
+    def test_only_these_objects(self):
+        # No Service, Ingress or route: the server is reachable on the LAN only.
+        self.assertEqual(
+            sorted(self.objects),
+            [
+                ("ConfigMap", "netinstall-installed"),
+                ("Deployment", "netinstall"),
+                ("Role", "netinstall-install-record"),
+                ("RoleBinding", "netinstall-install-record"),
+                ("ServiceAccount", "netinstall"),
+            ],
+        )
+
+    def test_host_network_and_one_pod_at_a_time(self):
+        deployment = self.objects["Deployment", "netinstall"]["spec"]
+        self.assertTrue(self.pod["hostNetwork"])
+        self.assertEqual(self.pod["dnsPolicy"], "ClusterFirstWithHostNet")
+        self.assertEqual(deployment["replicas"], 1)
+        self.assertEqual(deployment["strategy"], {"type": "Recreate"})
+
+    def test_exactly_the_measured_capabilities(self):
+        context = self.container["securityContext"]
+        self.assertEqual(context["capabilities"]["drop"], ["ALL"])
+        self.assertEqual(
+            set(context["capabilities"]["add"]), {"NET_BIND_SERVICE", "NET_RAW", "NET_ADMIN", "SETUID", "SETGID"}
+        )
+        self.assertFalse(context["allowPrivilegeEscalation"])
+        self.assertTrue(context["readOnlyRootFilesystem"])
+
+    def test_the_admission_policy_accepts_the_pod(self):
+        for key in ("hostPID", "hostIPC"):
+            self.assertFalse(self.pod.get(key, False))
+        for container in self.pod["containers"] + self.pod.get("initContainers", []):
+            context = container.get("securityContext", {})
+            self.assertFalse(context.get("privileged", False))
+            self.assertEqual(context.get("procMount", "Default"), "Default")
+            self.assertLessEqual(set(context.get("capabilities", {}).get("add", [])), ALLOWED_CAPABILITIES)
+        for volume in self.pod["volumes"]:
+            self.assertEqual(len(set(volume) & ALLOWED_VOLUMES), 1, volume)
+            self.assertEqual(set(volume) - ALLOWED_VOLUMES, {"name"}, volume)
+
+    def test_reads_the_release_values(self):
+        self.assertEqual(self.pod["imagePullSecrets"], [{"name": "ghcr-read"}])
+        env = self.env()
+        self.assertEqual(env["PI_FORGE_INTERFACE"], "enp89s0")
+        self.assertEqual(env["PI_FORGE_HTTP_PORT"], "8067")
+        ports = {port["name"]: (port["containerPort"], port["protocol"]) for port in self.container["ports"]}
+        self.assertEqual(ports, {"dhcp": (67, "UDP"), "tftp": (69, "UDP"), "pxe": (4011, "UDP"), "http": (8067, "TCP")})
+        volumes = {volume["name"]: volume for volume in self.pod["volumes"]}
+        self.assertEqual(volumes["cache"], {"name": "cache", "emptyDir": {"sizeLimit": "10Gi"}})
+        self.assertEqual(volumes["devices"]["secret"]["secretName"], "pi-forge-devices")
+
+    def test_starts_without_the_device_secret(self):
+        volumes = {volume["name"]: volume for volume in self.pod["volumes"]}
+        self.assertTrue(volumes["devices"]["secret"]["optional"])
+        # Without the value, there is no volume at all.
+        pod = objects({**RELEASE_VALUES, "devicesSecret": ""})["Deployment", "netinstall"]["spec"]["template"]["spec"]
+        self.assertNotIn("devices", [volume["name"] for volume in pod["volumes"]])
+
+    def test_the_install_record_has_no_data_and_is_kept(self):
+        record = self.objects["ConfigMap", "netinstall-installed"]
+        self.assertNotIn("data", record)
+        self.assertNotIn("binaryData", record)
+        self.assertEqual(record["metadata"]["annotations"]["helm.sh/resource-policy"], "keep")
+        self.assertEqual(self.env()["PI_FORGE_INSTALL_RECORD"], "netinstall-installed")
+
+    def test_the_server_may_change_its_install_record_only(self):
+        role = self.objects["Role", "netinstall-install-record"]
+        self.assertEqual(
+            role["rules"],
+            [{"apiGroups": [""], "resources": ["configmaps"], "resourceNames": ["netinstall-installed"], "verbs": ["get", "update"]}],
+        )
+        binding = self.objects["RoleBinding", "netinstall-install-record"]
+        self.assertEqual(binding["subjects"], [{"kind": "ServiceAccount", "name": "netinstall", "namespace": "pi-forge"}])
+        self.assertEqual(self.pod["serviceAccountName"], "netinstall")
+
+    def test_nobody_gets_the_stub_by_default(self):
+        self.assertEqual(self.env()["PI_FORGE_STUB_MACS"], "")
+        pod = objects({**RELEASE_VALUES, "stub": {"macs": ["dc:a6:32:00:00:01", "dc:a6:32:00:00:02"]}})
+        container = pod["Deployment", "netinstall"]["spec"]["template"]["spec"]["containers"][0]
+        self.assertEqual(self.env(container)["PI_FORGE_STUB_MACS"], "dc:a6:32:00:00:01,dc:a6:32:00:00:02")
+
+    def test_the_image_is_pinned_by_digest_when_given(self):
+        self.assertEqual(self.container["image"], "ghcr.io/nntin/pi-forge-netinstall:0.0.0-dev")
+        digest = "sha256:" + "a" * 64
+        pod = objects({**RELEASE_VALUES, "image": {"digest": digest, "tag": "1.2.3"}})
+        container = pod["Deployment", "netinstall"]["spec"]["template"]["spec"]["containers"][0]
+        self.assertEqual(container["image"], f"ghcr.io/nntin/pi-forge-netinstall@{digest}")
+
+    def test_interface_and_port_are_checked(self):
+        result = render({**RELEASE_VALUES, "interface": ""}, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("interface", result.stderr)
+        result = render({**RELEASE_VALUES, "httpPort": 0}, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("httpPort", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

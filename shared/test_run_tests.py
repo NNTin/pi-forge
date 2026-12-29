@@ -44,6 +44,7 @@ class RunTestsTest(unittest.TestCase):
         for path in (
             "shared/test_a.py", "shared/test_b.py", "os/raspios/tests/test_units.py",
             "os/nixos/tests/test_tools.py", "os/nixos/tests/deep/er/test_x.py", "os/other/test_y.py",
+            "netinstall/server/test_server.py",
             # Not tests of the images, or not tests at all.
             "site/test_build.py", "skills/x/tests/test_z.py", "test_root.py", "os/test_between.py",
             "shared/helper.py", "os/raspios/render-unit.py",
@@ -51,7 +52,7 @@ class RunTestsTest(unittest.TestCase):
             self.write(path)
         self.assertEqual(
             [str(d.relative_to(self.root)) for d in run_tests.test_directories(self.root)],
-            ["os/nixos/tests", "os/nixos/tests/deep/er", "os/other", "os/raspios/tests", "shared"],
+            ["netinstall/server", "os/nixos/tests", "os/nixos/tests/deep/er", "os/other", "os/raspios/tests", "shared"],
         )
 
     def test_passes_when_every_directory_passes(self):
@@ -83,7 +84,7 @@ class RunTestsTest(unittest.TestCase):
     def test_fails_when_there_are_no_tests(self):
         status, output = self.main()
         self.assertEqual(status, 1)
-        self.assertIn("No test_*.py in shared/ or os/*/.", output)
+        self.assertIn("No test_*.py in shared/, os/*/ or netinstall/.", output)
 
 
 class RepositoryTest(unittest.TestCase):
@@ -91,9 +92,9 @@ class RepositoryTest(unittest.TestCase):
         directories = run_tests.test_directories()
         self.assertEqual(
             [str(d.relative_to(ROOT)) for d in directories],
-            ["os/nixos/tests", "os/raspios/tests", "shared"],
+            ["netinstall/chart", "netinstall/server", "os/nixos/tests", "os/raspios/tests", "shared"],
         )
-        tests = [*ROOT.glob("shared/**/test_*.py"), *ROOT.glob("os/**/test_*.py")]
+        tests = [*ROOT.glob("shared/**/test_*.py"), *ROOT.glob("os/**/test_*.py"), *ROOT.glob("netinstall/**/test_*.py")]
         self.assertTrue(tests)
         for test in tests:
             with self.subTest(test=str(test.relative_to(ROOT))):

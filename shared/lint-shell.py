@@ -5,7 +5,7 @@
 
 It checks:
 
-  - every shell script in os/ and shared/: each file that ends in .sh or
+  - every shell script in os/, shared/ and netinstall/: each file that ends in .sh or
     starts with a sh or bash shebang, with `shellcheck -x`;
   - the `run:` script of every step of the workflows and composite actions
     (.github/workflows/, .github/actions/, os/*/actions/), as bash.
@@ -29,9 +29,9 @@ SHEBANG = re.compile(rb"#!\s*(/usr/bin/env\s+)?(\S*/)?(ba)?sh(\s|$)")
 
 
 def shell_scripts(root=ROOT):
-    """The shell scripts in os/ and shared/, relative to the root."""
+    """The shell scripts in os/, shared/ and netinstall/, relative to the root."""
     scripts = []
-    for top in ("os", "shared"):
+    for top in ("os", "shared", "netinstall"):
         for path in sorted((root / top).rglob("*")):
             if not path.is_file():
                 continue

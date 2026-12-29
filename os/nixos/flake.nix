@@ -95,6 +95,14 @@
         ) names
       );
 
+      # The stub installer of the network install spike (pi-forge#54), from
+      # the kernel and firmware of the rpi4 images. CI builds it on ARM and
+      # puts it into the server image (netinstall/).
+      packages.aarch64-linux.netinstall-stub = import ./netinstall/stub.nix {
+        inherit lib;
+        inherit (self.nixosConfigurations.rpi4-base) pkgs config;
+      };
+
       checks.x86_64-linux =
         let
           pkgs = import nixos-raspberrypi.inputs.nixpkgs { system = "x86_64-linux"; };

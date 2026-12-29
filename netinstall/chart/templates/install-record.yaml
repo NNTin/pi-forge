@@ -1,0 +1,11 @@
+# The tokens of the installed devices (pi-forge#30). The chart ships it
+# without data, so an upgrade never changes what the server recorded, and
+# Helm keeps it on uninstall: without it every device would be installed again.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "netinstall.record" . }}
+  labels:
+    {{- include "netinstall.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep

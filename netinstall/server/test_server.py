@@ -1,0 +1,187 @@
+"""netinstall/server/pi_forge_netinstall.py: the spike's network install server."""
+from contextlib import redirect_stdout
+import io
+import ipaddress
+import json
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+
+import pi_forge_netinstall as server
+
+NETWORK = ipaddress.IPv4Interface("192.168.1.23/24")
+
+
+def settings(root, **changes):
+    values = {
+        "interface": "enp89s0",
+        "http_port": 8067,
+        "stub_macs": (),
+        "stub_dir": root / "stub",
+        "tftp_root": root / "tftp",
+        "run_dir": root / "run",
+        "devices": root / "devices",
+    }
+    values.update(changes)
+    return server.Settings(**values)
+
+
+class SettingsTest(unittest.TestCase):
+    def test_reads_the_environment_of_the_chart(self):
+        got = server.Settings.from_env(
+            {
+                "PI_FORGE_INTERFACE": "enp89s0",
+                "PI_FORGE_HTTP_PORT": "8067",
+                "PI_FORGE_STUB_MACS": "DC:A6:32:00:00:01, dc-a6-32-00-00-02 dc:a6:32:00:00:01",
+                "PI_FORGE_TFTP_ROOT": "/srv/tftp",
+            }
+        )
+        self.assertEqual(got.interface, "enp89s0")
+        self.assertEqual(got.http_port, 8067)
+        self.assertEqual(got.stub_macs, ("dc:a6:32:00:00:01", "dc:a6:32:00:00:02"))
+        self.assertEqual(got.tftp_root, Path("/srv/tftp"))
+
+    def test_nobody_gets_the_stub_by_default(self):
+        self.assertEqual(server.Settings.from_env({"PI_FORGE_INTERFACE": "eth0"}).stub_macs, ())
+
+    def test_invalid_values_fail(self):
+        for env in (
+            {},
+            {"PI_FORGE_INTERFACE": "eth0; reboot"},
+            {"PI_FORGE_INTERFACE": "eth0", "PI_FORGE_HTTP_PORT": "http"},
+            {"PI_FORGE_INTERFACE": "eth0", "PI_FORGE_HTTP_PORT": "70000"},
+            {"PI_FORGE_INTERFACE": "eth0", "PI_FORGE_STUB_MACS": "dc:a6:32:00:00"},
+            {"PI_FORGE_INTERFACE": "eth0", "PI_FORGE_STUB_MACS": "dc:a6:32:00:00:01\ndhcp-range=x"},
+        ):
+            with self.subTest(env=env), self.assertRaises(ValueError):
+                server.Settings.from_env(env)
+
+
+class DnsmasqConfigTest(unittest.TestCase):
+    def config(self, **changes):
+        return server.dnsmasq_config(settings(Path("/x"), **changes), NETWORK).splitlines()
+
+    def test_proxy_dhcp_and_tftp_on_the_interface_only(self):
+        lines = self.config()
+        for line in (
+            "port=0",
+            "interface=enp89s0",
+            "bind-interfaces",
+            "dhcp-range=192.168.1.0,proxy",
+            'pxe-service=tag:pi-forge-stub,0,"Raspberry Pi Boot"',
+            "enable-tftp",
+            "tftp-root=/x/tftp",
+            "pid-file=",
+        ):
+            self.assertIn(line, lines)
+        # It never hands out addresses of its own.
+        self.assertEqual([line for line in lines if line.startswith("dhcp-range=")], ["dhcp-range=192.168.1.0,proxy"])
+
+    def test_only_the_listed_devices_get_the_boot_server(self):
+        self.assertFalse([line for line in self.config() if line.startswith("dhcp-host=")])
+        lines = self.config(stub_macs=("dc:a6:32:00:00:01", "dc:a6:32:00:00:02"))
+        self.assertIn("dhcp-host=dc:a6:32:00:00:01,set:pi-forge-stub", lines)
+        self.assertIn("dhcp-host=dc:a6:32:00:00:02,set:pi-forge-stub", lines)
+        # Every pxe-service needs the tag, so untagged devices get nothing.
+        self.assertTrue(all("tag:pi-forge-stub" in line for line in lines if line.startswith("pxe-service=")))
+
+
+class TftpRootTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def test_copies_the_stub_and_names_this_server(self):
+        stub = self.root / "stub"
+        (stub / "overlays").mkdir(parents=True)
+        (stub / "start4.elf").write_bytes(b"elf")
+        (stub / "overlays" / "x.dtbo").write_bytes(b"dtbo")
+        (stub / "cmdline.txt").write_text("console=tty1 pi_forge.server=old:1\n", encoding="utf-8")
+        tftp = self.root / "tftp"
+        tftp.mkdir()
+        (tftp / "stale").write_text("left from an earlier start", encoding="utf-8")
+        server.prepare_tftp_root(settings(self.root), "192.168.1.23")
+        self.assertEqual(
+            sorted(str(path.relative_to(tftp)) for path in tftp.rglob("*")),
+            ["cmdline.txt", "overlays", "overlays/x.dtbo", "start4.elf"],
+        )
+        self.assertEqual((tftp / "cmdline.txt").read_text(), "console=tty1 pi_forge.server=192.168.1.23:8067\n")
+        self.assertEqual((tftp / "start4.elf").stat().st_mode & 0o777, 0o644)
+
+    def test_without_a_stub_it_still_starts(self):
+        with redirect_stdout(io.StringIO()) as out:
+            server.prepare_tftp_root(settings(self.root), "10.0.0.2")
+        self.assertIn('"event": "stub-missing"', out.getvalue())
+        self.assertEqual((self.root / "tftp" / "cmdline.txt").read_text(), "pi_forge.server=10.0.0.2:8067\n")
+
+
+class StubReportTest(unittest.TestCase):
+    def test_reads_serial_and_mac(self):
+        self.assertEqual(
+            server.stub_report("serial=10000000ABCDEF01&mac=DC:A6:32:00:00:01", "192.168.1.50"),
+            {"serial": "10000000abcdef01", "mac": "dc:a6:32:00:00:01", "client": "192.168.1.50"},
+        )
+
+    def test_invalid_reports_are_refused(self):
+        for query in ("", "serial=abcdef01", "mac=dc:a6:32:00:00:01", "serial=xyz&mac=dc:a6:32:00:00:01"):
+            with self.subTest(query=query):
+                self.assertIsNone(server.stub_report(query, "192.168.1.50"))
+
+
+class HttpTest(unittest.TestCase):
+    def setUp(self):
+        self.healthy = True
+        handler = type("TestHandler", (server.Handler,), {"healthy": staticmethod(lambda: self.healthy)})
+        self.httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.addCleanup(self.httpd.server_close)
+        thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(self.httpd.shutdown)
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def get(self, path):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            try:
+                with urllib.request.urlopen(self.base + path, timeout=5) as response:
+                    status = response.status
+            except urllib.error.HTTPError as error:
+                status = error.code
+        return status, [json.loads(line) for line in out.getvalue().splitlines()]
+
+    def test_health_follows_dnsmasq(self):
+        self.assertEqual(self.get("/healthz"), (200, []))
+        self.healthy = False
+        self.assertEqual(self.get("/healthz")[0], 503)
+
+    def test_stub_up_is_logged(self):
+        status, lines = self.get("/stub-up?serial=10000000abcdef01&mac=dc:a6:32:00:00:01")
+        self.assertEqual(status, 204)
+        report = [line for line in lines if line["event"] == "stub-up"]
+        self.assertEqual(len(report), 1)
+        self.assertEqual(report[0]["serial"], "10000000abcdef01")
+        self.assertEqual(report[0]["mac"], "dc:a6:32:00:00:01")
+        self.assertEqual(report[0]["client"], "127.0.0.1")
+
+    def test_invalid_and_unknown_requests(self):
+        status, lines = self.get("/stub-up?serial=nope")
+        self.assertEqual(status, 400)
+        self.assertEqual(lines[0]["event"], "stub-up-invalid")
+        self.assertEqual(self.get("/devices")[0], 404)
+
+
+class InterfaceTest(unittest.TestCase):
+    def test_reads_the_address_and_prefix(self):
+        self.assertEqual(server.interface_network("lo"), ipaddress.IPv4Interface("127.0.0.1/8"))
+
+    def test_an_interface_without_ipv4_fails(self):
+        with self.assertRaises(RuntimeError):
+            server.interface_network("pi-forge-none")
+
+
+if __name__ == "__main__":
+    unittest.main()
