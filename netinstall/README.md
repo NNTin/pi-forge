@@ -14,8 +14,8 @@ installer and server.
 | --- | --- |
 | `server/` | The container image: Alpine with dnsmasq 2.91 and `pi_forge_netinstall.py` |
 | `chart/` | The Helm chart `pi-forge-netinstall`, which [NNTin/lair.nntin.xyz](https://github.com/NNTin/lair.nntin.xyz) deploys |
-| `../os/nixos/netinstall/` | The stub installer: `nix build .#packages.aarch64-linux.netinstall-stub` in `os/nixos` |
-| `../.github/workflows/netinstall.yml` | Builds and tests all three; publishes them from `v*` tags and the nightly only |
+| `../os/nixos/netinstall/` | The stub installer and the installer ([#55](https://github.com/NNTin/pi-forge/issues/55)): `nix build .#packages.aarch64-linux.netinstall-stub` or `.#packages.aarch64-linux.netinstall-installer` in `os/nixos` |
+| `../.github/workflows/netinstall.yml` | Builds and tests all of them; publishes the image and the chart from `v*` tags and the nightly only |
 
 ## The server
 
@@ -78,6 +78,95 @@ Built from the rpi4 image configuration of the flake, so it has the images' vend
 address with `udhcpc`, sends `/stub-up` with the serial number from the device tree, the MAC of `eth0` and its uptime,
 and then does what `pi_forge.after` on its command line says: `poweroff` or `reboot`. It restarts on a kernel panic
 (`panic=10`).
+
+## The installer
+
+The installer ([#55](https://github.com/NNTin/pi-forge/issues/55)) writes a pi-forge release image and its cloud-init
+files to a Pi 4's SD card or USB drive. It has the stub's boot files (`boot-files.nix`) with its own initramfs
+(`installer-initrd.nix`): `installer-init.sh` as `/init`, static busybox, the static Go program `pi-forge-install`
+(`pi-forge-install/`, standard library only) and the kernel modules the kernel doesn't have built in (`mmc_block`,
+`nls_cp437`, `nls_iso8859-1` for the rpi4 kernel). It is no release asset: the server image ships the stub until the
+server serves installs ([#57](https://github.com/NNTin/pi-forge/issues/57)), which then ships the installer instead.
+
+It holds no secrets and no device identity. It gets the device's settings from the pod over the LAN at install time,
+keeps them in RAM only, and prints none of their values: the cloud-init files hold the password hash and the Wi-Fi
+passphrase.
+
+What it does:
+
+1. **Address.** `/init` loads the modules, waits for `eth0` and gets an address with `udhcpc`, as the stub does.
+2. **Settings.** It asks the pod for this device's install, by the MAC of `eth0`: the device key of #54.
+3. **Disk.** It waits until the disks have stayed the same for 5 s (30 s at most) and takes the one disk of the kind the
+   settings name: `sd` is an `mmcblk` disk whose card type is `SD`, `usb` is an `sd*` disk on a USB bus. A disk of size
+   0, such as an empty card reader, doesn't count. It refuses, and writes nothing, when there is no such disk, more than
+   one, a read-only one, or one smaller than `extract_size`.
+4. **Image.** It downloads the image from the pod and writes it to the disk while `xzcat` decompresses it. The image must
+   be exactly `extract_size` bytes. It then drops the disk's cache, reads the bytes back from the disk and checks them
+   against `extract_sha256`.
+5. **cloud-init.** It checks that the first MBR partition is FAT, re-reads the partition table, mounts that partition
+   and writes the settings' files to it: `user-data`, `network-config` and `meta-data`, as many as the settings hold. The
+   image's own files stay unless the settings replace them.
+6. **Done.** It reports the token to the pod as done, then reboots. The pod no longer answers the device, so it boots its
+   new disk.
+
+**Failures.** The installer reports every failure to the pod with its reason, then stays up and repeats the reason on
+the console (serial and HDMI) every minute. It never reboots after a failure, so a broken install can't loop. If the pod
+can't record "done", the installer treats that as a failure too: rebooting would install the device again.
+
+### The pod's HTTP interface
+
+The installer talks only to the server on its kernel command line (`pi_forge.server=ADDRESS:PORT`) and fetches nothing
+from anywhere else. The server ([#57](https://github.com/NNTin/pi-forge/issues/57)) serves:
+
+- `GET /install?mac=dc:a6:32:04:aa:0e&serial=10000000ad0e968c`: the device's install, as JSON. `serial` is for the log;
+  the MAC is the key. A device without a pending install gets `404` and a line of text, which becomes the reason. A `5xx`
+  answer is tried again, 5 times, 3 s apart.
+
+  ```json
+  {
+    "token": "2026-12-29.1",
+    "image": {
+      "url": "/images/pi-forge-nixos-ao-rpi4.img.xz",
+      "extract_sha256": "<64 lower-case hex digits, from the Imager manifest>",
+      "extract_size": 4294967296
+    },
+    "disk": "usb",
+    "cloud_init": {
+      "user-data": "#cloud-config\n...",
+      "network-config": "network:\n  version: 2\n..."
+    }
+  }
+  ```
+
+  - `token`: 1 to 128 printable ASCII characters without spaces.
+  - `image.url`: an `http` URL on the server itself, or a path on it. The image is `.img.xz`.
+  - `disk`: `sd` or `usb`.
+  - `cloud_init`: file name to contents, rendered by [#56](https://github.com/NNTin/pi-forge/issues/56). Only
+    `user-data`, `network-config` and `meta-data`, each at most 1 MiB.
+  - Unknown fields are refused: the installer and the server ship in one image.
+- `POST /install/done` with `{"mac": "...", "serial": "...", "token": "..."}`: the install is on the disk. Any `2xx`
+  answer counts.
+- `POST /install/failed` with `{"mac": "...", "serial": "...", "token": "...", "reason": "..."}`: the install failed.
+  `token` is empty when the installer failed before it had settings. The reason is one readable line, such as
+  `refused: there are 2 USB drives (sda, sdb); leave only the target USB drive connected`.
+
+Both reports are JSON (`Content-Type: application/json`) and are tried again like `GET /install`.
+
+### Tests
+
+- `pi-forge-install`'s unit tests run in its Nix build: the settings' checks, the pod client against a fake pod, the disk
+  scan on a fake `/sys/block`, the refusals, the write and read-back check, the stall watchdog and `run`'s failure
+  reports.
+- `checks.x86_64-linux.netinstall-installer-vm`, in NixOS / Check: the installer's initramfs, built for QEMU's x86_64
+  kernel, boots in VMs with blank virtual disks (an SD card on SDHCI, USB drives on xHCI) against a fake pod with a 24 MiB
+  test image. It installs onto the SD card and onto a USB drive and checks the bytes, the cloud-init files and that the
+  other disk stayed blank. It also covers a missing disk, two USB drives, a disk smaller than `extract_size`, bytes that
+  don't match `extract_sha256` and a device without an install: each is reported, and the installer stays up.
+- `netinstall.yml` builds the Pi 4 installer on ARM, unit tests included.
+
+**Not tested on a Pi.** The installer has run in VMs only. On the spare Pi 4, a read-only look at `/sys/block` under
+Raspberry Pi OS showed the SD card as the disk scan expects it (`mmcblk0`, card type `SD`, under
+`emmc2bus/fe340000.mmc`). An install on the Pi is the end-to-end test of [#58](https://github.com/NNTin/pi-forge/issues/58).
 
 ## Measured on the spare Pi 4
 
