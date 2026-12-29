@@ -3,7 +3,8 @@
 # initramfs. It gets an address over DHCP, tells the server it is up, with
 # its serial number and MAC, and powers the Pi off. It writes nothing to any
 # disk. The server is named on the kernel command line, which the pod writes:
-# pi_forge.server=ADDRESS:PORT.
+# pi_forge.server=ADDRESS:PORT, and so is what it does at the end:
+# pi_forge.after=poweroff (the default) or reboot.
 #
 # udhcpc runs this same file as its script, with the event as $1.
 # stub.nix sets PATH to busybox. The kernel has the network driver built in.
@@ -36,10 +37,16 @@ dhcp_event() {
 	exit 0
 }
 
+after=poweroff
+
 stop() {
-	say "$1; powering off"
+	say "$1; $after"
 	sync
-	poweroff -f
+	if [ "$after" = reboot ]; then
+		reboot -f
+	else
+		poweroff -f
+	fi
 	while :; do sleep 60; done
 }
 
@@ -53,6 +60,17 @@ mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
 say "started, kernel $(uname -r)"
 
+# First, so that every failure below ends as pi_forge.after says.
+server=""
+read -r cmdline </proc/cmdline
+for word in $cmdline; do
+	case "$word" in
+	pi_forge.server=*) server=${word#pi_forge.server=} ;;
+	pi_forge.after=reboot) after=reboot ;;
+	esac
+done
+[ -n "$server" ] || stop "no pi_forge.server= on the kernel command line"
+
 i=0
 while [ ! -e "/sys/class/net/$IFACE" ]; do
 	i=$((i + 1))
@@ -61,15 +79,6 @@ while [ ! -e "/sys/class/net/$IFACE" ]; do
 done
 ip link set lo up
 ip link set "$IFACE" up
-
-server=""
-read -r cmdline </proc/cmdline
-for word in $cmdline; do
-	case "$word" in
-	pi_forge.server=*) server=${word#pi_forge.server=} ;;
-	esac
-done
-[ -n "$server" ] || stop "no pi_forge.server= on the kernel command line"
 
 serial=""
 if [ -r /proc/device-tree/serial-number ]; then
@@ -84,7 +93,8 @@ say "serial ${serial:-unknown}, MAC $mac, server $server"
 udhcpc -i "$IFACE" -s /init -f -q -n -t 10 -T 3 || stop "no DHCP lease"
 
 i=0
-until wget -q -O /dev/null -T 10 "http://$server/stub-up?serial=$serial&mac=$mac"; do
+read -r uptime _ </proc/uptime
+until wget -q -O /dev/null -T 10 "http://$server/stub-up?serial=$serial&mac=$mac&uptime=$uptime"; do
 	i=$((i + 1))
 	[ "$i" -ge 5 ] && stop "the server did not take the stub-up report"
 	sleep 2

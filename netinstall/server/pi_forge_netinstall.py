@@ -16,6 +16,9 @@ The HTTP endpoint has two paths:
     GET /stub-up?serial=...&mac=...    the stub installer reports that it
                                        booted; logged as one JSON line, 204
 
+A device gets the stub once per pod start: after its stub-up the server stops
+answering its MAC, so the next boot falls back to the device's own disk.
+
 Settings come from the environment (the Helm chart sets them):
 
     PI_FORGE_INTERFACE   the LAN interface, such as enp89s0 (required)
@@ -23,6 +26,8 @@ Settings come from the environment (the Helm chart sets them):
     PI_FORGE_STUB_MACS   the MACs that get the stub, separated by commas or
                          spaces; every other device gets no answer and boots
                          from its local disk. Empty: nobody gets an answer.
+    PI_FORGE_STUB_AFTER  what the stub does once it reported: poweroff (the
+                         default) or reboot
     PI_FORGE_STUB_DIR    the built stub installer (in the image)
     PI_FORGE_TFTP_ROOT   the directory dnsmasq serves (an emptyDir)
     PI_FORGE_RUN_DIR     the dnsmasq configuration and the health file
@@ -38,6 +43,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import shutil
 import signal
@@ -56,6 +62,10 @@ MAC = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
 # The Pi 4's serial number: 16 hex digits in the device tree, 8 in the
 # bootloader's TFTP prefix. Accept 8 to 16.
 SERIAL = re.compile(r"^[0-9a-f]{8,16}$")
+UPTIME = re.compile(r"^[0-9]{1,7}(\.[0-9]{1,3})?$")
+STUB_AFTER = ("poweroff", "reboot")
+# dnsmasq drops to this user; the server follows, so that it may signal it.
+DNSMASQ_USER = "dnsmasq"
 INTERFACE = re.compile(r"^[A-Za-z0-9_.:-]{1,15}$")
 # The menu entry the Pi 4 bootloader looks for; CSA 0 is what it sends.
 PXE_SERVICE = '0,"Raspberry Pi Boot"'
@@ -72,6 +82,7 @@ class Settings:
     interface: str
     http_port: int
     stub_macs: tuple
+    stub_after: str
     stub_dir: Path
     tftp_root: Path
     run_dir: Path
@@ -85,10 +96,14 @@ class Settings:
         port_text = env.get("PI_FORGE_HTTP_PORT", "8067")
         if not port_text.isdigit() or not 1 <= int(port_text) <= 65535:
             raise ValueError(f"PI_FORGE_HTTP_PORT must be a TCP port, not {port_text!r}")
+        stub_after = env.get("PI_FORGE_STUB_AFTER", "poweroff")
+        if stub_after not in STUB_AFTER:
+            raise ValueError(f"PI_FORGE_STUB_AFTER must be poweroff or reboot, not {stub_after!r}")
         return cls(
             interface=interface,
             http_port=int(port_text),
             stub_macs=parse_macs(env.get("PI_FORGE_STUB_MACS", "")),
+            stub_after=stub_after,
             stub_dir=Path(env.get("PI_FORGE_STUB_DIR", "/usr/share/pi-forge-netinstall/stub")),
             tftp_root=Path(env.get("PI_FORGE_TFTP_ROOT", "/srv/tftp")),
             run_dir=Path(env.get("PI_FORGE_RUN_DIR", "/run/pi-forge")),
@@ -150,11 +165,10 @@ def dnsmasq_config(settings, network):
         # Proxy mode leases nothing, but dnsmasq opens the file anyway, and
         # the root file system is read-only.
         f"dhcp-leasefile={settings.run_dir}/dnsmasq.leases",
-    ]
-    # Only the listed devices get the boot server. Everyone else, PCs with
-    # network boot included, gets no answer from this pod.
-    lines += [f"dhcp-host={mac},set:{STUB_TAG}" for mac in settings.stub_macs]
-    lines += [
+        # Only the devices in this file get the boot server. Everyone else,
+        # PCs with network boot included, gets no answer from this pod. The
+        # server rewrites it and dnsmasq rereads it on SIGHUP.
+        f"dhcp-hostsfile={hosts_file(settings)}",
         f"pxe-service=tag:{STUB_TAG},{PXE_SERVICE}",
         "enable-tftp",
         # The Pi 4 asks for <serial>/start4.elf first and falls back to the
@@ -164,10 +178,43 @@ def dnsmasq_config(settings, network):
     return "\n".join(lines) + "\n"
 
 
-def stub_cmdline(address, port, base=""):
-    """The stub's kernel command line: its base line and this server."""
-    words = [word for word in base.split() if not word.startswith("pi_forge.server=")]
-    return " ".join([*words, f"pi_forge.server={address}:{port}"]) + "\n"
+def hosts_file(settings):
+    return settings.run_dir / "stub-hosts"
+
+
+def hosts_lines(macs):
+    """The dhcp-hostsfile entries of the devices that get the stub."""
+    return "".join(f"{mac},set:{STUB_TAG}\n" for mac in macs)
+
+
+class Pending:
+    """The devices that still get the stub, and the dnsmasq file that lists them."""
+
+    def __init__(self, path, macs, reload=lambda: None):
+        self.path, self.macs, self.reload = path, list(macs), reload
+        self.lock = threading.Lock()
+
+    def write(self):
+        self.path.write_text(hosts_lines(self.macs), encoding="utf-8")
+
+    def done(self, mac):
+        """Stop answering a device; whether it was pending."""
+        with self.lock:
+            if mac not in self.macs:
+                return False
+            self.macs.remove(mac)
+            self.write()
+            try:
+                self.reload()
+            except OSError as error:
+                log("reload-failed", error=str(error))
+            return True
+
+
+def stub_cmdline(address, port, base="", after="poweroff"):
+    """The stub's kernel command line: its base line, this server and what it does at the end."""
+    words = [word for word in base.split() if not word.startswith(("pi_forge.server=", "pi_forge.after="))]
+    return " ".join([*words, f"pi_forge.server={address}:{port}", f"pi_forge.after={after}"]) + "\n"
 
 
 def prepare_tftp_root(settings, address):
@@ -188,7 +235,9 @@ def prepare_tftp_root(settings, address):
             base = base_file.read_text(encoding="utf-8")
     else:
         log("stub-missing", stub_dir=str(settings.stub_dir))
-    (root / "cmdline.txt").write_text(stub_cmdline(address, settings.http_port, base), encoding="utf-8")
+    (root / "cmdline.txt").write_text(
+        stub_cmdline(address, settings.http_port, base, settings.stub_after), encoding="utf-8"
+    )
     # dnsmasq serves files as the user nobody.
     for path in [root, *root.rglob("*")]:
         path.chmod(0o755 if path.is_dir() else 0o644)
@@ -199,15 +248,21 @@ def stub_report(query, client):
     values = parse_qs(query, keep_blank_values=True)
     serial = values.get("serial", [""])[0].strip().lower()
     mac = values.get("mac", [""])[0].strip().lower()
-    if not SERIAL.match(serial) or not MAC.match(mac):
+    uptime = values.get("uptime", [""])[0].strip()
+    if not SERIAL.match(serial) or not MAC.match(mac) or (uptime and not UPTIME.match(uptime)):
         return None
-    return {"serial": serial, "mac": mac, "client": client}
+    report = {"serial": serial, "mac": mac, "client": client}
+    if uptime:
+        # Seconds since the stub's kernel started.
+        report["uptime"] = float(uptime)
+    return report
 
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "pi-forge-netinstall"
     sys_version = ""
     healthy = staticmethod(lambda: True)
+    pending = Pending(Path(os.devnull), ())
 
     def do_GET(self):
         url = urlsplit(self.path)
@@ -223,6 +278,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(HTTPStatus.BAD_REQUEST, b"serial and mac are required\n")
             else:
                 log("stub-up", **report)
+                if self.pending.done(report["mac"]):
+                    log("stub-done", mac=report["mac"], answering=list(self.pending.macs))
                 self.reply(HTTPStatus.NO_CONTENT, b"")
         else:
             self.reply(HTTPStatus.NOT_FOUND, b"not found\n")
@@ -246,6 +303,18 @@ class Handler(BaseHTTPRequestHandler):
             log("http", client=self.client_address[0], request=format % args)
 
 
+def drop_privileges(user=DNSMASQ_USER):
+    """Become dnsmasq's user once dnsmasq has started: the server needs no
+    capability of its own, and may then signal dnsmasq. CAP_KILL, which a
+    root server would need for that, is not among the pod's capabilities."""
+    if os.getuid() != 0:
+        return
+    entry = pwd.getpwnam(user)
+    os.setgroups([])
+    os.setgid(entry.pw_gid)
+    os.setuid(entry.pw_uid)
+
+
 def serve(env=os.environ):
     settings = Settings.from_env(env)
     network = interface_network(settings.interface)
@@ -257,10 +326,16 @@ def serve(env=os.environ):
         network=str(network.network),
         http_port=settings.http_port,
         stub_macs=list(settings.stub_macs),
+        stub_after=settings.stub_after,
         devices_secret=has_devices(settings.devices),
     )
     prepare_tftp_root(settings, address)
     settings.run_dir.mkdir(parents=True, exist_ok=True)
+    pending = Pending(hosts_file(settings), settings.stub_macs)
+    pending.write()
+    # The server rewrites it after dropping to dnsmasq's user, which cannot
+    # be its owner without CHOWN.
+    pending.path.chmod(0o666)
     config = settings.run_dir / "dnsmasq.conf"
     config.write_text(dnsmasq_config(settings, network), encoding="utf-8")
     sys.stdout.write(config.read_text(encoding="utf-8"))
@@ -268,8 +343,11 @@ def serve(env=os.environ):
 
     dnsmasq = subprocess.Popen(["dnsmasq", f"--conf-file={config}"])
     Handler.healthy = staticmethod(lambda: dnsmasq.poll() is None)
+    pending.reload = lambda: dnsmasq.send_signal(signal.SIGHUP)
+    Handler.pending = pending
     httpd = ThreadingHTTPServer((address, settings.http_port), Handler)
     (settings.run_dir / "http-address").write_text(f"{address}:{settings.http_port}\n", encoding="utf-8")
+    drop_privileges()
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     log("listening", http=f"{address}:{settings.http_port}")
 

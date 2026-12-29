@@ -136,9 +136,11 @@ class ChartTest(unittest.TestCase):
 
     def test_nobody_gets_the_stub_by_default(self):
         self.assertEqual(self.env()["PI_FORGE_STUB_MACS"], "")
-        pod = objects({**RELEASE_VALUES, "stub": {"macs": ["dc:a6:32:00:00:01", "dc:a6:32:00:00:02"]}})
+        self.assertEqual(self.env()["PI_FORGE_STUB_AFTER"], "poweroff")
+        pod = objects({**RELEASE_VALUES, "stub": {"macs": ["dc:a6:32:00:00:01", "dc:a6:32:00:00:02"], "after": "reboot"}})
         container = pod["Deployment", "netinstall"]["spec"]["template"]["spec"]["containers"][0]
         self.assertEqual(self.env(container)["PI_FORGE_STUB_MACS"], "dc:a6:32:00:00:01,dc:a6:32:00:00:02")
+        self.assertEqual(self.env(container)["PI_FORGE_STUB_AFTER"], "reboot")
 
     def test_the_image_is_pinned_by_digest_when_given(self):
         self.assertEqual(self.container["image"], "ghcr.io/nntin/pi-forge-netinstall:0.0.0-dev")

@@ -31,6 +31,10 @@ cache:
 # from its local disk. Empty: nobody gets an answer.
 stub:
   macs: []
+  # What the stub does once it reported: poweroff, or reboot, which lets an
+  # agent test a device it cannot power on again. Each device gets the stub
+  # once per pod start, so after the reboot it boots from its own disk.
+  after: poweroff
 
 resources:
   requests:
