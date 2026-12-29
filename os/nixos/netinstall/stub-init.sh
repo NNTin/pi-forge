@@ -6,10 +6,8 @@
 # pi_forge.server=ADDRESS:PORT.
 #
 # udhcpc runs this same file as its script, with the event as $1.
-# stub.nix replaces the two placeholders: PATH (busybox and kmod) and the
-# kernel modules of the network interface.
+# stub.nix sets PATH to busybox. The kernel has the network driver built in.
 export PATH=@path@
-MODULES=@modules@
 IFACE=eth0
 
 say() {
@@ -54,10 +52,6 @@ mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
 say "started, kernel $(uname -r)"
-
-for module in genet mdio-bcm-unimac broadcom; do
-	modprobe -d "$MODULES" "$module" 2>/dev/null || true
-done
 
 i=0
 while [ ! -e "/sys/class/net/$IFACE" ]; do

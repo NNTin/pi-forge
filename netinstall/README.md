@@ -63,8 +63,8 @@ HelmRelease first, use the release name `netinstall` and the namespace `pi-forge
 ## The stub installer
 
 Built from the rpi4 image configuration of the flake, so it has the images' vendor kernel and firmware:
-`start4.elf`, `fixup4.dat`, the `bcm2711-*.dtb` device trees, `config.txt`, `kernel8.img`, `initrd.img` and
-`cmdline.txt`. The initramfs runs `stub-init.sh`: it loads the Ethernet driver, gets an address with `udhcpc`, sends
+`start4.elf`, `fixup4.dat`, the `bcm2711-*.dtb` device trees, `config.txt`, `kernel8.img` (gzip), `initrd.img` and
+`cmdline.txt`. The initramfs runs `stub-init.sh`: it waits for `eth0` (its driver is built into the kernel), gets an address with `udhcpc`, sends
 `/stub-up` with the serial number from the device tree and the MAC of `eth0`, and powers off.
 
 ## Publishing

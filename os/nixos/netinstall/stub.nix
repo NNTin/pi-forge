@@ -17,29 +17,18 @@ let
   firmware = config.boot.loader.raspberry-pi.firmwarePackage;
   busybox = pkgs.busybox;
 
-  # The Pi 4's Ethernet (GENET), its MDIO bus and its PHY. Those built into
-  # the kernel are not missing.
-  modules = pkgs.makeModulesClosure {
-    kernel = config.system.modulesTree;
-    firmware = config.hardware.firmware;
-    rootModules = [
-      "genet"
-      "mdio-bcm-unimac"
-      "broadcom"
-    ];
-    allowMissing = true;
-  };
+  # The kernel has the Pi 4's Ethernet (GENET), its MDIO bus and its PHY
+  # built in, so the initramfs needs no modules; the build checks it.
+  builtinModules = [
+    "genet"
+    "mdio-bcm-unimac"
+    "broadcom"
+  ];
 
   init = pkgs.replaceVarsWith {
     src = ./stub-init.sh;
     isExecutable = true;
-    replacements = {
-      path = lib.makeBinPath [
-        busybox
-        pkgs.kmod
-      ];
-      inherit modules;
-    };
+    replacements.path = lib.makeBinPath [ busybox ];
   };
 
   initrd = pkgs.makeInitrd {
@@ -73,7 +62,13 @@ pkgs.runCommand "pi-forge-netinstall-stub" { } ''
   cp $fw/start4.elf $fw/fixup4.dat $out/
   # The firmware picks the device tree of the board it runs on.
   cp $fw/bcm2711-*.dtb $out/
-  cp ${kernel}/${config.system.boot.loader.kernelFile} $out/kernel8.img
+  for module in ${lib.escapeShellArgs builtinModules}; do
+    grep -q "/$module\.ko$" ${config.system.modulesTree}/lib/modules/*/modules.builtin ||
+      { echo "the kernel has no built-in $module" >&2; exit 1; }
+  done
+  # The firmware loads a gzip-compressed kernel, as Raspberry Pi OS ships it:
+  # less to send over TFTP.
+  gzip -9 -n -c ${kernel}/${config.system.boot.loader.kernelFile} >$out/kernel8.img
   cp ${initrd}/initrd $out/initrd.img
   cp ${configTxt} $out/config.txt
   # The server appends pi_forge.server=ADDRESS:PORT.
