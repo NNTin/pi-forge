@@ -4,6 +4,7 @@
 {
   lib,
   buildGoModule,
+  nukeReferences,
   xz,
 }:
 buildGoModule {
@@ -24,7 +25,12 @@ buildGoModule {
   ];
   # The tests decompress a real xz image too.
   nativeCheckInputs = [ xz ];
-  # Static: nothing of the store goes into the initramfs with it.
+  # nixpkgs' Go embeds the store paths of tzdata, mailcap and iana-etc as
+  # defaults; the installer reads no time zone, MIME type or service name.
+  # Without them the static binary refers to nothing else in the store, so
+  # nothing else goes into the initramfs with it.
+  nativeBuildInputs = [ nukeReferences ];
+  postFixup = "nuke-refs $out/bin/pi-forge-install";
   allowedReferences = [ ];
   meta = {
     description = "The pi-forge network installer: writes a release image and its cloud-init files";
