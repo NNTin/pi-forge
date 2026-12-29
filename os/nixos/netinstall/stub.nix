@@ -15,8 +15,12 @@
 let
   kernel = config.boot.kernelPackages.kernel;
   firmware = config.boot.loader.raspberry-pi.firmwarePackage;
-  # Static, so the initramfs holds busybox alone and no C library.
-  busybox = pkgs.busybox.override { enableStatic = true; };
+  # Static with musl, so the initramfs holds busybox alone: a static glibc
+  # busybox still refers to glibc, which then lands in the initramfs.
+  busybox = pkgs.busybox.override {
+    enableStatic = true;
+    useMusl = true;
+  };
 
   # The kernel has the Pi 4's Ethernet (GENET), its MDIO bus and its PHY
   # built in, so the initramfs needs no modules; the build checks it.
@@ -71,6 +75,12 @@ pkgs.runCommand "pi-forge-netinstall-stub" { } ''
   # less to send over TFTP.
   gzip -9 -n -c ${kernel}/${config.system.boot.loader.kernelFile} >$out/kernel8.img
   cp ${initrd}/initrd $out/initrd.img
+  # Every byte goes over TFTP: keep the initramfs small.
+  size=$(stat -c %s $out/initrd.img)
+  if [ "$size" -gt 5000000 ]; then
+    echo "initrd.img is $size bytes; something pulled a large closure into it" >&2
+    exit 1
+  fi
   cp ${configTxt} $out/config.txt
   # The server appends pi_forge.server=ADDRESS:PORT.
   echo "console=serial0,115200 console=tty1 rdinit=/init loglevel=6" >$out/cmdline.txt
