@@ -192,6 +192,12 @@ in
         machine = create_machine(command, name=f"installer{case_number}")
         return machine, mac
 
+    def outcome(machine):
+        """None once the installer reboots after an install, else the reason it failed."""
+        machine.wait_for_console_text("installed; rebooting into the new disk|INSTALL FAILED: ", timeout=300)
+        failed = re.search(r"INSTALL FAILED: (.*)", machine.get_console_log())
+        return failed.group(1).strip() if failed else None
+
     def expect_install(target, other, disk):
         """Installs onto target; other must stay blank."""
         machine, mac = (
@@ -199,7 +205,8 @@ in
         )
         set_installs({mac: install_settings(disk)})
         machine.start()
-        machine.wait_for_console_text("installed; rebooting into the new disk", timeout=600)
+        reason = outcome(machine)
+        assert reason is None, f"the install failed: {reason}"
         # -no-reboot: QEMU exits when the installer reboots.
         machine.wait_for_shutdown()
         assert sha256_of(target, size) == manifest["extract_sha256"], f"{target} does not hold the image"
@@ -221,7 +228,8 @@ in
         install = install_settings(disk, **image)
         set_installs({mac: install})
         machine.start()
-        machine.wait_for_console_text("INSTALL FAILED: " + re.escape(reason), timeout=600)
+        got = outcome(machine)
+        assert got == reason, f"the installer ended with {got!r}, not {reason!r}"
         sent = reports()
         assert len(sent) == 1 and sent[0]["path"] == "/install/failed", sent
         assert sent[0]["body"]["reason"] == reason, sent
@@ -279,7 +287,8 @@ in
         set_installs({})
         machine.start()
         reason = f"the pod has no install for {mac}: HTTP 404: no pending install for {mac}"
-        machine.wait_for_console_text("INSTALL FAILED: " + re.escape(reason), timeout=600)
+        got = outcome(machine)
+        assert got == reason, f"the installer ended with {got!r}, not {reason!r}"
         sent = reports()
         assert len(sent) == 1 and sent[0]["body"] == {"mac": mac, "token": "", "reason": reason}, sent
         machine.crash()

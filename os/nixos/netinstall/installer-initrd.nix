@@ -12,11 +12,13 @@
   extraModules ? [ ],
 }:
 let
-  # What every installer needs: SD cards (mmc_block), USB drives (xHCI, USB
-  # mass storage and UAS, SCSI disks) and the FAT boot partition, with the
-  # code page and character set that pi-forge-install mounts it with.
-  # Modules that a kernel has built in are left out of the closure.
+  # What every installer needs: the packet sockets of udhcpc, SD cards
+  # (mmc_block), USB drives (xHCI, USB mass storage and UAS, SCSI disks) and
+  # the FAT boot partition, with the code page and character set that
+  # pi-forge-install mounts it with. Modules that a kernel has built in are
+  # left out of the closure.
   modules = [
+    "af_packet"
     "mmc_block"
     "xhci_pci"
     "usb_storage"
