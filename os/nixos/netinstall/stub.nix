@@ -30,11 +30,11 @@ let
     "broadcom"
   ];
 
-  init = pkgs.replaceVarsWith {
-    src = ./stub-init.sh;
-    isExecutable = true;
-    replacements.path = lib.makeBinPath [ busybox ];
-  };
+  # writeScript keeps the shebang #!/bin/sh, busybox's: patching it to a
+  # store shell would pull bash and glibc into the initramfs.
+  init = pkgs.writeScript "pi-forge-stub-init" (
+    builtins.replaceStrings [ "@path@" ] [ (lib.makeBinPath [ busybox ]) ] (builtins.readFile ./stub-init.sh)
+  );
 
   initrd = pkgs.makeInitrd {
     name = "pi-forge-netinstall-stub-initrd";
@@ -75,6 +75,7 @@ pkgs.runCommand "pi-forge-netinstall-stub" { } ''
   # less to send over TFTP.
   gzip -9 -n -c ${kernel}/${config.system.boot.loader.kernelFile} >$out/kernel8.img
   cp ${initrd}/initrd $out/initrd.img
+  head -n 1 ${init} | grep -qx '#!/bin/sh'
   # Every byte goes over TFTP: keep the initramfs small.
   size=$(stat -c %s $out/initrd.img)
   if [ "$size" -gt 5000000 ]; then
