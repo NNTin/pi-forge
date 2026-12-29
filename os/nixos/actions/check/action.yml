@@ -36,6 +36,11 @@ runs:
       working-directory: os/nixos
       run: nix build --print-build-logs --no-link .#checks.x86_64-linux.emeet-pixyd-user
 
+    - name: Check that emeet-pixyd builds and reports the pinned version
+      shell: bash
+      working-directory: os/nixos
+      run: nix build --print-build-logs --no-link .#checks.x86_64-linux.emeet-pixyd-version
+
     - name: Check the AO service settings and the missing-bundle message
       shell: bash
       working-directory: os/nixos

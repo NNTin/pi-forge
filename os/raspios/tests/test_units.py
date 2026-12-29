@@ -6,13 +6,11 @@ byte for byte: a change to shared/services.json or to a template that changes
 a unit must change the expected unit too.
 """
 import importlib.util
-import io
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
-import tarfile
 import tempfile
 import unittest
 
@@ -142,14 +140,16 @@ class StagesTest(unittest.TestCase):
         bundle.mkdir(parents=True)
         (bundle / "ao-host-linux-arm64.tar.gz").write_bytes(b"bundle")
         (workspace / "ao-artifact/ao-revision").write_text("0" * 40 + "\n")
-        with tarfile.open(workspace / "emeet-pixyd.tar.gz", "w:gz") as archive:
-            for name in ("emeet-pixyd", "LICENSE", "README.md"):
-                member = tarfile.TarInfo(name)
-                member.size = len(name)
-                archive.addfile(member, io.BytesIO(name.encode()))
+        # The artifact of emeet-pixyd.yml: the binary, its licence and the API
+        # description, which the image does not get.
+        emeet = workspace / "emeet-pixyd-artifact"
+        emeet.mkdir()
+        for name in ("emeet-pixyd", "LICENSE", "openapi.json"):
+            (emeet / name).write_text(name)
         return subprocess.run(
             ["bash", "-c", step_script(action("raspios", "build"), "Prepare the image stage")],
-            cwd=workspace, env={**os.environ, "VARIANT": variant, "AO_ARTIFACT": "ao-artifact"},
+            cwd=workspace,
+            env={**os.environ, "VARIANT": variant, "AO_ARTIFACT": "ao-artifact", "EMEET_PIXYD": "emeet-pixyd-artifact"},
             capture_output=True, text=True,
         )
 

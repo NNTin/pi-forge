@@ -7,6 +7,8 @@
 #   check_components VARIANT        AO only in the ao image, emeet-pixyd only
 #                                   in the emeet image
 #   check_ao_bundle DIRECTORY       the AO bundle of the pinned NNTin/ao commit
+#   check_emeet_pixyd_version TEXT  TEXT, what `emeet-pixyd --version` printed
+#                                   in the image, names the pinned label
 #
 # Where a component is in an image depends on the operating system, so each
 # script defines check_ao, check_no_ao, check_emeet and check_no_emeet for
@@ -138,4 +140,14 @@ check_ao_bundle() {
 	revision="$(<"$bundle/REVISION")"
 	[[ "$revision" == "$pinned" ]] || fail "the AO bundle is from $revision, but shared/pins.json pins $pinned"
 	echo "ok: AO bundle present, REVISION is the pinned commit $pinned"
+}
+
+# check_emeet_pixyd_version REPORTED: emeet-pixyd --version printed REPORTED,
+# which must be the version label of shared/pins.json. Both image families
+# build the pinned commit, so every EMEET image reports the same label.
+check_emeet_pixyd_version() {
+	local version
+	version="$(pin emeet-pixyd.version)" || fail "cannot read the pinned emeet-pixyd version"
+	[[ "$1" == "emeet-pixyd $version" ]] || fail "expected emeet-pixyd $version, got: $1"
+	echo "ok: emeet-pixyd reports the pinned version: $1"
 }

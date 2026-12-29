@@ -57,8 +57,6 @@ check_emeet() {
 	local path tool group members password home shell reported
 	local binary="$root/usr/bin/emeet-pixyd"
 	local unit=/etc/systemd/user/emeet-pixyd.service
-	local version
-	version="$(pin emeet-pixyd.version)" || fail "cannot read the pinned emeet-pixyd version"
 
 	[[ -f "$binary" && -x "$binary" ]] || fail "/usr/bin/emeet-pixyd is missing or not executable"
 	[[ "$(file -b "$binary")" == *"ARM aarch64"* ]] || fail "/usr/bin/emeet-pixyd is not an ARM64 binary"
@@ -113,8 +111,7 @@ check_emeet() {
 	echo "ok: systemd-analyze verify --user accepts $unit"
 
 	reported="$(in_image /usr/bin/emeet-pixyd --version)" || fail "emeet-pixyd does not start"
-	[[ "$reported" == "emeet-pixyd $version" ]] || fail "expected emeet-pixyd $version, got: $reported"
-	echo "ok: started in the image: $reported"
+	check_emeet_pixyd_version "$reported"
 }
 
 check_components "$variant"

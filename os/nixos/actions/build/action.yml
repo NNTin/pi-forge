@@ -11,6 +11,11 @@ inputs:
   ao-artifact:
     description: The directory of the downloaded ao-host artifact (variant ao).
     required: false
+  emeet-pixyd:
+    description: >-
+      Not used: NixOS builds emeet-pixyd from the pinned commit with its flake
+      input (os/nixos/packages/emeet-pixyd.nix).
+    required: false
   output:
     description: The path of the .img.xz to write.
     required: true

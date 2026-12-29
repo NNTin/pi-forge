@@ -29,6 +29,13 @@ on:
         description: Whether to build, verify and package the images.
         type: boolean
         required: true
+      emeet-pixyd-artifact:
+        description: >-
+          The artifact of emeet-pixyd.yml with the linux/arm64 emeet-pixyd
+          that the emeet images install, or empty for an OS that builds
+          emeet-pixyd itself.
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -84,12 +91,20 @@ jobs:
           name: ao-host
           path: ao-artifact
 
+      # The one emeet-pixyd binary the caller built from the pinned commit.
+      - uses: actions/download-artifact@v8
+        if: matrix.variant == 'emeet' && inputs.emeet-pixyd-artifact != ''
+        with:
+          name: ${{ inputs.emeet-pixyd-artifact }}
+          path: emeet-pixyd-artifact
+
       - uses: ./os/raspios/actions/build
         if: inputs.os == 'raspios'
         with:
           variant: ${{ matrix.variant }}
           board: ${{ matrix.board }}
           ao-artifact: ao-artifact
+          emeet-pixyd: emeet-pixyd-artifact
           output: release/${{ matrix.image }}.img.xz
       - uses: ./os/nixos/actions/build
         if: inputs.os == 'nixos'
@@ -97,6 +112,7 @@ jobs:
           variant: ${{ matrix.variant }}
           board: ${{ matrix.board }}
           ao-artifact: ao-artifact
+          emeet-pixyd: emeet-pixyd-artifact
           output: release/${{ matrix.image }}.img.xz
 
       - name: Write the checksum line

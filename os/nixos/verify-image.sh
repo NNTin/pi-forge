@@ -46,10 +46,21 @@ check_no_device_identity "$root"
 [[ ! -e "$root/var/lib/ao" ]] || fail "AO data is part of the image"
 
 check_emeet() {
+	local binaries reported
 	compgen -G "$root/nix/store/*-emeet-pixyd-*" >/dev/null || fail "emeet-pixyd is missing from the emeet image"
 	compgen -G "$root/nix/store/*-emeet-onvif-bridge-*" >/dev/null || fail "emeet-onvif-bridge is missing from the emeet image"
 	compgen -G "$root/nix/store/*-go2rtc-*" >/dev/null || fail "go2rtc is missing from the emeet image"
 	echo "ok: emeet-pixyd, emeet-onvif-bridge and go2rtc are in the store"
+
+	# The one emeet-pixyd of the image, started from the image's store: the
+	# runner is ARM64 too, and inside the chroot the store paths it links to
+	# are those of the image.
+	shopt -s nullglob
+	binaries=("$root"/nix/store/*-emeet-pixyd-*/bin/emeet-pixyd)
+	shopt -u nullglob
+	[[ ${#binaries[@]} == 1 ]] || fail "expected one emeet-pixyd program in the store, found ${#binaries[@]}"
+	reported="$(chroot "$root" "${binaries[0]#"$root"}" --version)" || fail "emeet-pixyd does not start"
+	check_emeet_pixyd_version "$reported"
 }
 
 check_no_emeet() {

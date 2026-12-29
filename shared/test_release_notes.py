@@ -317,10 +317,11 @@ class WorkflowNotesTest(unittest.TestCase):
         self.assertIn("\n    needs: [source, release-notes]\n", job_block("ao"))
         # The jobs of each OS run when the AO bundle job was skipped, so
         # their condition names the result of the check.
-        for job in ("raspios", "nixos"):
+        # Raspberry Pi OS also waits for its emeet-pixyd binary.
+        for job, needs in (("raspios", "ao, emeet-pixyd"), ("nixos", "ao")):
             with self.subTest(job=job):
                 block = job_block(job)
-                self.assertIn("\n    needs: [source, release-notes, ao]\n", block)
+                self.assertIn(f"\n    needs: [source, release-notes, {needs}]\n", block)
                 self.assertIn("\n      !cancelled() && needs.release-notes.result == 'success' &&\n", block)
         self.assertIn("\n    needs: [source, release-notes, ao, raspios, nixos]\n", job_block("release"))
         # No job, now or added later, starts before the check, except the
