@@ -357,3 +357,36 @@ jobs:
           echo "$CHART $VERSION: $version_digest; deploy: $deploy_digest"
           [[ -n $version_digest && $version_digest == "$deploy_digest" ]]
 
+  # TEMPORARY, removed before merge (pi-forge#54, hardware half): pushes this
+  # branch's tested image, and nothing else, as
+  # ghcr.io/nntin/pi-forge-netinstall:spike-54-<commit> for the tests on the
+  # spare Pi 4. No chart and no tag deploy.
+  spike-image:
+    name: Push the spike image (temporary)
+    needs: [source, image]
+    if: github.event_name == 'pull_request' && github.head_ref == 'orchestrator/pi-forge1-21/netinstall-hardware'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: netinstall-image
+          path: ${{ runner.temp }}
+
+      - name: Push the spike image
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+          VERSION: ${{ needs.source.outputs.version }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          echo "$GH_TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
+          docker load --input "$RUNNER_TEMP/netinstall-image.tar.gz"
+          spike="$IMAGE:spike-54-${HEAD:0:12}"
+          docker tag "pi-forge-netinstall:$VERSION" "$spike"
+          docker push "$spike"
+          docker inspect --format '{{index .RepoDigests 0}}' "$spike"
