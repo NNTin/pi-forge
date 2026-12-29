@@ -200,6 +200,12 @@ jobs:
             grep -E ":$port\s.*dnsmasq" udp.txt
           done
           grep -E "$address:8067\s" tcp.txt
+          # TFTP on the interface's IPv4 address only: not loopback, not IPv6.
+          grep -E "$address:69\s.*dnsmasq" udp.txt
+          if grep -E "(127\.0\.0\.1|\]):69\s" udp.txt; then
+            echo "dnsmasq listens on more than $address" >&2
+            exit 1
+          fi
           # The stub, with the kernel command line that names this server.
           curl -fsS "tftp://$address/config.txt" | grep -Fx 'arm_64bit=1'
           curl -fsS "tftp://$address/cmdline.txt" | grep -F "pi_forge.server=$address:8067"

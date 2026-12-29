@@ -68,7 +68,7 @@ class DnsmasqConfigTest(unittest.TestCase):
         lines = self.config()
         for line in (
             "port=0",
-            "interface=enp89s0",
+            "listen-address=192.168.1.23",
             "bind-interfaces",
             "dhcp-range=192.168.1.0,proxy",
             'pxe-service=tag:pi-forge-stub,0,"Raspberry Pi Boot"',
@@ -118,6 +118,19 @@ class TftpRootTest(unittest.TestCase):
             server.prepare_tftp_root(settings(self.root), "10.0.0.2")
         self.assertIn('"event": "stub-missing"', out.getvalue())
         self.assertEqual((self.root / "tftp" / "cmdline.txt").read_text(), "pi_forge.server=10.0.0.2:8067\n")
+
+
+class DevicesTest(unittest.TestCase):
+    def test_a_missing_optional_secret_is_not_the_secret(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            self.assertFalse(server.has_devices(directory / "absent"))
+            # What the kubelet mounts for an optional Secret that does not exist.
+            (directory / "..2026_12_29_14_07_15.609411023").mkdir()
+            (directory / "..data").symlink_to("..2026_12_29_14_07_15.609411023")
+            self.assertFalse(server.has_devices(directory))
+            (directory / "devices.yaml").write_text("{}\n", encoding="utf-8")
+            self.assertTrue(server.has_devices(directory))
 
 
 class StubReportTest(unittest.TestCase):

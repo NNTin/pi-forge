@@ -122,13 +122,22 @@ def interface_network(interface):
     return ipaddress.IPv4Interface(f"{socket.inet_ntoa(address)}/{socket.inet_ntoa(netmask)}")
 
 
+def has_devices(directory):
+    """Whether the device Secret is mounted: a missing optional Secret is an
+    empty directory but for the kubelet's own ..data entries."""
+    return directory.is_dir() and any(not path.name.startswith(".") for path in directory.iterdir())
+
+
 def dnsmasq_config(settings, network):
     """The dnsmasq configuration: proxyDHCP and TFTP on one interface."""
     lines = [
         "# Written by pi_forge_netinstall.py at start; see netinstall/README.md.",
         # No DNS server.
         "port=0",
-        f"interface={settings.interface}",
+        # The interface's IPv4 address only: with interface= dnsmasq would
+        # also bind TFTP to loopback and to the interface's IPv6 addresses.
+        # DHCP still runs on that one interface.
+        f"listen-address={network.ip}",
         "bind-interfaces",
         "keep-in-foreground",
         "log-facility=-",
@@ -243,7 +252,7 @@ def serve(env=os.environ):
         network=str(network.network),
         http_port=settings.http_port,
         stub_macs=list(settings.stub_macs),
-        devices_secret=settings.devices.is_dir() and any(settings.devices.iterdir()),
+        devices_secret=has_devices(settings.devices),
     )
     prepare_tftp_root(settings, address)
     settings.run_dir.mkdir(parents=True, exist_ok=True)

@@ -21,11 +21,11 @@ or down, is the hardware half of #54.
 
 At start, `pi_forge_netinstall.py serve` reads the IPv4 address of the interface given by the chart's `interface` value,
 copies the stub to the TFTP root, writes its `cmdline.txt` with `pi_forge.server=ADDRESS:PORT`, and starts dnsmasq with
-this configuration (here for `enp89s0` on 192.168.1.0/24, with one device):
+this configuration (here for an interface with 192.168.1.23/24, with one device):
 
 ```ini
 port=0
-interface=enp89s0
+listen-address=192.168.1.23
 bind-interfaces
 keep-in-foreground
 log-facility=-

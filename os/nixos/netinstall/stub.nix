@@ -15,7 +15,8 @@
 let
   kernel = config.boot.kernelPackages.kernel;
   firmware = config.boot.loader.raspberry-pi.firmwarePackage;
-  busybox = pkgs.busybox;
+  # Static, so the initramfs holds busybox alone and no C library.
+  busybox = pkgs.busybox.override { enableStatic = true; };
 
   # The kernel has the Pi 4's Ethernet (GENET), its MDIO bus and its PHY
   # built in, so the initramfs needs no modules; the build checks it.
