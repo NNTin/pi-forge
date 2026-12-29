@@ -210,11 +210,18 @@ jobs:
           curl -fsS "tftp://$address/config.txt" | grep -Fx 'arm_64bit=1'
           curl -fsS "tftp://$address/cmdline.txt" | grep -F "pi_forge.server=$address:8067"
           curl -fsS "tftp://$address/start4.elf" -o start4.elf && test -s start4.elf
-          code=$(curl -sS -o /dev/null -w '%{http_code}' "http://$address:8067/stub-up?serial=10000000abcdef01&mac=02:00:00:00:00:01")
+          # The listed device gets the stub until it reports, then no answer.
+          docker exec netinstall cat /run/pi-forge/stub-hosts | grep -Fx '02:00:00:00:00:01,set:pi-forge-stub'
+          code=$(curl -sS -o /dev/null -w '%{http_code}' "http://$address:8067/stub-up?serial=10000000abcdef01&mac=02:00:00:00:00:01&uptime=4.5")
           test "$code" = 204
+          test -z "$(docker exec netinstall cat /run/pi-forge/stub-hosts)"
+          docker exec netinstall /usr/local/bin/pi-forge-netinstall health
+          # The server runs as dnsmasq's user, which may signal dnsmasq.
+          docker exec netinstall grep -E '^Uid:\s+100\s' /proc/1/status
           docker logs netinstall 2>&1 | tee server.log
-          grep -F '"event": "stub-up", "serial": "10000000abcdef01", "mac": "02:00:00:00:00:01"' server.log
-          grep -Fx 'dhcp-host=02:00:00:00:00:01,set:pi-forge-stub' server.log
+          grep -F '"event": "stub-up", "serial": "10000000abcdef01", "mac": "02:00:00:00:00:01", "client": ' server.log
+          grep -F '"event": "stub-done", "mac": "02:00:00:00:00:01", "answering": []' server.log
+          if grep -F '"event": "reload-failed"' server.log; then exit 1; fi
           grep -F 'TFTP root is /srv/tftp' server.log
           grep -F 'sent /srv/tftp/config.txt' server.log
 
@@ -349,3 +356,4 @@ jobs:
           deploy_digest=$(digest deploy)
           echo "$CHART $VERSION: $version_digest; deploy: $deploy_digest"
           [[ -n $version_digest && $version_digest == "$deploy_digest" ]]
+
