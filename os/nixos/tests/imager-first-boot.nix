@@ -47,8 +47,14 @@ in
     };
 
   testScript = ''
+    import os
     import shutil
     import subprocess
+
+    # Like a router that remembers a name for the Pi's MAC, QEMU's DHCP server
+    # hands out a hostname, which must not replace Imager's (pi-forge#81).
+    router_name = "pi-forge-router-name"
+    os.environ["QEMU_NET_OPTS"] = f"hostname={router_name}"
 
     seed = pi.state_dir / "firmware.img"
     key = pi.state_dir / "imager-key"
@@ -89,12 +95,29 @@ in
         check=True,
     )
 
+    def check_hostname():
+        assert pi.succeed("hostname").strip() == "imager-firstboot"
+        assert pi.succeed("cat /etc/hostname").strip() == "imager-firstboot"
+        # hostnamed, which NetworkManager asks, reads the same /etc/hostname.
+        assert pi.succeed("hostnamectl --static").strip() == "imager-firstboot"
+        pi.fail(f"journalctl -b -t systemd-hostnamed | grep -F {router_name}")
+
+    def check_router_name_ignored():
+        # The lease carries the router's name; a new lease must not apply it.
+        pi.wait_until_succeeds(
+            f"nmcli -f DHCP4 device show eth0 | grep -F 'host_name = {router_name}'", timeout=30
+        )
+        pi.succeed("nmcli device disconnect eth0 && nmcli device connect eth0")
+        pi.wait_until_succeeds(
+            f"nmcli -f DHCP4 device show eth0 | grep -F 'host_name = {router_name}'", timeout=30
+        )
+        check_hostname()
+
     def check_provisioning():
         pi.wait_for_unit("cloud-final.service")
         pi.wait_for_unit("avahi-daemon.service")
         pi.wait_for_open_port(22)
-        assert pi.succeed("hostname").strip() == "imager-firstboot"
-        assert pi.succeed("cat /etc/hostname").strip() == "imager-firstboot"
+        check_hostname()
         pi.wait_until_succeeds("journalctl -b -u avahi-daemon | grep -F 'Host name is imager-firstboot.local'")
         pi.succeed(
             "profile=$(basename /etc/NetworkManager/system-connections/pi-forge-*.nmconnection .nmconnection); "
@@ -134,6 +157,7 @@ in
 
     pi.start()
     check_provisioning()
+    check_router_name_ignored()
     check_allowlist("after boot")
     # nixos-rebuild switch reloads or restarts nftables, which recreates the
     # table with empty sets: pi-forge-lan must fill them again.

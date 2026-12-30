@@ -480,6 +480,8 @@ nix build './os/nixos#images.rpi4-ao' --override-input ao-host path:/path/to/bun
 
 On first boot, NixOS applies the hostname and user settings, imports the
 Wi-Fi connection into NetworkManager and generates the device's SSH host keys.
+The hostname is always Imager's: NetworkManager never sets one from the
+router's DHCP or DNS ([pi-forge#81](https://github.com/NNTin/pi-forge/issues/81)).
 SSH accepts public keys only and is limited to directly attached networks and
 any extra CIDRs in `allowed-subnets` on the firmware partition. The EMEET web
 UI uses the same network allowlist. The AO images do not open AO's port 3001. Imager's Raspberry Pi OS hardware,
@@ -490,7 +492,9 @@ Imager settings.
 Run the first-boot test from the repository root with
 `nix build --print-build-logs ./os/nixos#checks.x86_64-linux.imager-first-boot`.
 The test gives a NixOS VM an Imager-style FAT partition and checks the hostname,
-SSH login, and NetworkManager Wi-Fi profile before and after a reboot.
+SSH login, and NetworkManager Wi-Fi profile before and after a reboot. Its DHCP
+server hands out another hostname, as a router may, and the test checks that
+neither the first boot nor a new lease takes it.
 `nix build --print-build-logs ./os/nixos#checks.x86_64-linux.emeet-pixyd-user`
 boots a VM without a camera and checks that only the `pixy` service account
 runs emeet-pixyd, also after another user logs in.
