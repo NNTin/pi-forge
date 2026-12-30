@@ -4,14 +4,19 @@ name: Network install server
 # installer from the NixOS flake, the container image with dnsmasq and the
 # HTTP service, and the Helm chart that NNTin/lair.nntin.xyz deploys.
 #
-# Every run builds and tests all three. Only two kinds of run publish them to
+# Every run builds and tests all three. Only these runs publish them to
 # GitHub Container Registry, and then move the chart's OCI tag `deploy`,
 # which the cluster's Flux HelmRelease follows (NNTin/lair.nntin.xyz#31):
 #   - a vX.Y.Z tag push, as version X.Y.Z;
-#   - the scheduled nightly run on the default branch, as
-#     0.0.0-nightly.g<commit>, once per commit.
-# Pull requests, dispatches and other branches publish nothing. Release
-# assets and the nightly prerelease of images.yml are not touched.
+#   - the scheduled nightly run on the default branch, and a dispatch on
+#     the default branch, as 0.0.0-nightly.g<commit>, once per commit.
+# To deploy the default branch now, without waiting for the schedule:
+#   gh workflow run netinstall.yml --ref main
+# The dispatch has no inputs: it publishes what the nightly would publish
+# for that commit, and skips a commit that is already published. Pull
+# requests, other tags, and dispatches on other branches or tags publish
+# nothing. Release assets and the nightly prerelease of images.yml are not
+# touched.
 on:
   pull_request:
   push:
@@ -24,8 +29,15 @@ on:
 permissions:
   contents: read
 
+# Runs of one ref run one at a time, whatever started them: on the default
+# branch the schedule and every dispatch share a group, so two of them never
+# publish at once. A new run waits until the running one has finished; GitHub
+# replaces a run that is already waiting with the newer one, which builds the
+# same or a later commit of the branch. Only a pull request cancels the
+# running run of its ref. The publish job's group also keeps a tag push from
+# publishing at the same time as the default branch.
 concurrency:
-  group: netinstall-${{ github.event_name }}-${{ github.ref }}
+  group: netinstall-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -39,8 +51,11 @@ env:
 jobs:
   # What the run publishes:
   #   version  X.Y.Z for a vX.Y.Z tag, 0.0.0-nightly.g<commit> for the
-  #            nightly, 0.0.0-test for every other run;
-  #   publish  true for a tag push and the nightly of the default branch.
+  #            nightly and a dispatch on the default branch, 0.0.0-test for
+  #            every other run;
+  #   publish  true for a vX.Y.Z tag push, and for the nightly and a
+  #            dispatch on the default branch.
+  # shared/test_netinstall_workflow.py runs this step.
   source:
     name: Select what this run publishes
     runs-on: ubuntu-24.04
@@ -67,8 +82,12 @@ jobs:
             else
               publish=true
             fi
-          elif [[ $EVENT == schedule && $REF == "refs/heads/$DEFAULT_BRANCH" ]]; then
-            # The g keeps the identifier alphanumeric, as SemVer needs.
+          elif [[ ($EVENT == schedule || $EVENT == workflow_dispatch) && -n $DEFAULT_BRANCH &&
+                  $REF == "refs/heads/$DEFAULT_BRANCH" ]]; then
+            # A dispatch publishes what the nightly would: the same version,
+            # so whichever runs first publishes the commit and the other
+            # skips it. The g keeps the identifier alphanumeric, as SemVer
+            # needs.
             version=0.0.0-nightly.g${COMMIT:0:12}
             publish=true
           fi
