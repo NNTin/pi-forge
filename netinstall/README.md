@@ -243,8 +243,11 @@ python3 shared/netinstall_devices.py apply ~/.config/pi-forge/devices.yaml
 ```
 
 `check` lists the devices, or names the device and the field of each problem. `apply` checks the file the same way,
-refuses it unless its mode is exactly 0600, and creates or updates the Secret `pi-forge-devices`, key `devices.yaml`, in
-the namespace `pi-forge` with `kubectl apply --server-side`, which keeps no copy of the data in an annotation. Without
+refuses it unless it is a regular file of mode exactly 0600, and creates or updates the Secret `pi-forge-devices`, key
+`devices.yaml`, in the namespace `pi-forge` with `kubectl apply --server-side`, which keeps no copy of the data in an
+annotation. A client-side `kubectl apply` of before, such as lair's, left such a copy in
+`kubectl.kubernetes.io/last-applied-configuration`, which server-side apply keeps: `apply` then removes that annotation
+with `kubectl patch`, and leaves the Secret's other annotations alone. Without
 `FILE` it applies `~/.config/pi-forge/devices.yaml`; `--kubeconfig` and `--context` go to `kubectl`. The Secret reaches
 `kubectl` on its standard input, never on its command line. Neither command ever prints a password hash, a Wi-Fi network
 or passphrase, an install token or a key, and `apply` doesn't show `kubectl`'s output, which may quote the object.
