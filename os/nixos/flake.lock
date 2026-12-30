@@ -36,17 +36,17 @@
         ]
       },
       "locked": {
-        "lastModified": 1798499585,
-        "narHash": "sha256-cC8aJ9vRuUQskdkC0nLep0HSBgjLL/QgNzN9qPVnlNY=",
+        "lastModified": 1798662431,
+        "narHash": "sha256-aPTV7oc8hQF7RHSE9tDkcKDGagxpPJJ//GUIx3mvyig=",
         "owner": "NNTin",
         "repo": "emeet-onvif-bridge",
-        "rev": "58b9465f58d16c65668585d921ddd392f2ba99f9",
+        "rev": "bab4f647a567d2f36eec8062a2d356cf4041493e",
         "type": "github"
       },
       "original": {
         "owner": "NNTin",
         "repo": "emeet-onvif-bridge",
-        "rev": "58b9465f58d16c65668585d921ddd392f2ba99f9",
+        "rev": "bab4f647a567d2f36eec8062a2d356cf4041493e",
         "type": "github"
       }
     },
@@ -58,17 +58,17 @@
         "treefmt-nix": "treefmt-nix"
       },
       "locked": {
-        "lastModified": 1798494505,
-        "narHash": "sha256-jcMRJgWQi5KpHLfCql9905UFlnajjSc9BCH7XuM4Mhk=",
+        "lastModified": 1798661691,
+        "narHash": "sha256-XFzkcOYSrCS/IvsdYyV1czpg5nGerNkP7QVN3AsPXLQ=",
         "owner": "NNTin",
         "repo": "emeet-pixyd",
-        "rev": "4a4352d5c989616d7f0adbeb929539ca438e7e8f",
+        "rev": "9cec9439896b8f7586734de2e2c56b4f92d8e4bd",
         "type": "github"
       },
       "original": {
         "owner": "NNTin",
         "repo": "emeet-pixyd",
-        "rev": "4a4352d5c989616d7f0adbeb929539ca438e7e8f",
+        "rev": "9cec9439896b8f7586734de2e2c56b4f92d8e4bd",
         "type": "github"
       }
     },

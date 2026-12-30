@@ -7,13 +7,13 @@
     # The daemon and its NixOS module: the commit of NNTin/emeet-pixyd that
     # shared/pins.json pins (emeet-pixyd.commit). shared/pins.py check compares
     # them; the workflow emeet-pixyd-pin.yml changes both, and flake.lock.
-    emeet-pixyd.url = "github:NNTin/emeet-pixyd/4a4352d5c989616d7f0adbeb929539ca438e7e8f";
+    emeet-pixyd.url = "github:NNTin/emeet-pixyd/9cec9439896b8f7586734de2e2c56b4f92d8e4bd";
     # The ONVIF front end for Frigate on the emeet images, pinned to a commit.
     # It is built with the images' nixpkgs (its go.mod needs Go 1.26), so the
     # Pi needs no second nixpkgs or Go toolchain. The check
     # emeet-onvif-bridge-upstream-vm runs its own VM test with that nixpkgs.
     emeet-onvif-bridge = {
-      url = "github:NNTin/emeet-onvif-bridge/58b9465f58d16c65668585d921ddd392f2ba99f9";
+      url = "github:NNTin/emeet-onvif-bridge/bab4f647a567d2f36eec8062a2d356cf4041493e";
       inputs.nixpkgs.follows = "nixos-raspberrypi/nixpkgs";
     };
     # The NNTin AO ARM64 host bundle. The directory here is only a placeholder:
