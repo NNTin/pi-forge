@@ -348,10 +348,6 @@ the network, and the device settings refuse its images.
 
 ### Known limitations
 
-- **NixOS: first boot with the router's hostname** ([#81](https://github.com/NNTin/pi-forge/issues/81)). The NixOS
-  images run their first boot with the hostname the router's DHCP hands out for the Pi's MAC, not the device's
-  `hostname`. `/etc/hostname` and the `.local` name are right, and after one or two more reboots so is the running
-  hostname. The Raspberry Pi OS images are not affected.
 - **The Pi sometimes skips its network boot entry** ([#83](https://github.com/NNTin/pi-forge/issues/83)). Of 18 reboots
   of an installed system with the pod up, two in a row sent no DHCP request while an install was pending, and the Pi
   booted its SD card; the third reboot installed. If the pod's log shows no `GET /install` after a reboot, reboot the Pi
@@ -655,7 +651,8 @@ Checked over SSH after each install, as the configured user with the configured 
 - **Hostname and `.local`.** `/etc/hostname` held the configured name every time, and the Avahi name resolved to the Pi
   both on the Pi and from the cluster node (an mDNS query from the pod). On the Raspberry Pi OS images the running
   hostname was right too. On the NixOS images, the first boot ran with the name the router's DHCP hands out for the Pi's
-  MAC, left over from an earlier install, until one or two more reboots: [#81](https://github.com/NNTin/pi-forge/issues/81).
+  MAC, left over from an earlier install, until one or two more reboots: [#81](https://github.com/NNTin/pi-forge/issues/81),
+  since fixed ([first-boot hostname](#first-boot-hostname)).
 - **Passwordless sudo.** On: `sudo -n true` works (Raspberry Pi OS R3, R7; NixOS R5, R6). Off: `sudo -n` asks for a
   password, and sudo works with the user's password (Raspberry Pi OS R2, NixOS R4). The check runs in a fresh session
   before any other sudo, as Raspberry Pi OS caches sudo credentials globally (`timestamp_type=global`); R1's reading was
@@ -666,6 +663,31 @@ Checked over SSH after each install, as the configured user with the configured 
 - **Service.** AO: `ao.service` active, port 3001 answering. EMEET: `emeet-pixyd` running as user `pixy` (lingering),
   port 8090 on loopback answering `200`. No camera was attached, so that shows only that the daemon runs.
 - **Host keys.** Every install had new SSH host keys, different from the previous install's and from each other.
+
+### First-boot hostname
+
+[#81](https://github.com/NNTin/pi-forge/issues/81), on 2026-12-30, on the same Pi and its SD card. NixOS runs
+systemd-hostnamed with `/etc/static/hostname`, which exists only with a `networking.hostName`; the images leave it empty,
+so that cloud-init writes `/etc/hostname`. hostnamed therefore reported no static hostname, and NetworkManager, which asks
+it, set the name the router hands out: the DHCP `host_name`, or without one the name the router's DNS gives the Pi's
+address (`from address lookup` in NetworkManager's debug log). Once cloud-init had set the device's `hostname` on the first
+boot, NetworkManager set the router's name again about 25 s later. Later boots start with the name from `/etc/hostname`,
+which systemd sets before NetworkManager starts. An SD card from Imager boots the same way, so it was affected too (not
+tested on hardware; the VM test `imager-first-boot` covers it).
+
+`os/nixos/modules/base.nix` now points hostnamed at `/etc/hostname` and sets NetworkManager's `hostname-mode=none`. The
+images were built from the fix on the Pi and installed by the pod from a release served on the LAN for the test, with
+the router naming the Pi `pi-forge-netinstall` and then `pi-forge-nt-f1`:
+
+| Image | `hostname` | First boot: running, static (`hostnamectl`), `/etc/hostname` | `.local`, host key comment, TLS certificate |
+| --- | --- | --- | --- |
+| `pi-forge-nixos-emeet-rpi4` | `pi-forge-nt-f1` | `pi-forge-nt-f1`; the router's name in no journal line | `pi-forge-nt-f1.local`, `root@pi-forge-nt-f1`, `CN=pi-forge-nt-f1` |
+| `pi-forge-nixos-ao-rpi4` | `pi-forge-nt-f2` | `pi-forge-nt-f2`; the router's name in no journal line | `pi-forge-nt-f2.local`, `root@pi-forge-nt-f2`; `ao.service` active |
+
+On the EMEET install the name stayed after `nmcli device reapply eth0` and a reboot. Before the fix, the nightly `pi-forge-nixos-emeet-rpi4`
+ran its first boot as `pi-forge-netinstall`, both after the install and in a first boot repeated with `cloud-init clean`
+and without `/etc/hostname`; with only the hostnamed change, NetworkManager still used the router's name until about 25 s
+after cloud-init.
 
 ### Reinstall rules
 
