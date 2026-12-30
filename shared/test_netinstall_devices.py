@@ -1,0 +1,329 @@
+"""netinstall_devices: the device Secret's schema, its errors and the
+cloud-init files it renders (golden files)."""
+import contextlib
+import importlib.util
+import io
+import os
+from pathlib import Path
+import tempfile
+import textwrap
+import unittest
+
+import yaml
+
+import imager_cloudinit
+import netinstall_devices as nd
+
+ROOT = Path(__file__).resolve().parent.parent
+FIXTURE = Path(__file__).resolve().parent / "testdata/netinstall"
+EXAMPLE = ROOT / "netinstall/devices.example.yaml"
+
+KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA test"
+MAC = "dc:a6:32:00:00:01"
+# Values that must never appear in an error, a repr or the CLI's output.
+HASH = "$y$j9T$secretsecretsecretsecr$SECRETSECRETSECRETSECRETSECRETSECRETSECRET1"
+TOKEN = "secret-token-SECRET-000001"
+SSID = "secret-ssid"
+PASSPHRASE = "secret-passphrase"
+
+
+def document(device=None, defaults=None, mac=MAC):
+    """A valid devices.yaml as text, with fields replaced or added."""
+    base = {
+        "image": "pi-forge-nixos-ao-rpi4", "channel": "latest", "disk": "sd",
+        "user": {"name": "pi-forge", "password_hash": HASH}, "ssh_authorized_keys": [KEY],
+        "wifi": {"ssid": SSID, "password": PASSPHRASE, "country": "DE"},
+    }
+    base.update(defaults or {})
+    own = {"hostname": "pi-1", "install_token": TOKEN}
+    own.update(device or {})
+    return yaml.safe_dump({"defaults": base, "devices": {mac: own}})
+
+
+class Errors(unittest.TestCase):
+    """One readable line per problem, naming the device and the field."""
+
+    def errors(self, text):
+        with self.assertRaises(nd.SchemaError) as raised:
+            nd.load(text)
+        for secret in (HASH, TOKEN, SSID, PASSPHRASE, "hunter2-plain"):
+            self.assertNotIn(secret, str(raised.exception))
+        return raised.exception.errors
+
+    def assertError(self, text, expected):
+        self.assertIn(expected, self.errors(text))
+
+    def test_valid_document(self):
+        device = nd.load(document())[MAC]
+        self.assertEqual((device.image.name, device.image.asset, device.image.init_format),
+                         ("pi-forge-nixos-ao-rpi4", "pi-forge-nixos-ao-rpi4.img.xz", "cloudinit"))
+        self.assertEqual((device.channel, device.disk, device.hostname, device.user), ("latest", "sd", "pi-1", "pi-forge"))
+        self.assertEqual((device.install_token, device.password_hash), (TOKEN, HASH))
+        self.assertFalse(device.passwordless_sudo)
+
+    def test_images(self):
+        for image in nd.IMAGES:
+            with self.subTest(image=image):
+                self.assertEqual(nd.load(document({"image": image}))[MAC].image.name, image)
+        for image in nd.PI3_IMAGES:
+            with self.subTest(image=image):
+                self.assertError(document({"image": image}), f"device {MAC}: image: {image} is a Raspberry Pi 3 "
+                                 "image; the network install is for the Raspberry Pi 4 only")
+        self.assertError(document({"image": "raspios-lite"}), f"device {MAC}: image: 'raspios-lite' is not a Pi 4 "
+                         "image; use one of pi-forge-ao, pi-forge-emeet, pi-forge-nixos-ao-rpi4, pi-forge-nixos-emeet-rpi4")
+
+    def test_images_match_the_build_matrices(self):
+        import json
+        built = {entry["image"] for os_name in ("raspios", "nixos")
+                 for entry in json.loads((ROOT / f"os/{os_name}/matrix.json").read_text())["include"]}
+        self.assertEqual(built, set(nd.IMAGES) | set(nd.PI3_IMAGES))
+
+    def test_channels(self):
+        for channel in ("latest", "nightly", "v0.3.1", "v1.0.0-rc.1"):
+            with self.subTest(channel=channel):
+                self.assertEqual(nd.load(document({"channel": channel}))[MAC].channel, channel)
+        for channel in ("0.3.1", "stable", "v", "v1/2"):
+            with self.subTest(channel=channel):
+                self.assertError(document({"channel": channel}), f"device {MAC}: channel: {channel!r} is no channel; "
+                                 "use a v* release tag, latest or nightly")
+
+    def test_disk(self):
+        self.assertEqual(nd.load(document({"disk": "usb"}))[MAC].disk, "usb")
+        self.assertError(document({"disk": "nvme"}), f"device {MAC}: disk: 'nvme' is no disk; use sd or usb")
+
+    def test_hostname(self):
+        for hostname in ("Pi-1", "-pi", "pi_1", "a" * 64, "pi.local"):
+            with self.subTest(hostname=hostname):
+                self.assertTrue(any(error.startswith(f"device {MAC}: hostname: ")
+                                    for error in self.errors(document({"hostname": hostname}))))
+
+    def test_plain_password_is_refused(self):
+        self.assertError(document({"user": {"name": "pi-forge", "password": "hunter2-plain"}}),
+                         f"device {MAC}: user.password: a plain password is refused; give password_hash, "
+                         "such as `mkpasswd -m yescrypt` prints")
+        self.assertError(document({"user": {"name": "pi-forge", "password_hash": "hunter2-plain"}}),
+                         f"device {MAC}: user.password_hash: must be a crypt(3) hash ($y$..., $6$..., ...), "
+                         "such as `mkpasswd -m yescrypt` prints; a plain password is refused")
+
+    def test_user(self):
+        self.assertEqual(nd.load(document({"user": {"name": "pi"}}))[MAC].password_hash, "")
+        self.assertError(document({"user": {"password_hash": HASH}}), f"device {MAC}: user.name: missing")
+        for name in ("root", "Pi", "1pi", "a" * 33):
+            with self.subTest(name=name):
+                self.assertTrue(any(error.startswith(f"device {MAC}: user.name: ")
+                                    for error in self.errors(document({"user": {"name": name}}))))
+        self.assertError(document({"user": {"name": "pi", "shell": "/bin/sh"}}),
+                         f"device {MAC}: user.shell: unknown field; the fields are name, password_hash")
+
+    def test_ssh_keys(self):
+        cases = {
+            "-----BEGIN OPENSSH PRIVATE KEY-----": "key 1 is a private key; give the public key, the line of the .pub file",
+            "ssh-dss AAAAB3NzaC1kc3M=": "key 1 must be a public key line: TYPE KEY [COMMENT], with TYPE one of "
+                                        + ", ".join(nd.SSH_KEY_TYPES),
+            "ssh-ed25519 not-base64!": "key 1 its key is not valid base64 of an SSH public key",
+            "ssh-rsa " + KEY.split()[1]: "key 1 its key is of type ssh-ed25519, the line says ssh-rsa",
+            f"{KEY}\n{KEY}": "key 1 must be one line",
+        }
+        for key, message in cases.items():
+            with self.subTest(key=key):
+                self.assertError(document({"ssh_authorized_keys": [key]}), f"device {MAC}: ssh_authorized_keys: {message}")
+        self.assertError(document({"ssh_authorized_keys": []}),
+                         f"device {MAC}: ssh_authorized_keys: must be a list of one or more SSH public keys, YAML read a list")
+
+    def test_wifi(self):
+        open_network = nd.load(document({"wifi": {"ssid": "n", "country": "nl"}}))[MAC].wifi
+        self.assertEqual((open_network.ssid, open_network.password, open_network.country), ("n", "", "NL"))
+        self.assertIsNone(nd.load(document({"wifi": None}))[MAC].wifi)
+        cases = {
+            "password": ({"ssid": "n", "password": "short", "country": "DE"},
+                         "must be 8 to 63 printable ASCII characters or 64 hex digits; leave it out for an open network"),
+            "ssid": ({"ssid": "x" * 33, "country": "DE"}, "must be a string of 1 to 32 bytes without control characters"),
+            "country": ({"ssid": "n", "country": "DEU"}, "must be a two-letter country code such as DE"),
+        }
+        for name, (wifi, message) in cases.items():
+            with self.subTest(field=name):
+                self.assertError(document({"wifi": wifi}), f"device {MAC}: wifi.{name}: {message}")
+        self.assertError(document({"wifi": {"ssid": "n"}}), f"device {MAC}: wifi.country: missing")
+
+    def test_yaml_booleans_get_a_hint(self):
+        text = document().replace("country: DE", "country: NO")
+        self.assertError(text, "defaults: wifi.country: must be a two-letter country code such as DE "
+                               "(YAML reads NO as false: quote it)")
+        self.assertError(document({"keyboard": True}), f"device {MAC}: keyboard: must be a string, YAML read true or false; quote it")
+        self.assertError(document({"passwordless_sudo": "yes please"}),
+                         f"device {MAC}: passwordless_sudo: must be true or false, YAML read a string")
+
+    def test_timezone_and_keyboard(self):
+        device = nd.load(document({"timezone": "America/Argentina/Buenos_Aires", "keyboard": "us"}))[MAC]
+        self.assertEqual((device.timezone, device.keyboard), ("America/Argentina/Buenos_Aires", "us"))
+        self.assertError(document({"timezone": "Europe/Berlin; rm"}),
+                         f"device {MAC}: timezone: 'Europe/Berlin; rm' is no time zone name such as Europe/Berlin")
+        self.assertError(document({"keyboard": "de(nodeadkeys)"}),
+                         f"device {MAC}: keyboard: 'de(nodeadkeys)' is no keyboard layout such as de or us")
+
+    def test_install_token(self):
+        message = ("must be 22 to 128 letters, digits and . _ ~ -, such as "
+                   "`python3 -c 'import secrets; print(secrets.token_urlsafe(16))'` prints")
+        for token in ("2026-12-29.1", "x" * 129, "a token with spaces 0000", 12345678901234567890123):
+            with self.subTest(token=token):
+                self.assertError(document({"install_token": token}), f"device {MAC}: install_token: {message}")
+        self.assertError(document({"install_token": None}), f"device {MAC}: install_token: missing")
+
+    def test_device_only_fields_are_refused_in_defaults(self):
+        for name, value in (("hostname", "pi"), ("install_token", TOKEN)):
+            with self.subTest(field=name):
+                self.assertError(document(defaults={name: value}), f"defaults: {name}: set it per device, not in defaults")
+
+    def test_required_fields(self):
+        text = yaml.safe_dump({"devices": {MAC: {"hostname": "pi-1", "install_token": TOKEN}}})
+        errors = self.errors(text)
+        for name in ("image", "channel", "disk", "user", "ssh_authorized_keys"):
+            self.assertIn(f"device {MAC}: {name}: missing; set it for the device or in defaults", errors)
+        self.assertError(document({"image": None}), f"device {MAC}: image: missing; set it for the device or in defaults")
+
+    def test_unknown_fields_and_sections(self):
+        self.assertError(document({"hostnme": "pi"}), f"device {MAC}: hostnme: unknown field; the fields are "
+                         + ", ".join(nd.FIELDS))
+        self.assertError(document() + "extra: 1\n", "extra: unknown section; the sections are defaults and devices")
+
+    def test_device_keys(self):
+        self.assertError(document(mac="DC:A6:32:00:00:01"), "device DC:A6:32:00:00:01: write the MAC as dc:a6:32:00:00:01")
+        self.assertError(document(mac="pi-1"), "device 'pi-1': the key must be the MAC of the device's Ethernet port, "
+                         "such as dc:a6:32:00:00:01")
+        # YAML 1.1 reads an unquoted MAC such as this one as a number in base 60.
+        text = document(mac="12:34:56:12:34:56").replace("'12:34:56:12:34:56'", "12:34:56:12:34:56")
+        self.assertIsInstance(next(iter(yaml.safe_load(text)["devices"])), int)
+        self.assertError(text, "YAML read a device key as a number; quote MAC addresses")
+
+    def test_duplicates(self):
+        twice = document() + f"  '{MAC}':\n    hostname: pi-2\n    install_token: other-token-000000000001\n"
+        errors = self.errors(twice)
+        self.assertEqual(len(errors), 1)
+        self.assertRegex(errors[0], rf"^not valid YAML: line \d+, column 3: the key '{MAC}' is given twice$")
+        other = "dc:a6:32:00:00:02"
+        same_token = document() + f"  '{other}':\n    hostname: pi-2\n    install_token: {TOKEN}\n"
+        self.assertError(same_token, f"devices {MAC}, {other}: install_token: the same value is set for more than one device")
+        same_name = document() + f"  '{other}':\n    hostname: pi-1\n    install_token: other-token-000000000001\n"
+        self.assertError(same_name, f"devices {MAC}, {other}: hostname: pi-1 is set for more than one device")
+
+    def test_yaml_errors_name_the_place_not_the_text(self):
+        text = f"defaults:\n  wifi: {{password: {PASSPHRASE}\ndevices: {{}}\n"
+        errors = self.errors(text)
+        self.assertEqual(len(errors), 1)
+        self.assertRegex(errors[0], r"^not valid YAML: line \d+, column \d+: ")
+        self.assertError("[]", "the file must be a mapping with defaults and devices, YAML read a list")
+        self.assertError("defaults: {}\n", "devices: must be a mapping of device keys to settings, YAML read null")
+
+    def test_a_broken_default_is_reported_once(self):
+        errors = self.errors(document(defaults={"disk": "nvme"}))
+        self.assertEqual(errors, ["defaults: disk: 'nvme' is no disk; use sd or usb"])
+
+    def test_every_problem_is_reported(self):
+        errors = self.errors(document({"disk": "nvme", "channel": "stable", "image": "pi-forge-nixos-ao-rpi3"}))
+        self.assertEqual(len(errors), 3)
+
+    def test_an_empty_device_list_is_valid(self):
+        self.assertEqual(nd.load("devices: {}\n"), {})
+
+    def test_repr_holds_no_secret(self):
+        text = repr(nd.load(document())[MAC])
+        for secret in (HASH, TOKEN, SSID, PASSPHRASE, KEY):
+            self.assertNotIn(secret, text)
+
+
+class Rendering(unittest.TestCase):
+    """The golden files: Imager's own generator wrote expected/ for devices.yaml."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.devices = nd.load_file(FIXTURE / "devices.yaml")
+
+    def test_golden_files(self):
+        expected_dirs = {path.name for path in (FIXTURE / "expected").iterdir()}
+        self.assertEqual(expected_dirs, {device.hostname for device in self.devices.values()})
+        for device in self.devices.values():
+            with self.subTest(device=device.hostname):
+                directory = FIXTURE / "expected" / device.hostname
+                expected = {path.name: path.read_text(encoding="utf-8") for path in directory.iterdir()}
+                self.assertEqual(device.cloud_init(), expected)
+
+    def test_the_fixture_covers_both_families_sudo_and_wifi(self):
+        covered = {(device.image.init_format, device.passwordless_sudo, device.wifi is not None)
+                   for device in self.devices.values()}
+        self.assertEqual(covered, {(init_format, sudo, wifi) for init_format in imager_cloudinit.INIT_FORMATS
+                                   for sudo in (True, False) for wifi in (True, False)})
+
+    def test_user_data_is_cloud_config_yaml(self):
+        for device in self.devices.values():
+            with self.subTest(device=device.hostname):
+                files = device.cloud_init()
+                self.assertTrue(files["user-data"].startswith("#cloud-config\n"))
+                config = yaml.safe_load(files["user-data"])
+                self.assertEqual(config["hostname"], device.hostname)
+                self.assertEqual(config["user"]["ssh_authorized_keys"], list(device.ssh_authorized_keys))
+                self.assertEqual(config["user"]["sudo"], "ALL=(ALL) NOPASSWD:ALL" if device.passwordless_sudo else None)
+                self.assertEqual("network-config" in files, device.wifi is not None)
+                if device.wifi:
+                    wlan = yaml.safe_load(files["network-config"])["network"]["wifis"]["wlan0"]
+                    self.assertEqual(list(wlan["access-points"]), [device.wifi.ssid])
+
+    def test_nixos_reads_the_wifi_of_network_config(self):
+        spec = importlib.util.spec_from_file_location("pi_forge_network", ROOT / "os/nixos/files/pi_forge_network.py")
+        network = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(network)
+        for device in self.devices.values():
+            if device.wifi is None or device.image.init_format != imager_cloudinit.NIXOS:
+                continue
+            with self.subTest(device=device.hostname):
+                files, regdom, skipped = network.wifi_connections(yaml.safe_load(device.cloud_init()["network-config"]))
+                self.assertEqual((len(files), regdom, skipped), (1, device.wifi.country, []))
+                ssid = "".join(f"{byte};" for byte in device.wifi.ssid.encode())
+                self.assertIn(f"ssid={ssid}\n", next(iter(files.values())))
+                self.assertIn(f"psk={device.wifi.password}\n", next(iter(files.values())))
+
+
+class Example(unittest.TestCase):
+    def test_the_example_is_valid_and_holds_placeholders_only(self):
+        devices = nd.load_file(EXAMPLE)
+        self.assertEqual(len(devices), 2)
+        for device in devices.values():
+            self.assertTrue(device.install_token.startswith("placeholder-"))
+            self.assertEqual(device.password_hash, "")
+            for key in device.ssh_authorized_keys:
+                # The all-zero ed25519 key: nobody holds a private key for it.
+                self.assertEqual(key.split()[1], "AAAAC3NzaC1lZDI1NTE5AAAAI" + "A" * 43)
+
+
+class CommandLine(unittest.TestCase):
+    def run_check(self, text):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / nd.SECRET_KEY
+            path.write_text(text, encoding="utf-8")
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = nd.main(["check", str(path)])
+        return code, out.getvalue().replace(str(path), "FILE"), err.getvalue().replace(str(path), "FILE")
+
+    def test_check_lists_devices_without_secrets(self):
+        code, out, err = self.run_check(document())
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out, f"{MAC}: pi-1, pi-forge-nixos-ao-rpi4 (latest) on sd\nFILE: 1 device, valid\n")
+
+    def test_check_fails_with_the_errors(self):
+        code, out, err = self.run_check(document({"disk": "nvme", "install_token": "short"}))
+        self.assertEqual((code, out), (1, ""))
+        self.assertEqual(err, textwrap.dedent(f"""\
+            FILE: device {MAC}: disk: 'nvme' is no disk; use sd or usb
+            FILE: device {MAC}: install_token: must be 22 to 128 letters, digits and . _ ~ -, such as `python3 -c 'import secrets; print(secrets.token_urlsafe(16))'` prints
+            """))
+
+    def test_check_of_a_missing_file(self):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = nd.main(["check", os.devnull + "-missing"])
+        self.assertEqual(code, 1)
+        self.assertIn("cannot read it: FileNotFoundError", err.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -14,6 +14,7 @@ installer and server.
 | --- | --- |
 | `server/` | The container image: Alpine with dnsmasq 2.91 and `pi_forge_netinstall.py` |
 | `chart/` | The Helm chart `pi-forge-netinstall`, which [NNTin/lair.nntin.xyz](https://github.com/NNTin/lair.nntin.xyz) deploys |
+| `devices.example.yaml` | The device settings of the Secret, with placeholders only: [The device settings](#the-device-settings) |
 | `../os/nixos/netinstall/` | The stub installer and the installer ([#55](https://github.com/NNTin/pi-forge/issues/55)): `nix build .#packages.aarch64-linux.netinstall-stub` or `.#packages.aarch64-linux.netinstall-installer` in `os/nixos` |
 | `../.github/workflows/netinstall.yml` | Builds and tests all of them; publishes the image and the chart from `v*` tags and the nightly only |
 
@@ -132,7 +133,7 @@ from anywhere else. It follows a redirect only to that same server, and fails on
 
   ```json
   {
-    "token": "2026-12-29.1",
+    "token": "Xq3dV0yJmB7nT2sKpLw9aA",
     "image": {
       "url": "/images/pi-forge-nixos-ao-rpi4.img.xz",
       "extract_sha256": "<64 lower-case hex digits, from the Imager manifest>",
@@ -146,7 +147,8 @@ from anywhere else. It follows a redirect only to that same server, and fails on
   }
   ```
 
-  - `token`: 1 to 128 printable ASCII characters without spaces.
+  - `token`: 1 to 128 printable ASCII characters without spaces. The device Secret's `install_token`, which
+    [the device settings](#the-device-settings) hold to at least 22 characters.
   - `image.url`: an `http` URL on the server itself, or a path on it. The image is `.img.xz`.
   - `disk`: `sd` or `usb`.
   - `cloud_init`: file name to contents, rendered by [#56](https://github.com/NNTin/pi-forge/issues/56). Only
@@ -176,6 +178,56 @@ Both reports are JSON (`Content-Type: application/json`) and are tried again lik
 **Not tested on a Pi.** The installer has run in VMs only. On the spare Pi 4, a read-only look at `/sys/block` under
 Raspberry Pi OS showed the SD card as the disk scan expects it (`mmcblk0`, card type `SD`, under
 `emmc2bus/fe340000.mmc`). An install on the Pi is the end-to-end test of [#58](https://github.com/NNTin/pi-forge/issues/58).
+
+## The device settings
+
+The settings of every device are in one Kubernetes Secret ([#56](https://github.com/NNTin/pi-forge/issues/56)): its key
+`devices.yaml`, which the chart's `devicesSecret` names. In NNTin/lair.nntin.xyz, `tools/pi-forge/provision-secrets.py`
+turns `~/.config/pi-forge/devices.yaml` (mode 0600) into the Secret `pi-forge-devices`, unchanged. Real values never go
+into this repository or into an image; [`devices.example.yaml`](devices.example.yaml) shows every field with
+placeholders. Check a file before you apply it:
+
+```sh
+python3 shared/netinstall_devices.py check ~/.config/pi-forge/devices.yaml
+```
+
+It lists the devices, or names the device and the field of each problem. It never prints a password hash, a Wi-Fi
+network or passphrase, an install token or a key. `shared/netinstall_devices.py` holds the schema; the server reads the
+Secret with it from [#57](https://github.com/NNTin/pi-forge/issues/57) on.
+
+`defaults` holds what devices share, `devices` each device by its key, the MAC of its Ethernet port in lower case and
+quoted ([#54](https://github.com/NNTin/pi-forge/issues/54)). A device's own value replaces the default as a whole, all of
+`user` or `wifi` included; `null` removes it. Unknown fields are refused.
+
+| Field | Value |
+| --- | --- |
+| `image` | `pi-forge-ao`, `pi-forge-emeet`, `pi-forge-nixos-ao-rpi4` or `pi-forge-nixos-emeet-rpi4`. The Raspberry Pi 3 images are refused. |
+| `channel` | A `v*` release tag, `latest` (the newest `v*` release) or `nightly`. |
+| `disk` | `sd` or `usb`. |
+| `hostname` | Per device only. Lower-case letters, digits and hyphens, unique. |
+| `user.name`, `user.password_hash` | The login user, and optionally a crypt(3) hash such as `mkpasswd -m yescrypt` prints. A plain `password` is refused. |
+| `ssh_authorized_keys` | One or more SSH public keys. SSH takes keys only. |
+| `passwordless_sudo` | `true` or `false` (the default). |
+| `wifi.ssid`, `wifi.password`, `wifi.country` | Optional. Leave `password` out for an open network. |
+| `timezone`, `keyboard` | Optional, as Imager offers them. |
+| `install_token` | Per device only: changing it installs the device again. |
+
+**The install token** also tells the server that an install report comes from the device's installer, and not from a
+LAN peer that knows only the MAC ([#57](https://github.com/NNTin/pi-forge/issues/57#issuecomment-8201537714)): the token
+has to be at least 22 characters of letters, digits and `. _ ~ -`, and differ between devices. Make one with
+`python3 -c 'import secrets; print(secrets.token_urlsafe(16))'` and treat it as secret.
+
+**Rendering.** `shared/imager_cloudinit.py` writes the `user-data` and `network-config` that Raspberry Pi Imager 2.1.0
+writes for the same choices, for the image's `init_format`: `cloudinit-rpi` for Raspberry Pi OS and `cloudinit` for
+NixOS, which reads them through NoCloud. Imager writes the same files for both formats unless it adds a `rpi:` section
+for interfaces, which the Secret doesn't offer. The Raspberry Pi OS boot test writes its files with the same code. The
+golden files in `shared/testdata/netinstall/expected/` come from Imager's own generator, compiled from
+[raspberrypi/rpi-imager](https://github.com/raspberrypi/rpi-imager) at `59702384`; the port matched it on 5000 random
+settings. Unlike Imager, the installer leaves `meta-data` and `cmdline.txt` as the image has them: Imager adds a new
+instance ID, which a freshly written image doesn't need, and the Wi-Fi country, which `network-config` also holds.
+
+NixOS images apply the hostname, the user, its keys and sudo choice, and the Wi-Fi network. Their cloud-init runs no
+`timezone`, `keyboard`, `packages` or `runcmd` (`os/nixos/modules/base.nix`), the same as with Imager.
 
 ## Measured on the spare Pi 4
 
