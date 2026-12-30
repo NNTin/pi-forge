@@ -1,0 +1,277 @@
+"""install_state: the install tokens, the record, a pod restart and the failure limit."""
+import copy
+from http import HTTPStatus
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "shared"))
+
+import dnsmasq_config  # noqa: E402
+from install_state import (  # noqa: E402
+    MAX_ATTEMPTS, Entry, InstallRecord, Installs, Refused, Unavailable, token_sha256,
+)
+from kube_api import Conflict, KubernetesError  # noqa: E402
+import netinstall_devices  # noqa: E402
+
+EXAMPLE = (ROOT / "netinstall" / "devices.example.yaml").read_text(encoding="utf-8")
+ONE, TWO = "dc:a6:32:00:00:01", "dc:a6:32:00:00:02"
+TOKEN_ONE, TOKEN_TWO = "placeholder-token-000000000001", "placeholder-token-000000000002"
+RECORD = "netinstall-installed"
+
+
+def devices(**tokens):
+    """The example's devices, with other install tokens where given."""
+    text = EXAMPLE
+    for old, new in tokens.items():
+        text = text.replace({"one": TOKEN_ONE, "two": TOKEN_TWO}[old], new)
+    return netinstall_devices.load(text)
+
+
+class FakeKube:
+    """The Kubernetes API of the install record, in memory."""
+
+    def __init__(self):
+        self.configmaps = {RECORD: {"metadata": {"name": RECORD, "resourceVersion": "1"}}}
+        self.failures = 0
+        self.conflicts = 0
+        self.puts = 0
+
+    def _fail(self):
+        if self.failures:
+            self.failures -= 1
+            raise KubernetesError("HTTP 500: etcdserver: timeout", 500)
+
+    def get_configmap(self, name):
+        self._fail()
+        return copy.deepcopy(self.configmaps[name])
+
+    def replace_configmap(self, configmap):
+        self._fail()
+        current = self.configmaps[configmap["metadata"]["name"]]
+        if self.conflicts or configmap["metadata"]["resourceVersion"] != current["metadata"]["resourceVersion"]:
+            self.conflicts = max(0, self.conflicts - 1)
+            current["metadata"]["resourceVersion"] = str(int(current["metadata"]["resourceVersion"]) + 1)
+            raise Conflict("HTTP 409: the object has been modified", 409)
+        self.puts += 1
+        stored = copy.deepcopy(configmap)
+        stored["metadata"]["resourceVersion"] = str(int(current["metadata"]["resourceVersion"]) + 1)
+        self.configmaps[RECORD] = stored
+        return copy.deepcopy(stored)
+
+    def data(self):
+        return {key: json.loads(value) for key, value in (self.configmaps[RECORD].get("data") or {}).items()}
+
+
+class InstallsTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.hosts_path = Path(temp.name) / "install-hosts"
+        self.kube = FakeKube()
+        self.logs = []
+        self.reloads = 0
+        self.installs = self.pod()
+
+    def log(self, event, **fields):
+        self.logs.append({"event": event, **fields})
+
+    def reload(self):
+        self.reloads += 1
+
+    def pod(self, settings=None):
+        """A server as a new pod starts it: the same record, nothing else."""
+        hosts = dnsmasq_config.Hosts(self.hosts_path, self.log)
+        hosts.set(())
+        hosts.started(self.reload)
+        installs = Installs(InstallRecord(self.kube, RECORD, self.log), hosts, self.log)
+        installs.load_record()
+        installs.set_devices(settings if settings is not None else devices())
+        return installs
+
+    def answered(self):
+        return [line.split(",")[0] for line in self.hosts_path.read_text().splitlines()]
+
+    def attempt(self, mac=ONE, installs=None):
+        installs = installs or self.installs
+        device = installs.begin(mac)
+        return installs.start(mac, device, "sha-" + mac)
+
+    def test_every_device_without_a_record_has_a_pending_install(self):
+        self.assertEqual(self.answered(), [ONE, TWO])
+        self.assertEqual(self.installs.state(ONE), ("pending", 0))
+
+    def test_nobody_gets_an_answer_before_the_record_is_read(self):
+        self.kube.failures = 1
+        hosts = dnsmasq_config.Hosts(self.hosts_path, self.log)
+        installs = Installs(InstallRecord(self.kube, RECORD, self.log), hosts, self.log)
+        installs.set_devices(devices())
+        with self.assertRaises(KubernetesError):
+            installs.load_record()
+        self.assertEqual(self.answered(), [])
+        with self.assertRaises(Unavailable):
+            installs.begin(ONE)
+        with self.assertRaises(Unavailable):
+            installs.done(ONE, TOKEN_ONE)
+        installs.load_record()
+        self.assertEqual(self.answered(), [ONE, TWO])
+
+    def test_done_stops_the_answers_until_the_token_changes(self):
+        self.assertEqual(self.attempt(), 1)
+        self.assertTrue(self.installs.done(ONE, TOKEN_ONE))
+        self.assertEqual(self.answered(), [TWO])
+        self.assertEqual(self.installs.state(ONE), ("installed", 1))
+        with self.assertRaises(Refused) as refused:
+            self.installs.begin(ONE)
+        self.assertEqual(refused.exception.status, HTTPStatus.NOT_FOUND)
+        self.assertIn("installed", refused.exception.text)
+        # A second report changes nothing.
+        self.assertFalse(self.installs.done(ONE, TOKEN_ONE))
+        # A new token is a new install.
+        self.installs.set_devices(devices(one="a-new-token-for-device-1"))
+        self.assertEqual(self.answered(), [ONE, TWO])
+        self.assertEqual(self.installs.state(ONE), ("pending", 0))
+
+    def test_dnsmasq_rereads_its_file_on_each_change(self):
+        reloads = self.reloads
+        self.attempt()
+        self.assertEqual(self.reloads, reloads)
+        self.installs.done(ONE, TOKEN_ONE)
+        self.assertEqual(self.reloads, reloads + 1)
+        self.assertIn({"event": "answering", "devices": [TWO]}, self.logs)
+
+    def test_the_record_holds_the_token_digest_only(self):
+        self.attempt()
+        self.installs.done(ONE, TOKEN_ONE)
+        self.assertEqual(self.kube.data(), {
+            "dc-a6-32-00-00-01": {"token_sha256": token_sha256(TOKEN_ONE), "attempts": 1, "done": True},
+        })
+        self.assertNotIn(TOKEN_ONE, json.dumps(self.kube.configmaps))
+
+    def test_a_pod_restart_never_installs_a_device_again(self):
+        self.attempt()
+        self.installs.done(ONE, TOKEN_ONE)
+        self.attempt(TWO)
+        restarted = self.pod()
+        self.assertEqual(restarted.state(ONE), ("installed", 1))
+        # The attempt of device 2 still counts.
+        self.assertEqual(restarted.state(TWO), ("pending", 1))
+        self.assertEqual(self.answered(), [TWO])
+
+    def test_three_failed_attempts_stop_the_answers_until_the_token_changes(self):
+        for number in range(1, MAX_ATTEMPTS + 1):
+            self.assertEqual(self.answered(), [ONE, TWO])
+            self.assertEqual(self.attempt(), number)
+            self.assertEqual(self.installs.failed(ONE, TOKEN_ONE), number)
+        self.assertEqual(self.answered(), [TWO])
+        self.assertEqual(self.installs.state(ONE), ("failed", 3))
+        with self.assertRaises(Refused) as refused:
+            self.installs.begin(ONE)
+        self.assertIn("failed 3 install attempts", refused.exception.text)
+        # Also after a pod restart.
+        restarted = self.pod()
+        self.assertEqual(restarted.state(ONE), ("failed", 3))
+        restarted.set_devices(devices(one="a-new-token-for-device-1"))
+        self.assertEqual(self.answered(), [ONE, TWO])
+        self.assertEqual(self.attempt(installs=restarted), 1)
+
+    def test_an_attempt_that_never_reported_counts_as_failed(self):
+        # The installer died without a report; the device asks again.
+        self.attempt()
+        self.attempt()
+        self.assertEqual(self.installs.state(ONE), ("pending", 2))
+        self.attempt()
+        self.assertEqual(self.installs.state(ONE), ("failed", 3))
+
+    def test_the_last_attempt_may_still_succeed(self):
+        for _ in range(MAX_ATTEMPTS):
+            self.attempt()
+        self.assertTrue(self.installs.done(ONE, TOKEN_ONE))
+        self.assertEqual(self.installs.state(ONE), ("installed", 3))
+
+    def test_reports_need_the_device_token(self):
+        self.attempt()
+        for mac, token, status in (
+            (ONE, TOKEN_TWO, HTTPStatus.FORBIDDEN),
+            (ONE, "placeholder-token-00000000000", HTTPStatus.FORBIDDEN),
+            ("dc:a6:32:00:00:09", TOKEN_ONE, HTTPStatus.NOT_FOUND),
+        ):
+            with self.subTest(mac=mac, token=token):
+                with self.assertRaises(Refused) as refused:
+                    self.installs.done(mac, token)
+                self.assertEqual(refused.exception.status, status)
+                with self.assertRaises(Refused):
+                    self.installs.failed(mac, token)
+                # The message never holds a token.
+                self.assertNotIn(token, refused.exception.text)
+        self.assertEqual(self.installs.state(ONE), ("pending", 1))
+        self.assertEqual(self.answered(), [ONE, TWO])
+
+    def test_a_device_removed_from_the_settings_gets_nothing(self):
+        only_two = {TWO: devices()[TWO]}
+        self.installs.set_devices(only_two)
+        self.assertEqual(self.answered(), [TWO])
+        with self.assertRaises(Refused) as refused:
+            self.installs.begin(ONE)
+        self.assertIn("not in the device settings", refused.exception.text)
+        self.installs.set_devices({})
+        self.assertEqual(self.answered(), [])
+
+    def test_an_invalid_record_entry_blocks_its_device(self):
+        self.kube.configmaps[RECORD]["data"] = {"dc-a6-32-00-00-01": "{\"done\": true}", "unrelated": "x"}
+        installs = self.pod()
+        self.assertEqual(installs.state(ONE), ("invalid", 0))
+        self.assertEqual(self.answered(), [TWO])
+        self.assertEqual([line["event"] for line in self.logs if line.get("device") == ONE], ["record-invalid"])
+        with self.assertRaises(Refused) as refused:
+            installs.begin(ONE)
+        self.assertIn("not valid", refused.exception.text)
+
+    def test_a_conflict_reads_the_record_again(self):
+        self.kube.conflicts = 1
+        self.assertEqual(self.attempt(), 1)
+        self.assertEqual(self.kube.data()["dc-a6-32-00-00-01"]["attempts"], 1)
+
+    def test_an_attempt_the_record_cannot_hold_is_not_handed_out(self):
+        self.kube.failures = 1
+        with self.assertRaises(Unavailable):
+            self.attempt()
+        self.assertEqual(self.installs.state(ONE), ("pending", 0))
+        self.assertEqual(self.installs.handed, {})
+        self.assertEqual(self.logs[-1]["event"], "record-failed")
+
+    def test_settings_that_change_during_an_attempt(self):
+        device = self.installs.begin(ONE)
+        self.installs.set_devices(devices(one="a-new-token-for-device-1"))
+        with self.assertRaises(Unavailable):
+            self.installs.start(ONE, device, "sha")
+        self.assertEqual(self.kube.puts, 0)
+
+    def test_the_wanted_images_are_those_of_pending_installs(self):
+        self.attempt(ONE)
+        self.attempt(TWO)
+        self.assertEqual(self.installs.wanted_images(), {"sha-" + ONE, "sha-" + TWO})
+        self.installs.done(ONE, TOKEN_ONE)
+        self.assertEqual(self.installs.wanted_images(), {"sha-" + TWO})
+
+
+class EntryTest(unittest.TestCase):
+    def test_round_trip(self):
+        entry = Entry(token_sha256="a" * 64, attempts=2, done=False)
+        self.assertEqual(Entry.from_text(entry.to_text()), entry)
+
+    def test_invalid_entries(self):
+        for text in ("", "[]", "{}", '{"token_sha256": "x", "attempts": 0, "done": false}',
+                     json.dumps({"token_sha256": "a" * 64, "attempts": -1, "done": False}),
+                     json.dumps({"token_sha256": "a" * 64, "attempts": True, "done": False}),
+                     json.dumps({"token_sha256": "a" * 64, "attempts": 0, "done": "yes"}),
+                     json.dumps({"token_sha256": "a" * 64, "attempts": 0, "done": False, "more": 1})):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                Entry.from_text(text)
+
+
+if __name__ == "__main__":
+    unittest.main()

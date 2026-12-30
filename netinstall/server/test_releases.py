@@ -1,0 +1,133 @@
+"""releases: channel resolution against a fake GitHub."""
+import hashlib
+import unittest
+
+import fake_services
+from releases import GitHub, ReleaseError, Releases, parse_sums, select_latest
+
+NIXOS = "pi-forge-nixos-ao-rpi4.img.xz"
+RASPIOS = "pi-forge-ao.img.xz"
+
+
+def images(tag):
+    return {name: f"{tag}:{name}".encode() * 100 for name in (NIXOS, RASPIOS)}
+
+
+class ReleasesTest(unittest.TestCase):
+    def setUp(self):
+        self.fakes = fake_services.Fakes()
+        self.fakes.releases = [
+            fake_services.pi_forge_release("v0.3.0", images("v0.3.0"), "2026-12-22T10:39:01Z", id=3),
+            fake_services.pi_forge_release("v0.3.1", images("v0.3.1"), "2026-12-29T13:34:59Z", id=4),
+            # The nightly is newer, but no v* release.
+            fake_services.pi_forge_release("nightly", images("nightly"), "2026-12-30T03:00:00Z", id=5),
+        ]
+        server = fake_services.start(self.fakes)
+        self.addCleanup(fake_services.stop, server)
+        self.now = 0
+        self.releases = Releases(GitHub(self.fakes.base_url, "NNTin/pi-forge"), ttl=300, clock=lambda: self.now)
+
+    def image(self, channel, name=NIXOS, init_format="cloudinit"):
+        return self.releases.image(channel, name, init_format)
+
+    def test_a_tag(self):
+        image = self.image("v0.3.0")
+        data = images("v0.3.0")[NIXOS]
+        self.assertEqual((image.tag, image.name, image.size), ("v0.3.0", NIXOS, len(data)))
+        self.assertEqual(image.sha256, hashlib.sha256(data).hexdigest())
+        self.assertEqual((image.extract_sha256, image.extract_size), fake_services.extract_of(data))
+        self.assertEqual(image.url, f"{self.fakes.base_url}/download/v0.3.0/{NIXOS}")
+
+    def test_latest_is_the_newest_published_v_release(self):
+        self.assertEqual(self.image("latest").tag, "v0.3.1")
+        # A draft is not published.
+        draft = fake_services.pi_forge_release("v0.4.0", images("v0.4.0"), "2026-12-31T00:00:00Z", id=6)
+        draft.draft = True
+        self.fakes.releases.append(draft)
+        self.now += 301
+        self.assertEqual(self.image("latest").tag, "v0.3.1")
+
+    def test_nightly(self):
+        self.assertEqual(self.image("nightly").tag, "nightly")
+
+    def test_each_family_has_its_manifest(self):
+        image = self.image("v0.3.1", RASPIOS, "cloudinit-rpi")
+        self.assertEqual(image.extract_size, fake_services.extract_of(images("v0.3.1")[RASPIOS])[1])
+        with self.assertRaises(ReleaseError) as error:
+            self.image("v0.3.1", RASPIOS, "cloudinit")
+        self.assertIn("init_format", str(error.exception))
+
+    def test_a_channel_is_kept_for_the_ttl(self):
+        self.image("latest")
+        self.image("latest", RASPIOS, "cloudinit-rpi")
+        self.assertEqual(self.fakes.api_requests, ["/releases"])
+        self.now += 301
+        self.image("latest")
+        self.assertEqual(len(self.fakes.api_requests), 2)
+
+    def test_a_new_nightly_is_seen_after_the_ttl(self):
+        first = self.image("nightly")
+        self.fakes.releases[2] = fake_services.pi_forge_release("nightly", images("nightly-2"), "2026-12-31T03:00:00Z", id=7)
+        self.assertEqual(self.image("nightly"), first)
+        self.now += 301
+        self.assertNotEqual(self.image("nightly").sha256, first.sha256)
+
+    def test_missing_releases_and_images(self):
+        for channel, name, message in (
+            ("v9.9.9", NIXOS, "there is no release v9.9.9"),
+            ("v0.3.1", "pi-forge-nixos-emeet-rpi4.img.xz", "release v0.3.1 has no pi-forge-nixos-emeet-rpi4.img.xz"),
+        ):
+            with self.subTest(channel=channel), self.assertRaises(ReleaseError) as error:
+                self.image(channel, name)
+            self.assertEqual(str(error.exception), message)
+            self.assertFalse(error.exception.transient)
+        self.fakes.releases = []
+        with self.assertRaises(ReleaseError) as error:
+            self.image("latest")
+        self.assertIn("no published v* release", str(error.exception))
+
+    def test_a_release_whose_files_disagree(self):
+        release = self.fakes.releases[1]
+        sums = release.assets["SHA256SUMS"].decode()
+        # A manifest that is not the one SHA256SUMS lists.
+        release.assets["pi-forge-nixos.rpi-imager-manifest"] += b" "
+        with self.assertRaises(ReleaseError) as error:
+            self.image("v0.3.1")
+        self.assertIn("does not match its SHA256SUMS", str(error.exception))
+        # An image that SHA256SUMS doesn't list.
+        release.assets = fake_services.pi_forge_release("v0.3.1", images("v0.3.1")).assets
+        release.assets["SHA256SUMS"] = "".join(line + "\n" for line in release.assets["SHA256SUMS"].decode().splitlines()
+                                               if not line.endswith(NIXOS)).encode()
+        self.assertNotEqual(sums, release.assets["SHA256SUMS"].decode())
+        self.now += 301
+        with self.assertRaises(ReleaseError) as error:
+            self.image("v0.3.1")
+        self.assertIn("does not list", str(error.exception))
+
+    def test_github_unreachable_is_transient(self):
+        releases = Releases(GitHub("http://127.0.0.1:9", "NNTin/pi-forge", timeout=2))
+        with self.assertRaises(ReleaseError) as error:
+            releases.image("latest", NIXOS, "cloudinit")
+        self.assertTrue(error.exception.transient)
+
+
+class HelpersTest(unittest.TestCase):
+    def test_select_latest(self):
+        releases = [
+            {"id": 1, "tag_name": "v0.1.0", "draft": False, "published_at": "2026-12-18T14:43:53Z"},
+            {"id": 2, "tag_name": "nightly", "draft": False, "published_at": "2026-12-30T00:00:00Z"},
+            {"id": 3, "tag_name": "v0.2.0", "draft": True, "published_at": None},
+            {"id": 4, "tag_name": "v0.1.1", "draft": False, "published_at": "2026-12-18T15:32:32Z"},
+        ]
+        self.assertEqual(select_latest(releases)["tag_name"], "v0.1.1")
+        self.assertIsNone(select_latest(releases[1:3]))
+
+    def test_parse_sums(self):
+        digest = "a" * 64
+        self.assertEqual(parse_sums(f"{digest}  x.img.xz\n{digest} *y\n\n"), {"x.img.xz": digest, "y": digest})
+        with self.assertRaises(ReleaseError):
+            parse_sums("not a line\n")
+
+
+if __name__ == "__main__":
+    unittest.main()

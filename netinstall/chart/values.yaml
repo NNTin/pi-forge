@@ -10,32 +10,34 @@ image:
 # Pull secrets of the image, such as [{name: ghcr-read}].
 imagePullSecrets: []
 
-# The LAN interface of the node that dnsmasq and the HTTP endpoint listen on,
+# The node the pod runs on, such as {kubernetes.io/hostname: nuc-server}:
+# one on the LAN segment of the Pis. Empty: any node.
+nodeSelector: {}
+
+# The LAN interface of the node that dnsmasq and the HTTP service listen on,
 # such as enp89s0. Required: with hostNetwork, listening everywhere would also
 # answer on Wi-Fi, VPN and pod interfaces.
 interface: ""
 
-# The TCP port of the HTTP endpoint on the interface's address.
+# The LAN, such as 192.168.0.0/24. The server refuses to start when the
+# interface is on another network, and the HTTP service answers clients of
+# this network only. Empty: the network of the interface's IPv4 address.
+subnet: ""
+
+# The TCP port of the HTTP service on the interface's address.
 httpPort: 8067
 
 # The Secret with the device settings (pi-forge#56): its key devices.yaml,
-# as netinstall/devices.example.yaml shows. Optional: the server
-# starts without it, and the Secret may be created later.
+# as netinstall/devices.example.yaml shows. Optional: the server starts
+# without it and answers nobody, and picks the Secret up once it exists, and
+# every change of it, without a restart.
 devicesSecret: ""
 
-# The image cache, an emptyDir: every new pod starts with an empty one.
+# The image cache, an emptyDir: every new pod starts with an empty one. The
+# server keeps the images within this size; the four Pi 4 images of one
+# release take about 4.2 GiB.
 cache:
   sizeLimit: 10Gi
-
-# Until the device Secret exists (pi-forge#56), the devices that get the stub
-# installer, by MAC. Every other device gets no answer from the pod and boots
-# from its local disk. Empty: nobody gets an answer.
-stub:
-  macs: []
-  # What the stub does once it reported: poweroff, or reboot, which lets an
-  # agent test a device it cannot power on again. Each device gets the stub
-  # once per pod start, so after the reboot it boots from its own disk.
-  after: poweroff
 
 resources:
   requests:

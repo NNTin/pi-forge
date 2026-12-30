@@ -134,13 +134,31 @@ class ChartTest(unittest.TestCase):
         self.assertEqual(binding["subjects"], [{"kind": "ServiceAccount", "name": "netinstall", "namespace": "pi-forge"}])
         self.assertEqual(self.pod["serviceAccountName"], "netinstall")
 
-    def test_nobody_gets_the_stub_by_default(self):
-        self.assertEqual(self.env()["PI_FORGE_STUB_MACS"], "")
-        self.assertEqual(self.env()["PI_FORGE_STUB_AFTER"], "poweroff")
-        pod = objects({**RELEASE_VALUES, "stub": {"macs": ["dc:a6:32:00:00:01", "dc:a6:32:00:00:02"], "after": "reboot"}})
-        container = pod["Deployment", "netinstall"]["spec"]["template"]["spec"]["containers"][0]
-        self.assertEqual(self.env(container)["PI_FORGE_STUB_MACS"], "dc:a6:32:00:00:01,dc:a6:32:00:00:02")
-        self.assertEqual(self.env(container)["PI_FORGE_STUB_AFTER"], "reboot")
+    def test_the_server_can_read_the_secret_and_its_token(self):
+        # The server drops to dnsmasq's user, 100:101 in the image.
+        self.assertEqual(self.pod["securityContext"]["fsGroup"], 101)
+        volumes = {volume["name"]: volume for volume in self.pod["volumes"]}
+        self.assertEqual(volumes["devices"]["secret"]["defaultMode"], 0o440)
+        self.assertTrue(self.pod["automountServiceAccountToken"])
+
+    def test_subnet_node_selector_and_cache_size(self):
+        env = self.env()
+        self.assertEqual(env["PI_FORGE_SUBNET"], "")
+        self.assertEqual(env["PI_FORGE_CACHE_SIZE"], "10Gi")
+        self.assertNotIn("nodeSelector", self.pod)
+        pod = objects({**RELEASE_VALUES, "subnet": "192.168.0.0/24", "cache": {"sizeLimit": "20Gi"},
+                       "nodeSelector": {"kubernetes.io/hostname": "nuc-server"}})["Deployment", "netinstall"]
+        spec = pod["spec"]["template"]["spec"]
+        self.assertEqual(spec["nodeSelector"], {"kubernetes.io/hostname": "nuc-server"})
+        env = self.env(spec["containers"][0])
+        self.assertEqual((env["PI_FORGE_SUBNET"], env["PI_FORGE_CACHE_SIZE"]), ("192.168.0.0/24", "20Gi"))
+        volumes = {volume["name"]: volume for volume in spec["volumes"]}
+        self.assertEqual(volumes["cache"]["emptyDir"]["sizeLimit"], "20Gi")
+
+    def test_no_stub_settings_are_left(self):
+        self.assertFalse([name for name in self.env() if "STUB" in name])
+        values = yaml.safe_load((CHART / "values.yaml").read_text(encoding="utf-8"))
+        self.assertNotIn("stub", values)
 
     def test_the_image_is_pinned_by_digest_when_given(self):
         self.assertEqual(self.container["image"], "ghcr.io/nntin/pi-forge-netinstall:0.0.0-dev")

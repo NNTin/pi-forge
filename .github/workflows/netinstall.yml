@@ -1,8 +1,8 @@
 name: Network install server
 
-# The server of the Raspberry Pi 4 network install (pi-forge#30, #54): the
-# stub installer from the NixOS flake, the container image with dnsmasq and
-# the HTTP endpoint, and the Helm chart that NNTin/lair.nntin.xyz deploys.
+# The server of the Raspberry Pi 4 network install (pi-forge#30, #57): the
+# installer from the NixOS flake, the container image with dnsmasq and the
+# HTTP service, and the Helm chart that NNTin/lair.nntin.xyz deploys.
 #
 # Every run builds and tests all three. Only two kinds of run publish them to
 # GitHub Container Registry, and then move the chart's OCI tag `deploy`,
@@ -78,45 +78,9 @@ jobs:
           } >>"$GITHUB_OUTPUT"
           echo "version=$version publish=$publish"
 
-  # The stub installer: Pi 4 firmware, config.txt, kernel and initramfs.
-  stub:
-    name: Build the stub installer
-    needs: source
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: cachix/install-nix-action@v32
-        with:
-          extra_nix_config: |
-            experimental-features = nix-command flakes
-            accept-flake-config = true
-
-      - name: Build the stub installer from the flake
-        working-directory: os/nixos
-        run: |
-          set -euo pipefail
-          nix build --print-build-logs --out-link stub .#packages.aarch64-linux.netinstall-stub
-          mkdir "$RUNNER_TEMP/stub"
-          cp -L stub/* "$RUNNER_TEMP/stub/"
-          for file in start4.elf fixup4.dat bcm2711-rpi-4-b.dtb config.txt kernel8.img initrd.img cmdline.txt; do
-            test -s "$RUNNER_TEMP/stub/$file"
-          done
-          ls -l "$RUNNER_TEMP/stub"
-          du -sh "$RUNNER_TEMP/stub"
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: netinstall-stub
-          path: ${{ runner.temp }}/stub/
-          if-no-files-found: error
-          retention-days: 7
-
-  # The installer (pi-forge#55): the same boot files with the installer's
-  # initramfs. The build runs pi-forge-install's unit tests on ARM. The
-  # server image ships the stub until the server serves installs (#57), so
-  # this only builds it; nixos check boots it in VMs.
+  # The installer (pi-forge#55): Pi 4 firmware, config.txt, kernel and the
+  # installer's initramfs. The build runs pi-forge-install's unit tests on
+  # ARM; nixos check boots it in VMs. The server image serves it over TFTP.
   installer:
     name: Build the installer
     needs: source
@@ -136,11 +100,20 @@ jobs:
         run: |
           set -euo pipefail
           nix build --print-build-logs --out-link installer .#packages.aarch64-linux.netinstall-installer
+          mkdir "$RUNNER_TEMP/installer"
+          cp -L installer/* "$RUNNER_TEMP/installer/"
           for file in start4.elf fixup4.dat bcm2711-rpi-4-b.dtb config.txt kernel8.img initrd.img cmdline.txt; do
-            test -s "installer/$file"
+            test -s "$RUNNER_TEMP/installer/$file"
           done
-          ls -lL installer/
-          du -shL installer/
+          ls -l "$RUNNER_TEMP/installer"
+          du -sh "$RUNNER_TEMP/installer"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: netinstall-installer
+          path: ${{ runner.temp }}/installer/
+          if-no-files-found: error
+          retention-days: 7
 
   chart:
     name: Check the Helm chart
@@ -171,12 +144,14 @@ jobs:
           helm package netinstall/chart --version "$VERSION" --app-version "$VERSION" --destination "$RUNNER_TEMP"
           helm show chart "$RUNNER_TEMP/$CHART-$VERSION.tgz"
 
-  # Builds the image with the stub, starts it on the runner as the chart
-  # starts it (host network, read-only, exactly the five capabilities) and
-  # checks the ports, the TFTP files and the HTTP endpoint.
+  # Builds the image with the installer, starts it on the runner as the
+  # chart starts it (host network, read-only, exactly the five capabilities)
+  # against fakes of GitHub and the Kubernetes API over TLS
+  # (netinstall/server/fake_services.py), and runs an install's HTTP side:
+  # the settings, the image, done, and a restart that installs nothing again.
   image:
     name: Build and test the server image
-    needs: [source, stub]
+    needs: [source, installer]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -184,8 +159,8 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
-          name: netinstall-stub
-          path: netinstall/server/stub
+          name: netinstall-installer
+          path: netinstall/server/installer
 
       - name: Build the image
         env:
@@ -193,24 +168,62 @@ jobs:
           COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
-          docker build netinstall/server --tag "pi-forge-netinstall:$VERSION" \
+          docker build netinstall/server --build-context shared=shared --tag "pi-forge-netinstall:$VERSION" \
             --label "org.opencontainers.image.version=$VERSION" \
             --label "org.opencontainers.image.revision=$COMMIT"
           docker image ls pi-forge-netinstall
+
+      - name: Start the fakes of GitHub and the Kubernetes API
+        run: |
+          set -euo pipefail
+          iface=$(ip -4 route show default | awk '{print $5; exit}')
+          address=$(ip -4 -o addr show dev "$iface" | awk '{split($4, a, "/"); print a[1]; exit}')
+          echo "interface $iface, address $address"
+          {
+            echo "IFACE=$iface"
+            echo "ADDRESS=$address"
+          } >>"$GITHUB_ENV"
+          fake=$RUNNER_TEMP/fake
+          mkdir -p "$fake/account" "$fake/devices"
+          # A CA of this run only, and the fakes' certificate for the address.
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
+            -subj /CN=fake-ca -keyout "$fake/ca.key" -out "$fake/account/ca.crt"
+          openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj /CN=fake \
+            -keyout "$fake/key.pem" -out "$fake/csr.pem"
+          openssl x509 -req -in "$fake/csr.pem" -CA "$fake/account/ca.crt" -CAkey "$fake/ca.key" \
+            -CAcreateserial -days 1 -extfile <(echo "subjectAltName=IP:$address") -out "$fake/cert.pem"
+          echo fake-token >"$fake/account/token"
+          echo pi-forge >"$fake/account/namespace"
+          # The example's devices: 1 installs latest, 2 nightly. The files
+          # are 0644 here; in the pod the chart's fsGroup makes them
+          # readable for the server.
+          cp netinstall/devices.example.yaml "$fake/devices/devices.yaml"
+          chmod 0644 "$fake"/account/* "$fake/devices/devices.yaml"
+          python3 netinstall/server/fake_services.py "$address" 8443 "$fake/cert.pem" "$fake/key.pem" \
+            --release v0.9.0 --release nightly --configmap netinstall-installed >"$fake/fake.log" 2>&1 &
+          for _ in $(seq 30); do
+            curl -fsS --cacert "$fake/account/ca.crt" "https://$address:8443/repos/NNTin/pi-forge/releases" >/dev/null && break
+            sleep 1
+          done
+          curl -fsS --cacert "$fake/account/ca.crt" "https://$address:8443/repos/NNTin/pi-forge/releases" | jq -r '.[].tag_name'
 
       - name: Start the server as the chart starts it
         env:
           VERSION: ${{ needs.source.outputs.version }}
         run: |
           set -euo pipefail
-          iface=$(ip -4 route show default | awk '{print $5; exit}')
-          address=$(ip -4 -o addr show dev "$iface" | awk '{split($4, a, "/"); print a[1]; exit}')
-          echo "interface $iface, address $address"
+          fake=$RUNNER_TEMP/fake
           docker run --detach --name netinstall --network host \
-            --read-only --tmpfs /srv/tftp --tmpfs /run/pi-forge --tmpfs /tmp \
+            --read-only --tmpfs /srv/tftp --tmpfs /run/pi-forge --tmpfs /tmp --tmpfs /var/cache/pi-forge \
             --user 0:0 --security-opt no-new-privileges --cap-drop ALL \
             --cap-add NET_BIND_SERVICE --cap-add NET_RAW --cap-add NET_ADMIN --cap-add SETUID --cap-add SETGID \
-            --env "PI_FORGE_INTERFACE=$iface" --env PI_FORGE_STUB_MACS=02:00:00:00:00:01 \
+            --volume "$fake/account:/var/run/secrets/kubernetes.io/serviceaccount:ro" \
+            --volume "$fake/devices:/etc/pi-forge/devices:ro" \
+            --env "PI_FORGE_INTERFACE=$IFACE" --env PI_FORGE_INSTALL_RECORD=netinstall-installed \
+            --env PI_FORGE_CACHE=/var/cache/pi-forge --env PI_FORGE_CACHE_SIZE=1Gi \
+            --env "KUBERNETES_SERVICE_HOST=$ADDRESS" --env KUBERNETES_SERVICE_PORT=8443 \
+            --env "PI_FORGE_GITHUB_API=https://$ADDRESS:8443" \
+            --env SSL_CERT_FILE=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt \
             "pi-forge-netinstall:$VERSION"
           for _ in $(seq 30); do
             docker exec netinstall /usr/local/bin/pi-forge-netinstall health && break
@@ -218,39 +231,91 @@ jobs:
           done
           docker exec netinstall /usr/local/bin/pi-forge-netinstall health
 
-      - name: Check the ports, TFTP and HTTP
+      - name: Check the ports, TFTP and the install
         run: |
           set -euo pipefail
-          address=$(docker exec netinstall cat /run/pi-forge/http-address)
-          address=${address%:*}
+          fake=$RUNNER_TEMP/fake
+          one=dc:a6:32:00:00:01 two=dc:a6:32:00:00:02 token=placeholder-token-000000000001
+          server=http://$ADDRESS:8067
+          hosts() { docker exec netinstall cat /run/pi-forge/install-hosts; }
           sudo ss -lunp | tee udp.txt
           sudo ss -ltnp | tee tcp.txt
           for port in 67 69 4011; do
             grep -E ":$port\s.*dnsmasq" udp.txt
           done
-          grep -E "$address:8067\s" tcp.txt
+          grep -E "$ADDRESS:8067\s" tcp.txt
           # TFTP on the interface's IPv4 address only: not loopback, not IPv6.
-          grep -E "$address:69\s.*dnsmasq" udp.txt
+          grep -E "$ADDRESS:69\s.*dnsmasq" udp.txt
           if grep -E "(127\.0\.0\.1|\]):69\s" udp.txt; then
-            echo "dnsmasq listens on more than $address" >&2
+            echo "dnsmasq listens on more than $ADDRESS" >&2
             exit 1
           fi
-          # The stub, with the kernel command line that names this server.
-          curl -fsS "tftp://$address/config.txt" | grep -Fx 'arm_64bit=1'
-          curl -fsS "tftp://$address/cmdline.txt" | grep -F "pi_forge.server=$address:8067"
-          curl -fsS "tftp://$address/start4.elf" -o start4.elf && test -s start4.elf
-          # The listed device gets the stub until it reports, then no answer.
-          docker exec netinstall cat /run/pi-forge/stub-hosts | grep -Fx '02:00:00:00:00:01,set:pi-forge-stub'
-          code=$(curl -sS -o /dev/null -w '%{http_code}' "http://$address:8067/stub-up?serial=10000000abcdef01&mac=02:00:00:00:00:01&uptime=4.5")
+          # The installer, with the kernel command line that names this server.
+          curl -fsS "tftp://$ADDRESS/config.txt" | grep -Fx 'arm_64bit=1'
+          curl -fsS "tftp://$ADDRESS/cmdline.txt" | grep -F "pi_forge.server=$ADDRESS:8067"
+          curl -fsS "tftp://$ADDRESS/initrd.img" -o initrd.img && test -s initrd.img
+
+          # Both devices have a pending install, once the server read its
+          # record and the Secret.
+          for _ in $(seq 30); do
+            [[ $(hosts | wc -l) == 2 ]] && break
+            sleep 1
+          done
+          hosts | tee hosts.txt
+          diff hosts.txt - <<<"$one,set:pi-forge-install
+          $two,set:pi-forge-install"
+
+          # The settings, then the image, which matches SHA256SUMS.
+          curl -fsS "$server/install?mac=$one&serial=10000000ad0e968c" -o install.json
+          jq -e --arg token "$token" '.token == $token and .disk == "sd" and
+            (.cloud_init | keys) == ["network-config", "user-data"]' install.json
+          url=$(jq -r .image.url install.json)
+          [[ $url == /images/*/pi-forge-nixos-ao-rpi4.img.xz?mac=$one ]]
+          curl -fsS "$server$url" -o pi-forge-nixos-ao-rpi4.img.xz
+          curl -fsS --cacert "$fake/account/ca.crt" "https://$ADDRESS:8443/download/v0.9.0/SHA256SUMS" -o SHA256SUMS
+          grep -F '  pi-forge-nixos-ao-rpi4.img.xz' SHA256SUMS | sha256sum -c -
+
+          # Reports need the token; done ends the answers for device 1.
+          code=$(curl -sS -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' \
+            --data "{\"mac\": \"$one\", \"token\": \"placeholder-token-000000000002\"}" "$server/install/done")
+          test "$code" = 403
+          code=$(curl -sS -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' \
+            --data "{\"mac\": \"$one\", \"serial\": \"10000000ad0e968c\", \"token\": \"$token\"}" "$server/install/done")
           test "$code" = 204
-          test -z "$(docker exec netinstall cat /run/pi-forge/stub-hosts)"
-          docker exec netinstall /usr/local/bin/pi-forge-netinstall health
+          test "$(hosts)" = "$two,set:pi-forge-install"
+          # The record holds the token's SHA-256, not the token.
+          digest=$(python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest())' "$token")
+          curl -fsS --cacert "$fake/account/ca.crt" -H 'Authorization: Bearer fake-token' \
+            "https://$ADDRESS:8443/api/v1/namespaces/pi-forge/configmaps/netinstall-installed" |
+            jq -e --arg digest "$digest" \
+              '.data["dc-a6-32-00-00-01"] | fromjson | . == {"token_sha256": $digest, "attempts": 1, "done": true}'
+
+          # A restart never installs device 1 again.
+          docker restart netinstall
+          for _ in $(seq 30); do
+            docker exec netinstall /usr/local/bin/pi-forge-netinstall health && [[ -n $(hosts) ]] && break
+            sleep 1
+          done
+          test "$(hosts)" = "$two,set:pi-forge-install"
+          code=$(curl -sS -o /dev/null -w '%{http_code}' "$server/install?mac=$one")
+          test "$code" = 404
+
           # The server runs as dnsmasq's user, which may signal dnsmasq.
           docker exec netinstall grep -E '^Uid:\s+100\s' /proc/1/status
-          docker logs netinstall 2>&1 | tee server.log
-          grep -F '"event": "stub-up", "serial": "10000000abcdef01", "mac": "02:00:00:00:00:01", "client": ' server.log
-          grep -F '"event": "stub-done", "mac": "02:00:00:00:00:01", "answering": []' server.log
+          docker logs netinstall >server.log 2>&1
+          cat server.log
+          grep -F '"event": "request", "status": 200, "method": "GET", "path": "/install", "client": ' server.log |
+            grep -F "\"device\": \"$one\""
+          grep -F '"event": "download-done", "image": "pi-forge-nixos-ao-rpi4.img.xz", "release": "v0.9.0"' server.log
+          grep -F '"event": "request", "status": 204, "method": "POST", "path": "/install/done"' server.log
           if grep -F '"event": "reload-failed"' server.log; then exit 1; fi
+          # No secret value of the device settings is in the log.
+          for secret in placeholder-token- example-passphrase "Example network" AAAAC3NzaC1lZDI1NTE5; do
+            if grep -F "$secret" server.log; then
+              echo "the log holds a secret value" >&2
+              exit 1
+            fi
+          done
           grep -F 'TFTP root is /srv/tftp' server.log
           grep -F 'sent /srv/tftp/config.txt' server.log
 
@@ -259,6 +324,7 @@ jobs:
         run: |
           docker logs netinstall || true
           docker rm -f netinstall || true
+          cat "$RUNNER_TEMP/fake/fake.log" || true
 
       - name: Save the image
         env:
@@ -280,7 +346,7 @@ jobs:
   # left as it is, and so is `deploy`.
   publish:
     name: Publish the server image and chart
-    needs: [source, stub, installer, chart, image]
+    needs: [source, installer, chart, image]
     if: needs.source.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20

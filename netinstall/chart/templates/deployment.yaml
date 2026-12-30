@@ -22,6 +22,8 @@ spec:
         {{- include "netinstall.selector" . | nindent 8 }}
     spec:
       serviceAccountName: {{ .Release.Name }}
+      # The server reads and updates its install record with this token.
+      automountServiceAccountToken: true
       # proxyDHCP and TFTP answer broadcasts on the LAN segment itself.
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
@@ -31,9 +33,17 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       securityContext:
         seccompProfile:
           type: RuntimeDefault
+        # The group of dnsmasq's user in the image (101), which the server
+        # drops to: the kubelet makes the device Secret and the service
+        # account token readable for it (measured: 0440 and 0640, group 101).
+        fsGroup: 101
       containers:
         - name: server
           image: {{ include "netinstall.image" . | quote }}
@@ -44,16 +54,16 @@ spec:
               value: {{ required "interface: the LAN interface of the node is required" .Values.interface | quote }}
             - name: PI_FORGE_HTTP_PORT
               value: {{ $port | quote }}
-            - name: PI_FORGE_STUB_MACS
-              value: {{ join "," .Values.stub.macs | quote }}
-            - name: PI_FORGE_STUB_AFTER
-              value: {{ .Values.stub.after | default "poweroff" | quote }}
+            - name: PI_FORGE_SUBNET
+              value: {{ .Values.subnet | default "" | quote }}
             - name: PI_FORGE_TFTP_ROOT
               value: /srv/tftp
             - name: PI_FORGE_RUN_DIR
               value: /run/pi-forge
             - name: PI_FORGE_CACHE
               value: /var/cache/pi-forge
+            - name: PI_FORGE_CACHE_SIZE
+              value: {{ .Values.cache.sizeLimit | quote }}
             - name: PI_FORGE_DEVICES
               value: /etc/pi-forge/devices
             - name: PI_FORGE_INSTALL_RECORD
@@ -63,7 +73,7 @@ spec:
             - {name: tftp, containerPort: 69, protocol: UDP}
             - {name: pxe, containerPort: 4011, protocol: UDP}
             - {name: http, containerPort: {{ $port }}, protocol: TCP}
-          # The HTTP endpoint listens on the interface's address only, which
+          # The HTTP service listens on the interface's address only, which
           # need not be the pod IP the kubelet would probe.
           readinessProbe:
             exec:
@@ -118,5 +128,6 @@ spec:
             secretName: {{ .Values.devicesSecret | quote }}
             # The server starts without it (NNTin/lair.nntin.xyz#31).
             optional: true
-            defaultMode: 0400
+            # Root and, through fsGroup, the server.
+            defaultMode: 0440
         {{- end }}

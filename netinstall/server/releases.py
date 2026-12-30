@@ -1,0 +1,240 @@
+"""The release images a channel stands for, from the GitHub releases.
+
+A channel is a v* tag, nightly or latest: the newest published v* release,
+chosen as site/build.py chooses the release of the website (the latest
+published_at). The pi-forge releases are prereleases, so GitHub's own
+"latest release" does not apply.
+
+From a release the server needs, for each Pi 4 image, the URL and size of
+its .img.xz asset, its SHA-256 from the release's SHA256SUMS, and the
+extract_sha256 and extract_size of the Imager manifest that describes it.
+The manifests are checked against SHA256SUMS too. A channel's release is
+kept for TTL seconds, so that installs don't spend the API's rate limit.
+"""
+from dataclasses import dataclass
+import hashlib
+import json
+import re
+import threading
+import time
+import urllib.error
+from urllib.parse import quote, urlsplit
+import urllib.request
+
+SUMS = "SHA256SUMS"
+MANIFESTS = ("pi-forge.rpi-imager-manifest", "pi-forge-nixos.rpi-imager-manifest")
+IMAGE_SUFFIX = ".img.xz"
+# SHA256SUMS and the manifests are a few KiB.
+MAX_SMALL_ASSET = 1 << 20
+_SUMS_LINE = re.compile(r"([0-9a-f]{64}) [ *]([^/\s]+)")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+PER_PAGE = 100
+MAX_PAGES = 10
+
+
+class ReleaseError(Exception):
+    """No image for the channel. transient: trying again later may help."""
+
+    def __init__(self, message, transient=False):
+        super().__init__(message)
+        self.transient = transient
+
+
+@dataclass(frozen=True)
+class ReleaseImage:
+    """One image of a release, as the server downloads and hands it out."""
+
+    tag: str
+    name: str
+    url: str
+    size: int
+    # Of the .img.xz, from SHA256SUMS.
+    sha256: str
+    # Of the decompressed image, from the Imager manifest.
+    extract_sha256: str
+    extract_size: int
+    init_format: str
+
+
+@dataclass(frozen=True)
+class Release:
+    tag: str
+    images: dict
+    # Why an image of the release cannot be installed, by asset name.
+    problems: dict
+
+
+class GitHub:
+    """GitHub's REST API, without credentials: the release assets are public."""
+
+    def __init__(self, api="https://api.github.com", repository="NNTin/pi-forge", timeout=30):
+        self.api, self.repository, self.timeout = api.rstrip("/"), repository, timeout
+
+    def _open(self, url, accept):
+        request = urllib.request.Request(url, headers={
+            "Accept": accept, "User-Agent": "pi-forge-netinstall", "X-GitHub-Api-Version": "2022-11-28",
+        })
+        return urllib.request.urlopen(request, timeout=self.timeout)
+
+    def api_json(self, path):
+        """The JSON of an API path; None for 404."""
+        url = f"{self.api}/repos/{self.repository}{path}"
+        try:
+            with self._open(url, "application/vnd.github+json") as response:
+                return json.loads(response.read())
+        except urllib.error.HTTPError as error:
+            if error.code == 404:
+                return None
+            raise ReleaseError(f"GitHub answered {path} with HTTP {error.code}", transient=True) from None
+        except (urllib.error.URLError, OSError) as error:
+            raise ReleaseError(f"cannot reach GitHub: {getattr(error, 'reason', error)}", transient=True) from None
+        except ValueError:
+            raise ReleaseError(f"GitHub's answer to {path} is not JSON", transient=True) from None
+
+    def fetch(self, url, limit=MAX_SMALL_ASSET):
+        """A small release asset, whole."""
+        try:
+            with self._open(url, "application/octet-stream") as response:
+                data = response.read(limit + 1)
+        except (urllib.error.URLError, OSError) as error:
+            raise ReleaseError(f"cannot download {_name(url)}: {getattr(error, 'reason', error)}",
+                               transient=True) from None
+        if len(data) > limit:
+            raise ReleaseError(f"{_name(url)} is larger than {limit} bytes")
+        return data
+
+    def open(self, url):
+        """A release asset as a stream, for the image cache."""
+        return self._open(url, "application/octet-stream")
+
+
+def _name(url):
+    return urlsplit(url).path.rsplit("/", 1)[-1]
+
+
+def select_latest(releases):
+    """The newest published v* release of a list from the API, or None."""
+    candidates = [
+        release for release in releases
+        if not release.get("draft") and release.get("published_at") and str(release.get("tag_name", "")).startswith("v")
+    ]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda release: (release["published_at"], release["id"]))
+
+
+def parse_sums(text):
+    """{asset name: SHA-256} of a SHA256SUMS."""
+    sums = {}
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        match = _SUMS_LINE.fullmatch(line.strip())
+        if not match:
+            raise ReleaseError(f"{SUMS} has a line that is not a SHA-256 and a file name")
+        sums[match.group(2)] = match.group(1)
+    return sums
+
+
+class Releases:
+    """Resolves channels to releases, and keeps each for ttl seconds."""
+
+    def __init__(self, github, ttl=300, clock=time.monotonic):
+        self.github, self.ttl, self.clock = github, ttl, clock
+        self.cached = {}
+        self.lock = threading.Lock()
+
+    def image(self, channel, name, init_format):
+        """The ReleaseImage of the asset name in the channel's release."""
+        release = self.release(channel)
+        image = release.images.get(name)
+        if image is None:
+            raise ReleaseError(release.problems.get(name) or f"release {release.tag} has no {name}")
+        if image.init_format != init_format:
+            raise ReleaseError(f"the manifest of release {release.tag} gives {name} the init_format "
+                               f"{image.init_format}, not {init_format}")
+        return image
+
+    def release(self, channel):
+        with self.lock:
+            now = self.clock()
+            cached = self.cached.get(channel)
+            if cached and cached[0] > now:
+                return cached[1]
+            release = self._resolve(channel)
+            self.cached[channel] = (now + self.ttl, release)
+            return release
+
+    def _resolve(self, channel):
+        if channel == "latest":
+            data = self._latest()
+            if data is None:
+                raise ReleaseError("there is no published v* release for the channel latest")
+        else:
+            data = self.github.api_json(f"/releases/tags/{quote(channel, safe='')}")
+            if data is None or data.get("draft"):
+                raise ReleaseError(f"there is no release {channel}")
+        return self._read(data)
+
+    def _latest(self):
+        releases = []
+        for page in range(1, MAX_PAGES + 1):
+            items = self.github.api_json(f"/releases?per_page={PER_PAGE}&page={page}") or []
+            releases += items
+            if len(items) < PER_PAGE:
+                break
+        return select_latest(releases)
+
+    def _read(self, data):
+        tag = data.get("tag_name", "")
+        assets = {asset["name"]: asset for asset in data.get("assets", []) if "name" in asset}
+        if SUMS not in assets:
+            raise ReleaseError(f"release {tag} has no {SUMS}")
+        sums = parse_sums(self.github.fetch(assets[SUMS]["browser_download_url"]).decode("utf-8", "replace"))
+        entries = {}
+        for manifest in MANIFESTS:
+            if manifest not in assets:
+                continue
+            data = self.github.fetch(assets[manifest]["browser_download_url"])
+            if sums.get(manifest) != hashlib.sha256(data).hexdigest():
+                raise ReleaseError(f"{manifest} of release {tag} does not match its {SUMS}")
+            try:
+                os_list = json.loads(data)["os_list"]
+                for entry in os_list:
+                    entries[_name(entry["url"])] = entry
+            except (ValueError, KeyError, TypeError):
+                raise ReleaseError(f"{manifest} of release {tag} is not an Imager manifest") from None
+
+        images, problems = {}, {}
+        for name, asset in assets.items():
+            if not name.endswith(IMAGE_SUFFIX):
+                continue
+            try:
+                images[name] = self._image(tag, name, asset, sums, entries.get(name))
+            except ReleaseError as error:
+                problems[name] = str(error)
+        return Release(tag=tag, images=images, problems=problems)
+
+    @staticmethod
+    def _image(tag, name, asset, sums, entry):
+        if name not in sums:
+            raise ReleaseError(f"{SUMS} of release {tag} does not list {name}")
+        if entry is None:
+            raise ReleaseError(f"no Imager manifest of release {tag} describes {name}")
+        extract_sha256, extract_size = entry.get("extract_sha256"), entry.get("extract_size")
+        if not isinstance(extract_sha256, str) or not _SHA256.fullmatch(extract_sha256):
+            raise ReleaseError(f"the manifest of release {tag} has no extract_sha256 for {name}")
+        if isinstance(extract_size, bool) or not isinstance(extract_size, int) or extract_size <= 0:
+            raise ReleaseError(f"the manifest of release {tag} has no extract_size for {name}")
+        size = asset.get("size")
+        if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+            raise ReleaseError(f"GitHub gives no size for {name} of release {tag}")
+        # The manifest describes the same file as SHA256SUMS and GitHub.
+        if entry.get("image_download_sha256", sums[name]) != sums[name]:
+            raise ReleaseError(f"the manifest and {SUMS} of release {tag} disagree on {name}")
+        if entry.get("image_download_size", size) != size:
+            raise ReleaseError(f"the manifest and GitHub disagree on the size of {name} of release {tag}")
+        return ReleaseImage(
+            tag=tag, name=name, url=asset["browser_download_url"], size=size, sha256=sums[name],
+            extract_sha256=extract_sha256, extract_size=extract_size, init_format=entry.get("init_format", ""),
+        )
