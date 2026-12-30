@@ -77,9 +77,20 @@ in
 
     # Leave /etc/hostname writable so Imager's hostname survives a reboot.
     networking.hostName = lib.mkDefault "";
+    # NixOS points systemd-hostnamed at /etc/static/hostname, which exists only
+    # with a networking.hostName. Without one, hostnamed and NetworkManager
+    # would never see the hostname cloud-init writes to /etc/hostname (pi-forge#81).
+    systemd.services.systemd-hostnamed.environment = lib.mkIf (config.networking.hostName == "") {
+      SYSTEMD_ETC_HOSTNAME = lib.mkForce "/etc/hostname";
+    };
     # Imager's network-config names the interfaces eth0 and wlan0.
     networking.usePredictableInterfaceNames = false;
     networking.networkmanager.enable = true;
+    # The hostname is the one Imager sets, never one from the router: by default
+    # NetworkManager sets the router's DHCP hostname, or the name its DNS gives
+    # the Pi's address, until it sees a static hostname, and sets it again after
+    # cloud-init applies Imager's on first boot (pi-forge#81).
+    networking.networkmanager.settings.main.hostname-mode = "none";
     hardware.enableRedistributableFirmware = lib.mkDefault true;
     hardware.wirelessRegulatoryDatabase = true;
     services.avahi = {
