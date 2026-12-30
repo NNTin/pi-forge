@@ -1,23 +1,363 @@
-# Network install server
+# Network install
 
-The server of the Raspberry Pi 4 network install ([#30](https://github.com/NNTin/pi-forge/issues/30)): a pod on the
-cluster node runs dnsmasq as proxyDHCP and TFTP server with `hostNetwork`, and an HTTP service. A Pi 4 that boots from
-the network and has a pending install loads [the installer](#the-installer) over TFTP. The installer gets the device's
-settings and its release image from the pod, writes them to the SD card or USB drive and reports back. Every other
-device gets no answer and boots its own disk.
+Network install puts a pi-forge release image and a device's settings onto a Raspberry Pi 4's SD card or USB drive over
+the LAN, without Raspberry Pi Imager and without moving the card by hand
+([#30](https://github.com/NNTin/pi-forge/issues/30)). A pod on a Kubernetes node runs dnsmasq as proxyDHCP and TFTP
+server with `hostNetwork`, and an HTTP service. A Pi 4 that boots from the network and has a pending install loads [the
+installer](#the-installer) over TFTP. The installer gets the device's settings and its release image from the pod,
+writes them to the SD card or USB drive and reports back. Every other device gets no answer and boots its own disk.
 
-**Tested:** on one Raspberry Pi 4 only, onto its SD card: the spike of [#54](https://github.com/NNTin/pi-forge/issues/54),
-see [Measured on the spare Pi 4](#measured-on-the-spare-pi-4), and the end-to-end test of
-[#58](https://github.com/NNTin/pi-forge/issues/58) with the published chart on the cluster, all four Pi 4 images from
-`nightly` and a `v*` tag, see [End-to-end test on the spare Pi 4](#end-to-end-test-on-the-spare-pi-4).
+An install is a fresh install: it wipes the disk and writes the image, with the same cloud-init files Imager writes. It
+neither updates a running system nor keeps its data, so back up what the device keeps, such as `/var/lib/ao` on the AO
+images, before you install it again.
+
+**Tested** on one Raspberry Pi 4, onto its SD card: see [Tested hardware](#tested-hardware) and its
+[known limitations](#known-limitations). Raspberry Pi 3 is not supported.
+
+To set it up:
+
+1. Check the [requirements](#requirements).
+2. Set the Pi's [boot order](#the-boot-order) to network first.
+3. Install [the chart](#the-chart) on a node of the Pi's LAN segment, and keep it [LAN only](#trust).
+4. Add the device to [the device settings](#the-device-settings) and reboot it.
 
 | Path | What it is |
 | --- | --- |
 | `server/` | The container image: Alpine with dnsmasq 2.91, Python with PyYAML, the server and the installer |
-| `chart/` | The Helm chart `pi-forge-netinstall`, which [NNTin/lair.nntin.xyz](https://github.com/NNTin/lair.nntin.xyz) deploys |
+| `chart/` | The Helm chart `pi-forge-netinstall` |
 | `devices.example.yaml` | The device settings of the Secret, with placeholders only: [The device settings](#the-device-settings) |
 | `../os/nixos/netinstall/` | The installer ([#55](https://github.com/NNTin/pi-forge/issues/55)): `nix build .#packages.aarch64-linux.netinstall-installer` in `os/nixos` |
 | `../.github/workflows/netinstall.yml` | Builds and tests all of them; publishes the image and the chart from `v*` tags and the default branch's nightly and dispatches only |
+
+## Requirements
+
+- **A Raspberry Pi 4 on wired Ethernet.** The bootloader boots from the network through the Ethernet port only, never
+  over Wi-Fi.
+- **The LAN segment shared with the cluster node.** The Pi asks for its boot server by DHCP broadcast, which no router
+  forwards: the node that runs the pod must be wired to the same segment as the Pi. The chart's `nodeSelector` keeps the
+  pod on that node.
+- **The router keeping DHCP.** The pod hands out no addresses and serves no DNS. The router gives the Pi its address as
+  before, and the pod adds only the boot server, for devices with a pending install. Change nothing on the router.
+- **An SD card or a USB drive in the Pi:** the kind the device's `disk` names, exactly one of it, and at least as large as
+  the image once extracted. The installer refuses, and writes nothing, otherwise.
+- **The cluster:** a Kubernetes node that admits a `hostNetwork` pod with the capabilities [the chart](#the-chart) lists,
+  Helm, and HTTPS from the node to GitHub. The pod downloads the images from GitHub releases; no image is hosted locally.
+
+## Topology
+
+```mermaid
+flowchart LR
+  GH[GitHub Releases: images, SHA256SUMS, Imager manifests]
+  subgraph LAN [LAN segment]
+    R[Router: DHCP addresses]
+    subgraph POD [Kubernetes node: hostNetwork pod]
+      D[dnsmasq: proxyDHCP + TFTP installer]
+      H[HTTP: device settings, image cache, install record]
+    end
+    P[Pi 4: EEPROM network first, SD card or USB drive]
+  end
+  S[(Secret: device settings)] --> H
+  C[(ConfigMap: installed tokens)] <--> H
+  P -- DHCP --> R
+  P -- proxyDHCP, TFTP --> D
+  P -- settings, image, done --> H
+  H -- download on first request --> GH
+```
+
+An install, from the Pi's reboot to its new system:
+
+```mermaid
+sequenceDiagram
+  participant Pi as Pi 4
+  participant R as Router
+  participant D as Pod: dnsmasq
+  participant H as Pod: HTTP
+  participant GH as GitHub Releases
+  Pi->>R: DHCP discover
+  R-->>Pi: address
+  D-->>Pi: boot server (only if an install is pending)
+  Pi->>D: TFTP: firmware, kernel, initramfs
+  Pi->>H: ask for this device's install
+  H->>GH: download image, check SHA256SUMS (if not cached)
+  H-->>Pi: image, cloud-init files, token
+  Pi->>Pi: write disk, check extract_sha256, write cloud-init
+  Pi->>H: done (token)
+  H->>H: record token in ConfigMap
+  Pi->>Pi: reboot: no answer from the pod, boots its local disk
+```
+
+## The boot order
+
+Whether a Pi installs is decided by the pod's answer alone, so every Pi asks the network first. Its EEPROM holds the boot
+order, which stays through every install:
+
+```ini
+BOOT_ORDER=0xf412
+DHCP_TIMEOUT=5000
+DHCP_REQ_TIMEOUT=500
+```
+
+`0xf412` is read from the right: network, then SD card, then USB drive, then start again. With no install pending the
+pod stays silent and the Pi boots its SD card, or its USB drive when there is no bootable card; for `disk: usb`, leave no
+bootable SD card in the Pi. The two timeouts make that fall back faster: with them the Pi booted its card about 1.5 s
+later than without network boot, with the bootloader's defaults about 43 s later
+([measured](#measured-on-the-spare-pi-4)).
+
+### Over SSH
+
+On a Pi 4 that runs Raspberry Pi OS, such as pi-forge AO or pi-forge EMEET. The NixOS images don't include
+`rpi-eeprom-config`; set the boot order before a Pi gets one. Save the current configuration, then edit a copy:
+
+```sh
+rpi-eeprom-config --out bootconf.backup.txt
+cp bootconf.backup.txt bootconf.txt
+nano bootconf.txt
+```
+
+In `bootconf.txt`, set the three lines above under `[all]`, replacing any `BOOT_ORDER`, `DHCP_TIMEOUT` or
+`DHCP_REQ_TIMEOUT` already there. Apply it, and reboot so that the bootloader writes it to the EEPROM:
+
+```sh
+sudo rpi-eeprom-config --apply bootconf.txt
+sudo reboot
+```
+
+After the reboot, `rpi-eeprom-config` prints the new configuration. Copy `bootconf.backup.txt` off the Pi: the next
+install wipes its disk.
+
+`--apply` puts the configuration onto the newest bootloader release the OS's `rpi-eeprom` package holds, so it may also
+update the bootloader. The tested Pi kept its bootloader 2025-12-08: its configuration went onto that release's image,
+`firmware-2711/default/pieeprom-2025-12-08.bin` of [raspberrypi/rpi-eeprom](https://github.com/raspberrypi/rpi-eeprom),
+which `rpi-eeprom-config` takes as an extra argument after the configuration file.
+
+### On a blank Pi
+
+A Pi 4 without an OS gets one first, to run the step above. Not tested on hardware:
+
+1. **Bootloader.** In Raspberry Pi Imager, choose Raspberry Pi 4, then **Misc utility images**, **Bootloader (Pi 4
+   family)** and **SD Card Boot**, and write it to a spare SD card. Boot the Pi from it and wait until the green LED
+   blinks rapidly, or the screen shows PASS, then power the Pi off and remove the card. The Pi now has a current
+   bootloader with Raspberry Pi's default configuration. Imager's **Network Boot** variant is not network first: it boots
+   the SD card first.
+2. **Network first.** Write a Raspberry Pi OS image, such as pi-forge AO, with Imager and SSH enabled, boot the Pi from
+   it, and set the boot order [over SSH](#over-ssh).
+
+### Restoring the previous boot order
+
+Apply the saved configuration again, on a Pi that runs Raspberry Pi OS:
+
+```sh
+sudo rpi-eeprom-config --apply bootconf.backup.txt
+sudo reboot
+```
+
+Without a saved configuration, Imager's **SD Card Boot** image of [step 1](#on-a-blank-pi) brings back Raspberry Pi's
+default. Either way the Pi no longer asks the network first, so remove it from the device settings too. Not tested on
+hardware.
+
+## The chart
+
+CI publishes the chart `pi-forge-netinstall` as `oci://ghcr.io/nntin/charts/pi-forge-netinstall`, with the server
+image `ghcr.io/nntin/pi-forge-netinstall` pinned by digest; both packages are public (see [Publishing](#publishing)).
+The version is `X.Y.Z` for the tag `vX.Y.Z`, or `0.0.0-nightly.g<commit>` for a commit of the default branch; the
+[package page](https://github.com/NNTin/pi-forge/pkgs/container/charts%2Fpi-forge-netinstall) lists them. Name the
+version you install.
+
+Write a values file for the node, here with placeholders:
+
+```yaml
+nodeSelector:
+  kubernetes.io/hostname: node-1
+interface: eth0
+subnet: 192.168.1.0/24
+devicesSecret: pi-forge-devices
+```
+
+Install it into a namespace of its own, whose Pod Security admission allows `hostNetwork` and added capabilities: the
+`privileged` level. Then follow the pod's log:
+
+```sh
+kubectl create namespace pi-forge
+kubectl label namespace pi-forge pod-security.kubernetes.io/enforce=privileged
+helm install netinstall oci://ghcr.io/nntin/charts/pi-forge-netinstall --version VERSION \
+  --namespace pi-forge --values values.yaml
+kubectl -n pi-forge logs deploy/netinstall -f
+```
+
+The pod starts without the device Secret and answers nobody until it exists. Upgrade with `helm upgrade` and the same
+arguments; every upgrade replaces the pod and empties the image cache, but keeps the install record.
+
+| Value | Default | What it is |
+| --- | --- | --- |
+| `interface` | required | The node's wired LAN interface. dnsmasq and the HTTP service listen on it only: with `hostNetwork`, listening everywhere would also answer on Wi-Fi, VPN and pod interfaces. |
+| `subnet` | the network of the interface's IPv4 address | The LAN, such as `192.168.1.0/24`. The server refuses to start when the interface is on another network, and the HTTP service answers clients of this network only. |
+| `nodeSelector` | `{}`: any node | The node on the Pis' LAN segment. |
+| `devicesSecret` | empty | The Secret with [the device settings](#the-device-settings). Optional: the server picks it up once it exists, and every change of it, without a restart. |
+| `httpPort` | `8067` | The TCP port of the HTTP service on the interface's address. |
+| `cache.sizeLimit` | `10Gi` | The image cache, an `emptyDir`. The server keeps the images within it; the four Pi 4 images of one release take about 4.2 GiB. |
+| `image.repository`, `image.tag`, `image.digest`, `image.pullPolicy` | `ghcr.io/nntin/pi-forge-netinstall`, the chart's `appVersion`, empty, `IfNotPresent` | The server image. A published chart pins its digest, and the tag is then only informative. |
+| `imagePullSecrets` | `[]` | Pull secrets of the image, such as `[{name: ghcr-read}]`. |
+| `resources` | requests 10m CPU and 32Mi, limit 256Mi | The server container's resources. |
+
+The pod:
+
+- runs with `hostNetwork`, one replica and `strategy: Recreate`: two pods cannot hold the same ports;
+- drops every capability and adds `NET_BIND_SERVICE`, `NET_RAW`, `NET_ADMIN`, `SETUID` and `SETGID`, with a read-only
+  root file system and no privilege escalation. Each of the five is needed: without any one of them dnsmasq does not
+  start (measured);
+- has `fsGroup: 101` and mounts the Secret with mode `0440`, so that the server reads it as dnsmasq's user;
+- uses `emptyDir`, Secret and projected volumes only.
+
+The install record, ConfigMap `<release>-installed`, has no `data` in the chart and the annotation
+`helm.sh/resource-policy: keep`: an upgrade never changes what the server recorded, and Helm keeps it on uninstall. The
+server's service account may get and update that ConfigMap and nothing else.
+
+**NNTin's cluster.** [NNTin/lair.nntin.xyz](https://github.com/NNTin/lair.nntin.xyz) deploys the chart with Flux
+([lair#31](https://github.com/NNTin/lair.nntin.xyz/issues/31)): the HelmRelease `netinstall` in namespace `pi-forge`
+follows the chart's OCI tag `deploy`, which every publish moves. Its values, the device Secret, the host firewall and how
+to run a chart from a working tree there (suspend the HelmRelease first) are in its
+[`docs/pi-forge/deployment.md`](https://github.com/NNTin/lair.nntin.xyz/blob/develop/docs/pi-forge/deployment.md).
+
+## The device settings
+
+The settings of every device are in one Kubernetes Secret ([#56](https://github.com/NNTin/pi-forge/issues/56)): its key
+`devices.yaml`, which the chart's `devicesSecret` names. Real values never go into this repository or into an image;
+[`devices.example.yaml`](devices.example.yaml) shows every field with placeholders. Keep the real file out of Git, with
+mode 0600, such as `~/.config/pi-forge/devices.yaml`, and check it before you apply it (the check needs PyYAML):
+
+```sh
+python3 shared/netinstall_devices.py check ~/.config/pi-forge/devices.yaml
+```
+
+It lists the devices, or names the device and the field of each problem. It never prints a password hash, a Wi-Fi
+network or passphrase, an install token or a key. `shared/netinstall_devices.py` holds the schema; the server reads the
+Secret with it.
+
+`defaults` holds what devices share, `devices` each device by its key, the MAC of its Ethernet port in lower case and
+quoted ([#54](https://github.com/NNTin/pi-forge/issues/54)). A device's own value replaces the default as a whole, all of
+`user` or `wifi` included; `null` removes it. Unknown fields are refused.
+
+| Field | Value |
+| --- | --- |
+| `image` | `pi-forge-ao`, `pi-forge-emeet`, `pi-forge-nixos-ao-rpi4` or `pi-forge-nixos-emeet-rpi4`. The Raspberry Pi 3 images are refused. |
+| `channel` | A `v*` release tag, `latest` (the newest `v*` release) or `nightly`. |
+| `disk` | `sd` or `usb`. |
+| `hostname` | Per device only. Lower-case letters, digits and hyphens, unique. |
+| `user.name`, `user.password_hash` | The login user, and optionally a crypt(3) hash such as `mkpasswd -m yescrypt` prints. A plain `password` is refused. |
+| `ssh_authorized_keys` | One or more SSH public keys. SSH takes keys only. |
+| `passwordless_sudo` | `true` or `false` (the default). |
+| `wifi.ssid`, `wifi.password`, `wifi.country` | Optional. Leave `password` out for an open network. |
+| `timezone`, `keyboard` | Optional, as Imager offers them. |
+| `install_token` | Per device only: changing it installs the device again. |
+
+**The install token** also tells the server that an install report comes from the device's installer, and not from a
+LAN peer that knows only the MAC ([#57](https://github.com/NNTin/pi-forge/issues/57#issuecomment-8201537714)): the token
+has to be at least 22 characters of letters, digits and `. _ ~ -`, and differ between devices. Make one with
+`python3 -c 'import secrets; print(secrets.token_urlsafe(16))'` and treat it as secret.
+
+**Rendering.** `shared/imager_cloudinit.py` writes the `user-data` and `network-config` that Raspberry Pi Imager 2.1.0
+writes for the same choices, for the image's `init_format`: `cloudinit-rpi` for Raspberry Pi OS and `cloudinit` for
+NixOS, which reads them through NoCloud. Imager writes the same files for both formats unless it adds a `rpi:` section
+for interfaces, which the Secret doesn't offer. The Raspberry Pi OS boot test writes its files with the same code. The
+golden files in `shared/testdata/netinstall/expected/` come from Imager's own generator, compiled from
+[raspberrypi/rpi-imager](https://github.com/raspberrypi/rpi-imager) at `59702384`; the port matched it on 5000 random
+settings. Unlike Imager, the installer leaves `meta-data` and `cmdline.txt` as the image has them: Imager adds a new
+instance ID, which a freshly written image doesn't need, and the Wi-Fi country, which `network-config` also holds.
+
+NixOS images apply the hostname, the user, its keys and sudo choice, and the Wi-Fi network. Their cloud-init runs no
+`timezone`, `keyboard`, `packages` or `runcmd` (`os/nixos/modules/base.nix`), the same as with Imager.
+
+### Installing a device
+
+1. **Find the MAC** of the Pi's Ethernet port: `cat /sys/class/net/eth0/address` on a Pi that runs an OS, or the
+   router's list of DHCP clients.
+2. **Add the device** under `devices`, with its `hostname` and a new `install_token`, and check the file.
+3. **Create or update the Secret** that `devicesSecret` names:
+
+   ```sh
+   kubectl -n pi-forge create secret generic pi-forge-devices \
+     --from-file=devices.yaml="$HOME/.config/pi-forge/devices.yaml" --dry-run=client -o yaml |
+     kubectl -n pi-forge apply -f -
+   ```
+
+   On NNTin's cluster, lair's `tools/pi-forge/provision-secrets.py` does this.
+4. **Reboot the Pi** about a minute later: the kubelet updates the mounted Secret within about a minute, and the server
+   reads it within 5 s after. A Pi that reboots before that gets no answer and boots its disk; reboot it again.
+
+In the test, an install took 9 to 12 minutes from the reboot until SSH answered on the new system, most of it writing
+the image while the pod downloaded it from GitHub ([installs](#installs)). The pod's log shows each step: `GET /install`
+when the installer asks, then `POST /install/done`. The record `<release>-installed` then holds the token's hash under
+the MAC, with `-` for `:`, and `"done": true`:
+
+```sh
+kubectl -n pi-forge get configmap netinstall-installed -o yaml
+```
+
+The installer then reboots the Pi, and the pod no longer answers it. When an install fails, the installer reports the
+reason to the pod, which logs it, and shows it on the Pi's console without rebooting. After three failed attempts with
+one token, the pod no longer answers the device until its token changes ([who gets an install](#who-gets-an-install)).
+
+### Reinstalling
+
+Set a new `install_token` for the device, update the Secret and reboot the Pi. Change `image`, `channel` or `disk` in
+the same edit; without a new token, a change applies only from the device's next install. `channel: latest` installs the
+release that is newest at the time of the install.
+
+A reinstall wipes the disk and gives the device new SSH host keys: remove its old key on your computer with
+`ssh-keygen -R HOSTNAME`. To install a device no more, remove it from the settings: a device that isn't listed gets no
+answer.
+
+## Trust
+
+The LAN is trusted. The HTTP service serves each device's settings to any client of the LAN that asks with the device's
+MAC, without authentication: the cloud-init files hold the user's password hash, the Wi-Fi passphrase, the SSH public
+keys and the install token. A MAC is no secret, so every device on the LAN can read them. The install token protects
+only the reports: without it, a LAN peer can't mark a device installed.
+
+The service must never be reachable from outside the LAN:
+
+- Don't give it a Service, an Ingress, a route, a port forward or a tunnel. The chart creates none.
+- Allow UDP 67, 69 and 4011 and TCP `httpPort` on the node from the wired LAN only, with the node's firewall. The
+  server answers other clients with `403` and dnsmasq listens on `interface` only, but neither replaces the firewall.
+  On NNTin's cluster, lair's `tools/pi-forge/host-firewall.sh` does this.
+- Give deploy access to trusted people only: a `hostNetwork` pod with `NET_ADMIN` can change the node's network.
+
+Keep the device settings like any credential: the Secret, the file it comes from, and the install tokens. A password
+hash is readable by the whole LAN, so leave `password_hash` out, and sign in with an SSH key, unless the account needs a
+password. The images and the installer hold no secrets and no device identity; every install gets its own SSH host
+keys at first boot.
+
+## Tested hardware
+
+Network install was tested on one Raspberry Pi 4 Model B Rev 1.1, bootloader 2025-12-08, wired to the LAN of the
+cluster node, by an agent over SSH ([#54](https://github.com/NNTin/pi-forge/issues/54),
+[#58](https://github.com/NNTin/pi-forge/issues/58)):
+
+- the boot order set over SSH on Raspberry Pi OS ([measured](#measured-on-the-spare-pi-4));
+- the published chart, deployed by Flux;
+- all four Pi 4 images, `pi-forge-ao`, `pi-forge-emeet`, `pi-forge-nixos-ao-rpi4` and `pi-forge-nixos-emeet-rpi4`, from
+  `nightly` and from `v0.3.1`, onto its SD card: hostname, user and SSH key, passwordless sudo, Wi-Fi settings and the
+  image's service checked after each install ([End-to-end test](#end-to-end-test-on-the-spare-pi-4));
+- reinstalling by a new token, and no reinstall after a pod restart or with the pod down
+  ([reinstall rules](#reinstall-rules)).
+
+Not tested on hardware: `disk: usb`, the [blank Pi](#on-a-blank-pi) and [restoring](#restoring-the-previous-boot-order)
+the boot order, the `latest` channel, more than one Pi, and the rest that [the end-to-end test](#reinstall-rules)
+lists. Only the Pi 4 is supported: Raspberry Pi 3 needs a one-time OTP setting or a `bootcode.bin` SD card to boot from
+the network, and the device settings refuse its images.
+
+### Known limitations
+
+- **NixOS: first boot with the router's hostname** ([#81](https://github.com/NNTin/pi-forge/issues/81)). The NixOS
+  images run their first boot with the hostname the router's DHCP hands out for the Pi's MAC, not the device's
+  `hostname`. `/etc/hostname` and the `.local` name are right, and after one or two more reboots so is the running
+  hostname. The Raspberry Pi OS images are not affected.
+- **The Pi sometimes skips its network boot entry** ([#83](https://github.com/NNTin/pi-forge/issues/83)). Of 18 reboots
+  of an installed system with the pod up, two in a row sent no DHCP request while an install was pending, and the Pi
+  booted its SD card; the third reboot installed. If the pod's log shows no `GET /install` after a reboot, reboot the Pi
+  again. The cause is unknown.
+- **A reinstall is no secure erase.** The installer writes only the image's bytes; whoever reads the raw disk may still
+  find old data past them ([the installer](#the-installer)).
 
 ## The server
 
@@ -121,27 +461,6 @@ which the installer tries again, and costs no attempt.
 and what the request did: the release and attempt of an install, the bytes of an image, whether "done" was recorded, the
 reason of a failure. The server never logs a token, a password hash, a Wi-Fi network or passphrase, or a key, and
 neither do its errors; the cloud-init files go to the installer only.
-
-## The chart
-
-Values: `image` (`repository`, `tag`, `digest`), `imagePullSecrets`, `nodeSelector`, `interface` (required), `subnet`
-(optional), `httpPort` (8067), `devicesSecret` (optional: the pod starts without it), `cache.sizeLimit` (the `emptyDir`
-and the server's limit). The pod:
-
-- runs with `hostNetwork`, one replica and `strategy: Recreate`;
-- drops every capability and adds `NET_BIND_SERVICE`, `NET_RAW`, `NET_ADMIN`, `SETUID` and `SETGID`, with a read-only
-  root file system and no privilege escalation. Each of the five is needed: without any one of them dnsmasq does not
-  start (measured);
-- has `fsGroup: 101` and mounts the Secret with mode `0440`, so that the server reads it as dnsmasq's user;
-- uses `emptyDir`, Secret and projected volumes only.
-
-The install record, ConfigMap `<release>-installed`, has no `data` in the chart and the annotation
-`helm.sh/resource-policy: keep`: an upgrade never changes what the server recorded, and Helm keeps it on uninstall. The
-server's service account may get and update that ConfigMap and nothing else.
-
-Deploy it from a working tree as `docs/pi-forge/deployment.md` in NNTin/lair.nntin.xyz describes: suspend the
-HelmRelease first, use the release name `netinstall` and the namespace `pi-forge`. The deploy role cannot scale; to stop
-the pod, uninstall the release. Every upgrade empties the image cache.
 
 ## The installer
 
@@ -249,56 +568,6 @@ Both reports are JSON (`Content-Type: application/json`) and are tried again lik
 **On a Pi.** The installer wrote all four Pi 4 images to the SD card of one Raspberry Pi 4, see
 [End-to-end test on the spare Pi 4](#end-to-end-test-on-the-spare-pi-4). Not tested on a Pi: `disk: usb`, the
 refusals and failure reports (VMs only).
-
-## The device settings
-
-The settings of every device are in one Kubernetes Secret ([#56](https://github.com/NNTin/pi-forge/issues/56)): its key
-`devices.yaml`, which the chart's `devicesSecret` names. In NNTin/lair.nntin.xyz, `tools/pi-forge/provision-secrets.py`
-turns `~/.config/pi-forge/devices.yaml` (mode 0600) into the Secret `pi-forge-devices`, unchanged. Real values never go
-into this repository or into an image; [`devices.example.yaml`](devices.example.yaml) shows every field with
-placeholders. Check a file before you apply it:
-
-```sh
-python3 shared/netinstall_devices.py check ~/.config/pi-forge/devices.yaml
-```
-
-It lists the devices, or names the device and the field of each problem. It never prints a password hash, a Wi-Fi
-network or passphrase, an install token or a key. `shared/netinstall_devices.py` holds the schema; the server reads the
-Secret with it.
-
-`defaults` holds what devices share, `devices` each device by its key, the MAC of its Ethernet port in lower case and
-quoted ([#54](https://github.com/NNTin/pi-forge/issues/54)). A device's own value replaces the default as a whole, all of
-`user` or `wifi` included; `null` removes it. Unknown fields are refused.
-
-| Field | Value |
-| --- | --- |
-| `image` | `pi-forge-ao`, `pi-forge-emeet`, `pi-forge-nixos-ao-rpi4` or `pi-forge-nixos-emeet-rpi4`. The Raspberry Pi 3 images are refused. |
-| `channel` | A `v*` release tag, `latest` (the newest `v*` release) or `nightly`. |
-| `disk` | `sd` or `usb`. |
-| `hostname` | Per device only. Lower-case letters, digits and hyphens, unique. |
-| `user.name`, `user.password_hash` | The login user, and optionally a crypt(3) hash such as `mkpasswd -m yescrypt` prints. A plain `password` is refused. |
-| `ssh_authorized_keys` | One or more SSH public keys. SSH takes keys only. |
-| `passwordless_sudo` | `true` or `false` (the default). |
-| `wifi.ssid`, `wifi.password`, `wifi.country` | Optional. Leave `password` out for an open network. |
-| `timezone`, `keyboard` | Optional, as Imager offers them. |
-| `install_token` | Per device only: changing it installs the device again. |
-
-**The install token** also tells the server that an install report comes from the device's installer, and not from a
-LAN peer that knows only the MAC ([#57](https://github.com/NNTin/pi-forge/issues/57#issuecomment-8201537714)): the token
-has to be at least 22 characters of letters, digits and `. _ ~ -`, and differ between devices. Make one with
-`python3 -c 'import secrets; print(secrets.token_urlsafe(16))'` and treat it as secret.
-
-**Rendering.** `shared/imager_cloudinit.py` writes the `user-data` and `network-config` that Raspberry Pi Imager 2.1.0
-writes for the same choices, for the image's `init_format`: `cloudinit-rpi` for Raspberry Pi OS and `cloudinit` for
-NixOS, which reads them through NoCloud. Imager writes the same files for both formats unless it adds a `rpi:` section
-for interfaces, which the Secret doesn't offer. The Raspberry Pi OS boot test writes its files with the same code. The
-golden files in `shared/testdata/netinstall/expected/` come from Imager's own generator, compiled from
-[raspberrypi/rpi-imager](https://github.com/raspberrypi/rpi-imager) at `59702384`; the port matched it on 5000 random
-settings. Unlike Imager, the installer leaves `meta-data` and `cmdline.txt` as the image has them: Imager adds a new
-instance ID, which a freshly written image doesn't need, and the Wi-Fi country, which `network-config` also holds.
-
-NixOS images apply the hostname, the user, its keys and sudo choice, and the Wi-Fi network. Their cloud-init runs no
-`timezone`, `keyboard`, `packages` or `runcmd` (`os/nixos/modules/base.nix`), the same as with Imager.
 
 ## Measured on the spare Pi 4
 
