@@ -17,7 +17,7 @@ see [Measured on the spare Pi 4](#measured-on-the-spare-pi-4), and the end-to-en
 | `chart/` | The Helm chart `pi-forge-netinstall`, which [NNTin/lair.nntin.xyz](https://github.com/NNTin/lair.nntin.xyz) deploys |
 | `devices.example.yaml` | The device settings of the Secret, with placeholders only: [The device settings](#the-device-settings) |
 | `../os/nixos/netinstall/` | The installer ([#55](https://github.com/NNTin/pi-forge/issues/55)): `nix build .#packages.aarch64-linux.netinstall-installer` in `os/nixos` |
-| `../.github/workflows/netinstall.yml` | Builds and tests all of them; publishes the image and the chart from `v*` tags and the nightly only |
+| `../.github/workflows/netinstall.yml` | Builds and tests all of them; publishes the image and the chart from `v*` tags and the default branch's nightly and dispatches only |
 
 ## The server
 
@@ -422,7 +422,33 @@ power cut during an install, more than one Pi, and Raspberry Pi 3.
 publish, after every job passed:
 
 - a `vX.Y.Z` tag push, as version `X.Y.Z`;
-- the scheduled run on the default branch, as `0.0.0-nightly.g<commit>`, once per commit.
+- the scheduled run on the default branch, and a manual dispatch on the default branch, as
+  `0.0.0-nightly.g<commit>`, once per commit.
 
 They push `ghcr.io/nntin/pi-forge-netinstall:<version>`, then `oci://ghcr.io/nntin/charts/pi-forge-netinstall` with
-that image pinned by digest, then move the chart's OCI tag `deploy`, which the cluster's Flux follows, to it.
+that image pinned by digest, then move the chart's OCI tag `deploy`, which the cluster's Flux follows, to it. A version
+that is already published is left as it is, and so is `deploy`. Pull requests, other tags, and dispatches on other
+branches or tags publish nothing; `shared/test_netinstall_workflow.py` tests which run publishes what.
+
+**Deploy `main` now.** The schedule (03:23 UTC) can start hours late. To deploy the current `main` without waiting,
+dispatch the workflow on it:
+
+```sh
+gh workflow run netinstall.yml --ref main
+```
+
+The dispatch takes no inputs and publishes exactly what the nightly would publish for that commit: the same version,
+the same publish job, and `deploy` moved the same way. If the nightly or an earlier dispatch already published the
+commit, the run builds and tests it, publishes nothing and leaves `deploy` as it is, so dispatching twice, or a
+dispatch followed by the schedule, does no harm. Runs of the default branch run one at a time, whatever started them:
+a new run waits until the running one has finished and never cancels it; a run that is still waiting is replaced by a
+newer one, which builds the same or a later commit.
+
+**Tags and the default branch.** Runs of different refs publish different versions, so a tag push and the default
+branch may push their image and chart at the same time; neither ever waits for, replaces or cancels the other's push.
+Only the move of `deploy` is shared: the last version published wins, whatever its ref. The moves of all refs run one
+at a time in the job `deploy` and are never cancelled, so each ends with `deploy` on its version. If two publishes
+finish while a move runs, GitHub replaces the first one's waiting move with the second's. That move would have been
+overwritten by the second anyway, so `deploy` still ends on the last version published. The first run then shows its
+`deploy` job as cancelled, but its version is published. A tag published after the nightly therefore becomes `deploy`
+until the next commit of the default branch is published, and the reverse holds too.

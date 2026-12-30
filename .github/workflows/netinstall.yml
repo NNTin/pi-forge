@@ -4,14 +4,21 @@ name: Network install server
 # installer from the NixOS flake, the container image with dnsmasq and the
 # HTTP service, and the Helm chart that NNTin/lair.nntin.xyz deploys.
 #
-# Every run builds and tests all three. Only two kinds of run publish them to
+# Every run builds and tests all three. Only these runs publish them to
 # GitHub Container Registry, and then move the chart's OCI tag `deploy`,
 # which the cluster's Flux HelmRelease follows (NNTin/lair.nntin.xyz#31):
 #   - a vX.Y.Z tag push, as version X.Y.Z;
-#   - the scheduled nightly run on the default branch, as
-#     0.0.0-nightly.g<commit>, once per commit.
-# Pull requests, dispatches and other branches publish nothing. Release
-# assets and the nightly prerelease of images.yml are not touched.
+#   - the scheduled nightly run on the default branch, and a dispatch on
+#     the default branch, as 0.0.0-nightly.g<commit>, once per commit.
+# `deploy` ends on the last version published, whatever its ref (see the
+# deploy job).
+# To deploy the default branch now, without waiting for the schedule:
+#   gh workflow run netinstall.yml --ref main
+# The dispatch has no inputs: it publishes what the nightly would publish
+# for that commit, and skips a commit that is already published. Pull
+# requests, other tags, and dispatches on other branches or tags publish
+# nothing. Release assets and the nightly prerelease of images.yml are not
+# touched.
 on:
   pull_request:
   push:
@@ -24,8 +31,16 @@ on:
 permissions:
   contents: read
 
+# Runs of one ref run one at a time, whatever started them: on the default
+# branch the schedule and every dispatch share a group, so two of them never
+# publish at once. A new run waits until the running one has finished; GitHub
+# replaces a run that is already waiting with the newer one, which builds the
+# same or a later commit of the branch. Only a pull request cancels the
+# running run of its ref. Runs of different refs publish different versions,
+# so they may push side by side; only the deploy job, which moves `deploy`,
+# shares a group across refs (see there).
 concurrency:
-  group: netinstall-${{ github.event_name }}-${{ github.ref }}
+  group: netinstall-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -39,8 +54,11 @@ env:
 jobs:
   # What the run publishes:
   #   version  X.Y.Z for a vX.Y.Z tag, 0.0.0-nightly.g<commit> for the
-  #            nightly, 0.0.0-test for every other run;
-  #   publish  true for a tag push and the nightly of the default branch.
+  #            nightly and a dispatch on the default branch, 0.0.0-test for
+  #            every other run;
+  #   publish  true for a vX.Y.Z tag push, and for the nightly and a
+  #            dispatch on the default branch.
+  # shared/test_netinstall_workflow.py runs this step.
   source:
     name: Select what this run publishes
     runs-on: ubuntu-24.04
@@ -67,8 +85,12 @@ jobs:
             else
               publish=true
             fi
-          elif [[ $EVENT == schedule && $REF == "refs/heads/$DEFAULT_BRANCH" ]]; then
-            # The g keeps the identifier alphanumeric, as SemVer needs.
+          elif [[ ($EVENT == schedule || $EVENT == workflow_dispatch) && -n $DEFAULT_BRANCH &&
+                  $REF == "refs/heads/$DEFAULT_BRANCH" ]]; then
+            # A dispatch publishes what the nightly would: the same version,
+            # so whichever runs first publishes the commit and the other
+            # skips it. The g keeps the identifier alphanumeric, as SemVer
+            # needs.
             version=0.0.0-nightly.g${COMMIT:0:12}
             publish=true
           fi
@@ -341,9 +363,13 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # Pushes the tested image, then the chart with that image's digest, then
-  # moves the chart's tag `deploy` to it. A version already published is
-  # left as it is, and so is `deploy`.
+  # Pushes the tested image, then the chart with that image's digest. A
+  # version already published is left as it is, and so is `deploy`: only a
+  # version this job pushed moves it. This job has no group of its own: the
+  # run's group serialises the publishes of one ref, and those of different
+  # refs push different versions. A group shared across refs would let GitHub
+  # replace a waiting tag publish with a later one of the default branch, and
+  # the tag's chart would never be published.
   publish:
     name: Publish the server image and chart
     needs: [source, installer, chart, image]
@@ -353,9 +379,8 @@ jobs:
     permissions:
       contents: read
       packages: write
-    concurrency:
-      group: netinstall-publish
-      cancel-in-progress: false
+    outputs:
+      pushed: ${{ steps.published.outputs.skip == 'false' }}
     steps:
       - uses: actions/checkout@v7
 
@@ -427,8 +452,28 @@ jobs:
           helm package netinstall/chart --version "$VERSION" --app-version "$VERSION" --destination "$RUNNER_TEMP"
           helm push "$RUNNER_TEMP/$CHART-$VERSION.tgz" "oci://$CHART_REPOSITORY"
 
+  # Moves the chart's tag `deploy` to the version the publish job pushed:
+  # the last version published wins. Every move of every ref is in one
+  # group and never cancelled, so two moves never interleave, and each ends
+  # with `deploy` on its version. GitHub replaces a move that is still
+  # waiting with a later one, which belongs to a publish that finished
+  # later: the replaced move would have been overwritten by it anyway, so
+  # `deploy` ends where it would have, on the last version published. The
+  # replaced run shows this job as cancelled; its version stays published.
+  deploy:
+    name: Move the chart's tag deploy
+    needs: [source, publish]
+    if: needs.publish.outputs.pushed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    concurrency:
+      group: netinstall-deploy
+      cancel-in-progress: false
+    steps:
       - name: Move the tag deploy to this chart
-        if: steps.published.outputs.skip == 'false'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ACTOR: ${{ github.actor }}
