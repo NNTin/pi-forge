@@ -258,6 +258,79 @@ class WatchTest(unittest.TestCase):
         self.assertEqual(lines[0]["devices"], ["dc:a6:32:00:00:01", "dc:a6:32:00:00:02"])
 
 
+class Rounds:
+    """A stopping event for watch(): runs between(round) after each round, and stops after the last."""
+
+    def __init__(self, between):
+        self.between, self.round = between, 0
+
+    def wait(self, _interval):
+        self.round += 1
+        return self.between(self.round)
+
+
+class WatchRecordTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        directory = Path(temp.name)
+        (directory / "devices.yaml").write_text(EXAMPLE, encoding="utf-8")
+        self.fakes = fake_services.Fakes()
+        self.fakes.add_configmap("netinstall-installed")
+        # An entry someone broke by hand.
+        self.fakes.configmaps["netinstall-installed"]["data"] = {"dc-a6-32-00-00-01": "{"}
+        fakes_server = fake_services.start(self.fakes)
+        self.addCleanup(fake_services.stop, fakes_server)
+        (directory / "token").write_text(fake_services.TOKEN)
+        kube = Kubernetes(self.fakes.base_url, directory / "token", None, fake_services.NAMESPACE)
+        self.hosts = dnsmasq_config.Hosts(directory / "install-hosts", server.log)
+        self.hosts.set(())
+        self.installs = Installs(InstallRecord(kube, "netinstall-installed", server.log), self.hosts, server.log)
+        self.cache = ImageCache(directory / "images", 1 << 20, None, server.log)
+        self.cache.wipe()
+        self.settings = server.DeviceSettings(directory)
+        self.now = 0
+
+    def watch(self, between):
+        return quiet(server.watch, self.settings, self.installs, self.cache, Rounds(between), 5, 30,
+                     lambda: self.now)[1]
+
+    def test_an_edit_of_the_record_takes_effect_without_a_restart(self):
+        answered = []
+
+        def between(round):
+            answered.append(self.hosts.path.read_text())
+            if round == 1:
+                # Fixed by removing the entry; the next read is due 30 s on.
+                del self.fakes.configmaps["netinstall-installed"]["data"]["dc-a6-32-00-00-01"]
+                self.now += 5
+            elif round == 2:
+                self.now += 25
+            return round == 3
+
+        lines = self.watch(between)
+        self.assertEqual(answered[0], "dc:a6:32:00:00:02,set:pi-forge-install\n")
+        # Not read again before 30 s.
+        self.assertEqual(answered[1], answered[0])
+        self.assertEqual(answered[2], "dc:a6:32:00:00:01,set:pi-forge-install\ndc:a6:32:00:00:02,set:pi-forge-install\n")
+        records = [line for line in lines if line["event"] == "record"]
+        self.assertEqual([record["invalid"] for record in records], [["dc:a6:32:00:00:01"], []])
+
+    def test_an_unchanged_record_is_logged_once_and_a_failed_read_keeps_it(self):
+        self.fakes.configmaps["netinstall-installed"]["data"] = {}
+
+        def between(round):
+            self.now += 30
+            if round == 2:
+                self.fakes.kube_failures = 1
+            return round == 4
+
+        lines = self.watch(between)
+        self.assertEqual([line["event"] for line in lines if line["event"].startswith("record")],
+                         ["record", "record-unavailable"])
+        self.assertEqual(len(self.hosts.path.read_text().splitlines()), 2)
+
+
 class KubernetesTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

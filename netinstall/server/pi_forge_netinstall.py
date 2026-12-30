@@ -75,6 +75,8 @@ DNSMASQ_USER = "dnsmasq"
 # How often the server looks for new device settings: the kubelet updates
 # a mounted Secret within about a minute of a change.
 WATCH_INTERVAL = 5
+# How often it reads the install record again, for edits of the ConfigMap.
+RECORD_INTERVAL = 30
 
 
 def log(event, **fields):
@@ -226,17 +228,32 @@ class DeviceSettings:
         return devices
 
 
-def watch(device_settings, installs, cache, stopping, interval=WATCH_INTERVAL):
-    """Read the install record until it is read, and the device settings
-    whenever they change; drop the images nobody needs."""
+def watch(device_settings, installs, cache, stopping, interval=WATCH_INTERVAL,
+          record_interval=RECORD_INTERVAL, clock=time.monotonic):
+    """Read the install record every record_interval seconds, and the device
+    settings whenever they change; drop the images nobody needs.
+
+    The record is read again so that an edit of the ConfigMap, such as a
+    fixed or removed entry, takes effect without a restart. Only a change is
+    logged."""
     record_error = None
+    record_seen = None
+    record_read = None
     while True:
         try:
-            if not installs.record.loaded:
+            now = clock()
+            if not installs.record.loaded or record_read is None or now - record_read >= record_interval:
                 try:
                     installs.load_record()
-                    log("record", devices=sorted(installs.record.entries), name=installs.record.name)
+                    record_read = now
+                    record_error = None
+                    seen = (installs.record.entries, installs.record.invalid)
+                    if seen != record_seen:
+                        log("record", devices=sorted(installs.record.entries), invalid=sorted(installs.record.invalid),
+                            name=installs.record.name)
+                    record_seen = seen
                 except KubernetesError as error:
+                    # The last record read stays in use.
                     if str(error) != record_error:
                         log("record-unavailable", error=str(error))
                     record_error = str(error)

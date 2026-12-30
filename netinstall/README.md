@@ -68,7 +68,8 @@ the token its install record holds as done. Changing the token installs the devi
 - **The install record** is the ConfigMap `<release>-installed`. Each device has one entry under its MAC, with `-` for
   `:` as ConfigMap keys need: `{"token_sha256": "…", "attempts": 1, "done": true}`. It holds the token's SHA-256, never
   the token: the ConfigMap is no Secret. The server reads it at start and writes it through the API, so a pod restart
-  never installs a device again. An entry the server can't read blocks its device until someone fixes or removes it.
+  never installs a device again. An entry the server can't read blocks its device until someone fixes or removes it; the
+  server reads the record again every 30 s, so an edit takes effect without a restart.
 - **Attempts.** An attempt is an install the server handed out (`GET /install`). It ends with "done", or it failed: the
   installer reported the failure, or it never reported and the device asked again. After **three** attempts with the
   same token that didn't end in "done", the device gets no answer until its token changes. The record holds the attempts
