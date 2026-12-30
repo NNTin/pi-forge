@@ -1,7 +1,7 @@
 # The network installer for the Raspberry Pi 4 (pi-forge#55): the Pi 4 boot
 # files of boot-files.nix with the initramfs of installer-initrd.nix, built
-# for the vendor kernel of the rpi4 images. The server image ships it once
-# the server serves installs (pi-forge#57); it is no release asset.
+# for the vendor kernel of the rpi4 images. The server image serves it over
+# TFTP (pi-forge#57); it is no release asset.
 #
 #   nix build .#packages.aarch64-linux.netinstall-installer
 {

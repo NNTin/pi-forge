@@ -1,9 +1,9 @@
 # The files a Raspberry Pi 4 loads over TFTP for a network boot: the Pi 4
 # firmware, config.txt, the vendor kernel of the rpi4 images (gzip) and an
 # initramfs, with a base cmdline.txt. The server rewrites cmdline.txt at
-# start with its own address (netinstall/server). The stub installer
-# (pi-forge#54) and the installer (pi-forge#55) differ only in their
-# initramfs.
+# start with its own address (netinstall/server). The installer
+# (pi-forge#55) brings its own initramfs; the spike's stub installer
+# (pi-forge#54) had another one.
 {
   lib,
   pkgs,
@@ -61,7 +61,7 @@ pkgs.runCommand name { } ''
     exit 1
   fi
   cp ${configTxt} $out/config.txt
-  # The server appends pi_forge.server=ADDRESS:PORT and pi_forge.after.
+  # The server appends pi_forge.server=ADDRESS:PORT.
   # panic=10: an initramfs that panics restarts instead of waiting for
   # someone to power the Pi off and on.
   echo "console=serial0,115200 console=tty1 rdinit=/init loglevel=6 panic=10" >$out/cmdline.txt

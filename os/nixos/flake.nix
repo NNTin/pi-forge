@@ -98,14 +98,9 @@
       # The network install's boot files for the Pi 4, from the kernel and
       # firmware of the rpi4 images; CI builds both on ARM (netinstall/).
       packages.aarch64-linux = {
-        # The stub installer of the spike (pi-forge#54), which the server
-        # image ships until the server serves installs (pi-forge#57).
-        netinstall-stub = import ./netinstall/stub.nix {
-          inherit lib;
-          inherit (self.nixosConfigurations.rpi4-base) pkgs config;
-        };
         # The installer (pi-forge#55): writes a release image and its
-        # cloud-init files to the SD card or USB drive.
+        # cloud-init files to the SD card or USB drive. The server image
+        # (netinstall/server) serves it over TFTP.
         netinstall-installer = import ./netinstall/installer.nix {
           inherit lib;
           inherit (self.nixosConfigurations.rpi4-base) pkgs config;
