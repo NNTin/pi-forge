@@ -222,24 +222,31 @@ server's service account may get and update that ConfigMap and nothing else.
 
 **NNTin's cluster.** [NNTin/lair.nntin.xyz](https://github.com/NNTin/lair.nntin.xyz) deploys the chart with Flux
 ([lair#31](https://github.com/NNTin/lair.nntin.xyz/issues/31)): the HelmRelease `netinstall` in namespace `pi-forge`
-follows the chart's OCI tag `deploy`, which every publish moves. Its values, the device Secret, the host firewall and how
-to run a chart from a working tree there (suspend the HelmRelease first) are in its
-[`docs/pi-forge/deployment.md`](https://github.com/NNTin/lair.nntin.xyz/blob/develop/docs/pi-forge/deployment.md).
+follows the chart's OCI tag `deploy`, which every publish moves. Its values, the host firewall and how to run a chart
+from a working tree there (suspend the HelmRelease first) are in its
+[`docs/pi-forge/deployment.md`](https://github.com/NNTin/lair.nntin.xyz/blob/develop/docs/pi-forge/deployment.md). The
+device Secret comes from pi-forge: [`apply`](#the-device-settings) creates and updates it.
 
 ## The device settings
 
 The settings of every device are in one Kubernetes Secret ([#56](https://github.com/NNTin/pi-forge/issues/56)): its key
 `devices.yaml`, which the chart's `devicesSecret` names. Real values never go into this repository or into an image;
 [`devices.example.yaml`](devices.example.yaml) shows every field with placeholders. Keep the real file out of Git, with
-mode 0600, such as `~/.config/pi-forge/devices.yaml`, and check it before you apply it (the check needs PyYAML):
+mode 0600, such as `~/.config/pi-forge/devices.yaml`, and check it before you apply it (both need PyYAML, `apply` also
+`kubectl`):
 
 ```sh
 python3 shared/netinstall_devices.py check ~/.config/pi-forge/devices.yaml
+python3 shared/netinstall_devices.py apply ~/.config/pi-forge/devices.yaml
 ```
 
-It lists the devices, or names the device and the field of each problem. It never prints a password hash, a Wi-Fi
-network or passphrase, an install token or a key. `shared/netinstall_devices.py` holds the schema; the server reads the
-Secret with it.
+`check` lists the devices, or names the device and the field of each problem. `apply` checks the file the same way,
+refuses it unless its mode is exactly 0600, and creates or updates the Secret `pi-forge-devices`, key `devices.yaml`, in
+the namespace `pi-forge` with `kubectl apply --server-side`, which keeps no copy of the data in an annotation. Without
+`FILE` it applies `~/.config/pi-forge/devices.yaml`; `--kubeconfig` and `--context` go to `kubectl`. The Secret reaches
+`kubectl` on its standard input, never on its command line. Neither command ever prints a password hash, a Wi-Fi network
+or passphrase, an install token or a key, and `apply` doesn't show `kubectl`'s output, which may quote the object.
+`shared/netinstall_devices.py` holds the schema; the server reads the Secret with it.
 
 `defaults` holds what devices share, `devices` each device by its key, the MAC of its Ethernet port in lower case and
 quoted ([#54](https://github.com/NNTin/pi-forge/issues/54)). A device's own value replaces the default as a whole, all of
@@ -256,6 +263,7 @@ quoted ([#54](https://github.com/NNTin/pi-forge/issues/54)). A device's own valu
 | `passwordless_sudo` | `true` or `false` (the default). |
 | `wifi.ssid`, `wifi.password`, `wifi.country` | Optional. Leave `password` out for an open network. |
 | `timezone`, `keyboard` | Optional, as Imager offers them. |
+| `agent.enabled` | `true` or `false` (the default): whether the install sets up the device's pi-forge agent ([#86](https://github.com/NNTin/pi-forge/issues/86)). |
 | `install_token` | Per device only: changing it installs the device again. |
 
 **The install token** also tells the server that an install report comes from the device's installer, and not from a
@@ -280,15 +288,11 @@ NixOS images apply the hostname, the user, its keys and sudo choice, and the Wi-
 1. **Find the MAC** of the Pi's Ethernet port: `cat /sys/class/net/eth0/address` on a Pi that runs an OS, or the
    router's list of DHCP clients.
 2. **Add the device** under `devices`, with its `hostname` and a new `install_token`, and check the file.
-3. **Create or update the Secret** that `devicesSecret` names:
+3. **Create or update the Secret** that `devicesSecret` names, `pi-forge-devices` in the namespace `pi-forge`:
 
    ```sh
-   kubectl -n pi-forge create secret generic pi-forge-devices \
-     --from-file=devices.yaml="$HOME/.config/pi-forge/devices.yaml" --dry-run=client -o yaml |
-     kubectl -n pi-forge apply -f -
+   python3 shared/netinstall_devices.py apply ~/.config/pi-forge/devices.yaml
    ```
-
-   On NNTin's cluster, lair's `tools/pi-forge/provision-secrets.py` does this.
 4. **Reboot the Pi** about a minute later: the kubelet updates the mounted Secret within about a minute, and the server
    reads it within 5 s after. A Pi that reboots before that gets no answer and boots its disk; reboot it again.
 

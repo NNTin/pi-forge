@@ -4,6 +4,12 @@ Kubernetes Secret that the server mounts (pi-forge#56).
 
     netinstall_devices.py check FILE    validate a devices.yaml and list its
                                         devices without any secret value
+    netinstall_devices.py apply [FILE]  check it, refuse it unless its mode
+                                        is 0600, and create or update the
+                                        Secret pi-forge-devices (key
+                                        devices.yaml) in the namespace
+                                        pi-forge with kubectl; FILE defaults
+                                        to ~/.config/pi-forge/devices.yaml
 
 The file has the settings shared by every device under `defaults`, and those
 of each device under `devices`, by its device key: the MAC of its Ethernet
@@ -25,6 +31,8 @@ it. netinstall/devices.example.yaml shows every field, with placeholders.
     wifi                 ssid, password (left out for an open network) and
                          country, optional
     timezone, keyboard   optional
+    agent.enabled        true or false (the default): whether the install
+                         sets up the device's pi-forge agent (pi-forge#86)
     install_token        per device only: changing it installs the device
                          again
 
@@ -42,9 +50,13 @@ init_format of the device's image.
 import argparse
 import base64
 from dataclasses import dataclass, field
+import json
+import os
 from pathlib import Path
 import re
+import stat
 import struct
+import subprocess
 import sys
 
 import yaml
@@ -53,6 +65,13 @@ import imager_cloudinit
 
 # The key of the Secret, and the name of the file that becomes it.
 SECRET_KEY = "devices.yaml"
+# Where apply puts it: the Secret that the chart's devicesSecret names on
+# NNTin's cluster, in the namespace of the netinstall release.
+NAMESPACE = "pi-forge"
+SECRET_NAME = "pi-forge-devices"
+FIELD_MANAGER = "pi-forge-devices"
+# The real file, outside Git.
+DEFAULT_FILE = Path("~/.config/pi-forge/devices.yaml")
 
 
 @dataclass(frozen=True)
@@ -104,7 +123,7 @@ INSTALL_TOKEN = re.compile(r"[A-Za-z0-9._~-]{22,128}")
 
 FIELDS = (
     "image", "channel", "disk", "hostname", "user", "ssh_authorized_keys", "passwordless_sudo",
-    "wifi", "timezone", "keyboard", "install_token",
+    "wifi", "timezone", "keyboard", "agent", "install_token",
 )
 DEVICE_ONLY = ("hostname", "install_token")
 REQUIRED = ("image", "channel", "disk", "hostname", "user", "ssh_authorized_keys", "install_token")
@@ -135,6 +154,7 @@ class Device:
     wifi: Wifi = field(default=None, repr=False)
     timezone: str = ""
     keyboard: str = ""
+    agent_enabled: bool = False
 
     def imager_settings(self):
         wifi = self.wifi or Wifi(ssid="", country="")
@@ -364,6 +384,15 @@ def _keyboard(value):
     return keyboard
 
 
+def _agent(value):
+    agent = _mapping(value, ("enabled",), "agent")
+    if "enabled" not in agent:
+        raise Invalid("missing", "agent.enabled")
+    if not isinstance(agent["enabled"], bool):
+        raise Invalid(f"must be true or false, YAML read {_kind(agent['enabled'])}", "agent.enabled")
+    return agent["enabled"]
+
+
 def _install_token(value):
     if not isinstance(value, str) or not INSTALL_TOKEN.fullmatch(value):
         raise Invalid("must be 22 to 128 letters, digits and . _ ~ -, such as "
@@ -382,6 +411,7 @@ CHECKS = {
     "wifi": _wifi,
     "timezone": _timezone,
     "keyboard": _keyboard,
+    "agent": _agent,
     "install_token": _install_token,
 }
 
@@ -475,6 +505,7 @@ def load(text):
             ssh_authorized_keys=merged["ssh_authorized_keys"], install_token=merged["install_token"],
             passwordless_sudo=bool(merged.get("passwordless_sudo")), wifi=merged.get("wifi"),
             timezone=merged.get("timezone") or "", keyboard=merged.get("keyboard") or "",
+            agent_enabled=bool(merged.get("agent")),
         )
 
     errors += _duplicates(devices.values(), "hostname", lambda device: device.hostname, show=True)
@@ -508,25 +539,118 @@ def load_file(path):
 
 # ------------------------------------------------------------------ CLI
 
+def _show_errors(path, errors):
+    for line in errors:
+        print(f"{path}: {line}", file=sys.stderr)
+
+
+def _show_devices(path, devices):
+    for device in devices.values():
+        agent = ", agent on" if device.agent_enabled else ""
+        print(f"{device.key}: {device.hostname}, {device.image.name} ({device.channel}) on {device.disk}{agent}")
+    print(f"{path}: {len(devices)} device{'s' if len(devices) != 1 else ''}, valid")
+
+
 def check(path):
     try:
         devices = load_file(path)
     except SchemaError as error:
-        for line in error.errors:
-            print(f"{path}: {line}", file=sys.stderr)
+        _show_errors(path, error.errors)
         return 1
-    for device in devices.values():
-        print(f"{device.key}: {device.hostname}, {device.image.name} ({device.channel}) on {device.disk}")
-    print(f"{path}: {len(devices)} device{'s' if len(devices) != 1 else ''}, valid")
+    _show_devices(path, devices)
+    return 0
+
+
+def read_private(path):
+    """The bytes of a regular file of mode 0600; SchemaError otherwise.
+
+    The mode is that of the file opened, so it cannot change between the
+    check and the read."""
+    try:
+        descriptor = os.open(path, os.O_RDONLY)
+    except OSError as error:
+        raise SchemaError([f"cannot read it: {error.__class__.__name__}"]) from None
+    try:
+        status = os.fstat(descriptor)
+        if not stat.S_ISREG(status.st_mode):
+            raise SchemaError(["it is not a regular file"])
+        mode = stat.S_IMODE(status.st_mode)
+        if mode != 0o600:
+            raise SchemaError([f"its mode is {mode:04o}; it holds secrets, so it must be 0600: chmod 600 it"])
+        with os.fdopen(descriptor, "rb", closefd=False) as file:
+            return file.read()
+    finally:
+        os.close(descriptor)
+
+
+def secret(data, namespace=NAMESPACE, name=SECRET_NAME):
+    """The Secret with the file's bytes under SECRET_KEY, unchanged."""
+    return {
+        "apiVersion": "v1", "kind": "Secret",
+        "metadata": {"name": name, "namespace": namespace},
+        "type": "Opaque",
+        "data": {SECRET_KEY: base64.b64encode(data).decode("ascii")},
+    }
+
+
+def apply(path, kubectl="kubectl", kubeconfig=None, context=None):
+    """Check the file and create or update the Secret from it with kubectl.
+
+    The Secret goes to kubectl on its standard input, never as an argument,
+    and with server-side apply, which keeps no copy of it in an annotation.
+    kubectl's own output is not shown: an error of it may quote the object.
+    """
+    try:
+        data = read_private(path)
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            raise SchemaError(["it is not UTF-8"]) from None
+        devices = load(text)
+    except SchemaError as error:
+        _show_errors(path, error.errors)
+        return 1
+    _show_devices(path, devices)
+    command = [kubectl]
+    if kubeconfig:
+        command.append(f"--kubeconfig={kubeconfig}")
+    if context:
+        command.append(f"--context={context}")
+    # --force-conflicts takes the fields over from whoever applied the
+    # Secret before, such as lair's provision-secrets.py.
+    command += ["apply", "--server-side", "--force-conflicts", f"--field-manager={FIELD_MANAGER}",
+                "--output=name", "--filename=-"]
+    target = f"Secret {NAMESPACE}/{SECRET_NAME}"
+    try:
+        result = subprocess.run(command, input=json.dumps(secret(data)), text=True, capture_output=True)
+    except OSError as error:
+        print(f"{path}: cannot run {kubectl}: {error.__class__.__name__}", file=sys.stderr)
+        return 1
+    if result.returncode:
+        print(f"{path}: kubectl failed to apply the {target} (exit status {result.returncode}); its output is not "
+              "shown, as it may quote the file's values. Check that kubectl reaches the cluster and may patch "
+              f"Secrets in the namespace {NAMESPACE}.", file=sys.stderr)
+        return 1
+    print(f"{path}: applied as the {target}, key {SECRET_KEY}")
     return 0
 
 
 def main(argv):
-    parser = argparse.ArgumentParser(description="Check the device settings of the network install.")
+    parser = argparse.ArgumentParser(description="Check the device settings of the network install, "
+                                                 "and apply them to the cluster.")
     commands = parser.add_subparsers(dest="command", required=True)
     check_command = commands.add_parser("check", help="validate a devices.yaml")
     check_command.add_argument("file", type=Path)
+    apply_command = commands.add_parser(
+        "apply", help=f"validate a devices.yaml of mode 0600 and create or update the Secret "
+                      f"{NAMESPACE}/{SECRET_NAME} from it with kubectl")
+    apply_command.add_argument("file", type=Path, nargs="?", default=DEFAULT_FILE,
+                               help=f"default: {DEFAULT_FILE}")
+    apply_command.add_argument("--kubeconfig", help="kubectl's --kubeconfig")
+    apply_command.add_argument("--context", help="kubectl's --context")
     arguments = parser.parse_args(argv)
+    if arguments.command == "apply":
+        return apply(arguments.file.expanduser(), kubeconfig=arguments.kubeconfig, context=arguments.context)
     return check(arguments.file)
 
 
