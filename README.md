@@ -62,6 +62,16 @@ newest published pi-forge release, including prereleases, and refreshes the
 official Raspberry Pi OS Lite entry weekly. Imager downloads the selected image
 and verifies its decompressed SHA-256. First boot still needs hardware testing.
 
+## Network install
+
+A Raspberry Pi 4 on wired Ethernet can also get a pi-forge image over the LAN,
+without Imager: a server pod on a Kubernetes node of the same LAN segment
+writes the image and the device's settings, the cloud-init files Imager would
+write, to the Pi's SD card or USB drive. It was tested on one Pi 4, onto its SD
+card; Raspberry Pi 3 is not supported. Requirements, the boot order, the device
+settings, the Helm chart and the known limitations are in
+[netinstall/README.md](netinstall/README.md).
+
 ## Website
 
 `site/` holds the website. `site/build.py` verifies the newest published release
