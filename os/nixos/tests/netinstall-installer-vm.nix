@@ -95,6 +95,7 @@ in
     import json
     import lzma
     import re
+    import struct
     import subprocess
     import tempfile
     import time
@@ -130,22 +131,30 @@ in
     image = lzma.decompress(Path("${testImage}/test.img.xz").read_bytes())
     assert len(image) == size and hashlib.sha256(image).hexdigest() == manifest["extract_sha256"]
 
+    # The boot partition, from the image's MBR: the installer changes it
+    # when it writes the cloud-init files, after its extract_sha256 check.
+    boot_start, boot_sectors = struct.unpack_from("<II", image, 446 + 8)
+    boot = slice(boot_start * 512, (boot_start + boot_sectors) * 512)
+
+    def first_difference(data, expected, offset):
+        return offset + next(i for i in range(len(expected)) if i >= len(data) or data[i] != expected[i])
+
     def assert_holds_image(path):
-        """The disk starts with the image's bytes; else where they differ."""
+        """The disk holds the image, but for the files written to its boot partition."""
         data = path.read_bytes()
-        if data[:size] == image:
-            return
-        first = next(i for i in range(size) if i >= len(data) or data[i] != image[i])
-        moved = data.find(image[mib:mib + 4096])
-        raise AssertionError(
-            f"{path} does not hold the image: the first difference is at byte {first}; "
-            f"blank: {is_blank(path)}; the image's second MiB starts at byte {moved} of the disk, not {mib}"
-        )
+        for part in (slice(0, boot.start), slice(boot.stop, size)):
+            if data[part] != image[part]:
+                raise AssertionError(
+                    f"{path} differs from the image at byte {first_difference(data[part], image[part], part.start)}, "
+                    f"outside the boot partition; blank: {is_blank(path)}"
+                )
+        partition = disks / f"{path.stem}-boot.img"
+        partition.write_bytes(data[boot])
+        subprocess.run(["${hostPkgs.dosfstools}/bin/fsck.fat", "-n", str(partition)], check=True)
 
     def fat_file(path, name):
-        # The boot partition starts at 1 MiB.
         return subprocess.run(
-            ["${hostPkgs.mtools}/bin/mtype", "-i", f"{path}@@1M", f"::{name}"],
+            ["${hostPkgs.mtools}/bin/mtype", "-i", f"{path}@@{boot.start}", f"::{name}"],
             check=True, capture_output=True, text=True, env={"MTOOLS_SKIP_CHECK": "1"},
         ).stdout
 
