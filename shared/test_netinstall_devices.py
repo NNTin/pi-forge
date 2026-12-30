@@ -352,18 +352,41 @@ class CommandLine(unittest.TestCase):
 # Stands in for kubectl: records its arguments and standard input in
 # $FAKE_KUBECTL, and exits with $FAKE_KUBECTL_EXIT after printing what it
 # read, as an error of kubectl may quote the object.
+# A kubectl that records its calls and keeps the Secret in FAKE_KUBECTL/secret.json:
+# apply sets the data and keeps the annotations, as server-side apply keeps
+# the fields of other managers; patch applies a JSON merge patch.
 FAKE_KUBECTL = """\
 #!{python}
 import json, os, sys
 from pathlib import Path
 record = Path(os.environ["FAKE_KUBECTL"])
 data = sys.stdin.read()
+arguments = [a for a in sys.argv[1:] if not a.startswith(("--kubeconfig=", "--context=", "--namespace="))]
 record.joinpath("calls").open("a").write(json.dumps({{"argv": sys.argv[1:], "stdin": data}}) + "\\n")
-print("secret/pi-forge-devices")
 code = int(os.environ.get("FAKE_KUBECTL_EXIT", "0"))
+if arguments[0] == "patch":
+    code = code or int(os.environ.get("FAKE_KUBECTL_PATCH_EXIT", "0"))
 if code:
-    print("error: " + data, file=sys.stderr)
-sys.exit(code)
+    print("error: " + data + " ".join(sys.argv), file=sys.stderr)
+    sys.exit(code)
+stored = record / "secret.json"
+current = json.loads(stored.read_text()) if stored.exists() else None
+if arguments[0] == "apply":
+    manifest = json.loads(data)
+    if current:
+        manifest["metadata"] = {{**current["metadata"], **manifest["metadata"]}}
+    current = manifest
+elif arguments[0] == "patch":
+    patch = json.loads(next(a for a in arguments if a.startswith("--patch="))[len("--patch="):])
+    annotations = current["metadata"].get("annotations", {{}})
+    for key, value in patch["metadata"]["annotations"].items():
+        if value is None:
+            annotations.pop(key, None)
+        else:
+            annotations[key] = value
+    current["metadata"]["annotations"] = annotations
+stored.write_text(json.dumps(current))
+print("secret/pi-forge-devices")
 """
 
 
@@ -421,30 +444,64 @@ class Apply(unittest.TestCase):
         self.assertEqual(out, f"{MAC}: pi-1, pi-forge-nixos-ao-rpi4 (latest) on sd, agent on\n"
                               f"{self.file}: 1 device, valid\n"
                               f"{self.file}: applied as the Secret pi-forge/pi-forge-devices, key devices.yaml\n")
-        (call,) = self.calls()
+        call, patch = self.calls()
         self.assertEqual(call["argv"], ["apply", "--server-side", "--force-conflicts",
                                         "--field-manager=pi-forge-devices", "--output=name", "--filename=-"])
+        self.assertEqual(patch, {"argv": [
+            "--namespace=pi-forge", "patch", "secret", "pi-forge-devices", "--type=merge", "--output=name",
+            "--field-manager=pi-forge-devices",
+            '--patch={"metadata": {"annotations": {"kubectl.kubernetes.io/last-applied-configuration": null}}}'],
+            "stdin": ""})
         secret = json.loads(call["stdin"])
         self.assertEqual(secret["metadata"], {"name": "pi-forge-devices", "namespace": "pi-forge"})
         self.assertEqual((secret["kind"], secret["type"], list(secret["data"])), ("Secret", "Opaque", ["devices.yaml"]))
         self.assertEqual(base64.b64decode(secret["data"]["devices.yaml"]).decode(), text)
         # Server-side apply: no annotation keeps a copy of the data.
         self.assertNotIn("annotations", secret["metadata"])
+        self.assertEqual(self.stored()["metadata"]["annotations"], {})
+
+    def stored(self):
+        return json.loads((self.record / "secret.json").read_text())
+
+    def test_removes_the_copy_a_client_side_apply_left(self):
+        # As lair's client-side kubectl apply left the Secret: with a copy of
+        # its data in the annotation, and another annotation, which stays.
+        old = nd.secret(document().encode())
+        (self.record / "secret.json").write_text(json.dumps({**old, "metadata": {**old["metadata"], "annotations": {
+            nd.LAST_APPLIED: json.dumps(old), "example.com/note": "kept"}}}))
+        self.write(document())
+        code, out, err = self.run_main("apply", str(self.file))
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(self.stored()["metadata"]["annotations"], {"example.com/note": "kept"})
+        self.assertNotIn(base64.b64encode(document().encode()).decode()[:40], out)
+
+    def test_a_failed_annotation_removal_fails_apply(self):
+        self.write(document())
+        with mock.patch.dict(os.environ, {"FAKE_KUBECTL_PATCH_EXIT": "1"}):
+            code, out, err = self.run_main("apply", str(self.file))
+        self.assertEqual(code, 1)
+        self.assertNotIn("applied as", out)
+        self.assertEqual(err, f"{self.file}: kubectl failed to remove the annotation "
+                              "kubectl.kubernetes.io/last-applied-configuration of the Secret pi-forge/pi-forge-devices "
+                              "(exit status 1); its output is not shown, as it may quote the file's values. Check that "
+                              "kubectl reaches the cluster and may patch Secrets in the namespace pi-forge.\n")
 
     def test_no_secret_on_the_command_line(self):
         self.write(document())
         self.run_main("apply", str(self.file), "--context", "nuc", "--kubeconfig", "/k/config")
-        (call,) = self.calls()
-        self.assertEqual(call["argv"][:2], ["--kubeconfig=/k/config", "--context=nuc"])
-        for secret in self.SECRETS:
-            self.assertNotIn(secret, " ".join(call["argv"]))
+        calls = self.calls()
+        self.assertEqual(len(calls), 2)
+        for call in calls:
+            self.assertEqual(call["argv"][:2], ["--kubeconfig=/k/config", "--context=nuc"])
+            for secret in self.SECRETS:
+                self.assertNotIn(secret, " ".join(call["argv"]))
 
     def test_the_default_file(self):
         path = self.write(document(), path=self.root / "home/.config/pi-forge/devices.yaml")
         code, out, _ = self.run_main("apply")
         self.assertEqual(code, 0)
         self.assertIn(f"{path}: applied as the Secret pi-forge/pi-forge-devices", out)
-        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(len(self.calls()), 2)
 
     def test_refuses_a_mode_other_than_0600(self):
         for mode in (0o644, 0o640, 0o604, 0o400, 0o700, 0o666):
@@ -471,6 +528,11 @@ class Apply(unittest.TestCase):
         directory.mkdir(mode=0o700)
         code, _, err = self.run_main("apply", str(directory))
         self.assertEqual((code, err), (1, f"{directory}: it is not a regular file\n"))
+        # A FIFO is refused at once: opening it does not wait for a writer.
+        fifo = self.root / "fifo.yaml"
+        os.mkfifo(fifo, 0o600)
+        code, _, err = self.run_main("apply", str(fifo))
+        self.assertEqual((code, err), (1, f"{fifo}: it is not a regular file\n"))
         self.file.write_bytes(b"\xff\xfe")
         self.file.chmod(0o600)
         code, _, err = self.run_main("apply", str(self.file))
@@ -484,6 +546,7 @@ class Apply(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertNotIn("applied", out)
         self.assertIn("kubectl failed to apply the Secret pi-forge/pi-forge-devices (exit status 1)", err)
+        self.assertEqual(len(self.calls()), 1)
         self.assertNotIn(base64.b64encode(document().encode()).decode()[:40], err)
 
     def test_without_kubectl(self):
