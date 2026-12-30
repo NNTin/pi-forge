@@ -153,13 +153,18 @@ class Installs:
     def __init__(self, record, hosts, log):
         self.record, self.hosts, self.log = record, hosts, log
         self.devices = {}
-        # The image (its SHA-256) each device got at its last attempt.
+        # (token SHA-256, image SHA-256) of each device's last attempt.
         self.handed = {}
         self.lock = threading.RLock()
 
     def set_devices(self, devices):
         with self.lock:
             self.devices = dict(devices)
+            # A new token, or no device: the attempt it was handed for is over.
+            for mac in list(self.handed):
+                device = self.devices.get(mac)
+                if device is None or token_sha256(device.install_token) != self.handed[mac][0]:
+                    del self.handed[mac]
             self.refresh()
 
     def load_record(self):
@@ -200,9 +205,14 @@ class Installs:
                 self.log("answering", devices=answering)
 
     def wanted_images(self):
-        """The images handed to devices whose install is still pending."""
+        """The images of the devices' last attempts, but for installed devices.
+
+        A device whose last attempt is running is FAILED already: the
+        attempt was counted when it started. Its image stays wanted until it
+        reports the failure, or its token changes.
+        """
         with self.lock:
-            return {self.handed[mac] for mac in self.answering() if mac in self.handed}
+            return {image for mac, (_, image) in self.handed.items() if self.state(mac)[0] in (PENDING, FAILED)}
 
     def begin(self, mac):
         """The device's settings, when it may start an install attempt."""
@@ -237,7 +247,7 @@ class Installs:
                 return replace(entry, attempts=entry.attempts + 1)
 
             entry = self._update(mac, attempt)
-            self.handed[mac] = image
+            self.handed[mac] = (digest, image)
             self.refresh()
             return entry.attempts
 
@@ -273,10 +283,13 @@ class Installs:
         """Check a failure report's token; the attempts so far with it.
 
         The attempt was counted when it started, so the report changes
-        nothing in the record.
+        nothing in the record. After the last attempt, the device's image is
+        no longer wanted.
         """
         with self.lock:
             self._check_token(mac, token)
+            if self.state(mac)[0] == FAILED:
+                self.handed.pop(mac, None)
             entry = self.record.entries.get(mac)
             if entry is None or entry.token_sha256 != token_sha256(token):
                 return 0

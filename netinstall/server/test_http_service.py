@@ -185,6 +185,15 @@ class HttpServiceTest(unittest.TestCase):
         self.assertEqual(self.call("/install/failed", {"mac": TWO, "token": "", "reason": "no DHCP lease"})[0], 204)
         self.assertFalse(self.requests()[-1]["settings"])
 
+    def test_the_last_attempt_still_gets_its_image(self):
+        for _ in range(3):
+            status, install = self.install()
+            self.assertEqual(status, 200)
+        # The watcher drops what nobody wants while the installer waits for its disk.
+        self.cache.keep(self.app.wanted_images())
+        status, image, _ = self.call(install["image"]["url"])
+        self.assertEqual((status, image), (200, IMAGES[NIXOS]))
+
     def test_github_failures_are_retried_and_cost_no_attempt(self):
         self.app.releases = Releases(GitHub("http://127.0.0.1:9", "NNTin/pi-forge", timeout=2))
         status, text = self.install()

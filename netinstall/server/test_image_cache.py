@@ -145,6 +145,32 @@ class ImageCacheTest(unittest.TestCase):
         self.cache.wipe()
         self.assertEqual(list(self.directory.iterdir()), [])
 
+    def test_a_download_that_fails_while_a_reader_opens_it(self):
+        image = self.image()
+        self.fakes.gate = threading.Event()
+        self.cache.prepare(image)
+        entry = self.cache.entries[image.sha256]
+        results = []
+
+        def open_reader():
+            try:
+                results.append(self.cache.reader(image.sha256, image.name))
+            except Exception as error:  # noqa: BLE001 - what the reader raised
+                results.append(error)
+
+        # The download fails between the reader's lookup and its open: as the
+        # download thread does it, the state first, then the file.
+        with entry.condition:
+            thread = threading.Thread(target=open_reader)
+            thread.start()
+            time.sleep(0.2)
+            entry.state, entry.error = "failed", "the download ended early"
+            Path(entry.path).unlink()
+        thread.join(5)
+        self.fakes.gate.set()
+        self.assertIsInstance(results[0], CacheError)
+        self.assertEqual(results[0].status, 404)
+
 
 class QuantityTest(unittest.TestCase):
     def test_parse_quantity(self):

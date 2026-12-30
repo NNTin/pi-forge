@@ -111,8 +111,9 @@ which the installer tries again, and costs no attempt.
   gives up after a minute without data, which a whole download would exceed, and a download that doesn't match ends
   every transfer short, so no installer gets a complete image that wasn't checked. It also checks `extract_sha256` of
   what it wrote.
-- An image stays cached while a device with a pending install was handed it. The others are dropped once nobody reads
-  them: an install done, a new nightly, a channel that moved on.
+- An image stays cached while a device that was handed it has not finished: its install is pending, or its last
+  attempt still runs. The others are dropped once nobody reads them: an install done, a last attempt that reported its
+  failure, a new token, a new nightly, a channel that moved on.
 - The cache never holds more than `cache.sizeLimit`, past which the kubelet would evict the pod: an install whose image
   doesn't fit gets `507`. A new pod, or a restarted container, starts with an empty cache.
 

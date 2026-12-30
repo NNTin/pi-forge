@@ -137,12 +137,16 @@ class ImageCache:
 
     def reader(self, sha256, name):
         """A Stream of a prepared image; CacheError when there is none."""
+        missing = CacheError(HTTPStatus.NOT_FOUND, f"the server has no image {sha256}/{name}; ask for the install again")
         with self.lock:
             entry = self.entries.get(sha256)
-            if entry is None or entry.image.name != name or entry.state == FAILED:
-                raise CacheError(HTTPStatus.NOT_FOUND, f"the server has no image {sha256}/{name}; "
-                                                       "ask for the install again")
+            if entry is None or entry.image.name != name:
+                raise missing
+            # The state under the condition: a failed download removes its
+            # file only after it set FAILED under it.
             with entry.condition:
+                if entry.state == FAILED:
+                    raise missing
                 fd = os.open(entry.path, os.O_RDONLY)
                 entry.readers += 1
         return Stream(entry, fd)

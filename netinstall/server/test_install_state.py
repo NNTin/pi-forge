@@ -258,6 +258,29 @@ class InstallsTest(unittest.TestCase):
         self.assertEqual(self.installs.wanted_images(), {"sha-" + TWO})
 
 
+    def test_the_image_of_the_last_attempt_stays_wanted_while_it_runs(self):
+        for _ in range(MAX_ATTEMPTS):
+            self.attempt()
+        # The device is no longer answered, but its installer still needs the image.
+        self.assertEqual(self.installs.state(ONE), ("failed", 3))
+        self.assertEqual(self.installs.wanted_images(), {"sha-" + ONE})
+        self.installs.failed(ONE, TOKEN_ONE)
+        self.assertEqual(self.installs.wanted_images(), set())
+
+    def test_a_failure_with_attempts_left_keeps_the_image_for_the_next(self):
+        self.attempt()
+        self.installs.failed(ONE, TOKEN_ONE)
+        self.assertEqual(self.installs.wanted_images(), {"sha-" + ONE})
+
+    def test_a_new_token_or_no_device_releases_the_image(self):
+        for _ in range(MAX_ATTEMPTS):
+            self.attempt()
+        self.attempt(TWO)
+        self.installs.set_devices(devices(one="a-new-token-for-device-1"))
+        self.assertEqual(self.installs.wanted_images(), {"sha-" + TWO})
+        self.installs.set_devices({})
+        self.assertEqual(self.installs.wanted_images(), set())
+
 class EntryTest(unittest.TestCase):
     def test_round_trip(self):
         entry = Entry(token_sha256="a" * 64, attempts=2, done=False)
