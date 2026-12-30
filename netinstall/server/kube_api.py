@@ -1,9 +1,10 @@
-"""A minimal Kubernetes API client: get and replace one ConfigMap.
+"""A minimal Kubernetes API client: get and replace a ConfigMap, get a Secret.
 
-The server needs nothing else of the API (the chart's Role allows get and
-update of the install record only), so this is the standard library over
+The server needs nothing else of the API (the chart's Role allows exactly
+these, on its own objects by name), so this is the standard library over
 HTTPS with the pod's service account, not a client library. The token is
-read for every request: the kubelet rotates it.
+read for every request: the kubelet rotates it. Errors never hold an
+object's data.
 """
 import json
 from pathlib import Path
@@ -52,8 +53,14 @@ class Kubernetes:
             raise RuntimeError(f"no service account in {account}: {error.strerror}") from None
         return cls(f"https://{host}:{port}", account / "token", account / "ca.crt", namespace)
 
+    def _path(self, resource, name):
+        return f"/api/v1/namespaces/{quote(self.namespace, safe='')}/{resource}/{quote(name, safe='')}"
+
     def _configmap_path(self, name):
-        return f"/api/v1/namespaces/{quote(self.namespace, safe='')}/configmaps/{quote(name, safe='')}"
+        return self._path("configmaps", name)
+
+    def get_secret(self, name):
+        return self._request("GET", self._path("secrets", name))
 
     def get_configmap(self, name):
         return self._request("GET", self._configmap_path(name))

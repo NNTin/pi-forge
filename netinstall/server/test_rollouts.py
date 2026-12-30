@@ -1,0 +1,320 @@
+"""rollouts and install_state: the control page's rollouts, merged over the
+device settings, superseded by them, and their states in the record."""
+import base64
+import json
+import unittest
+
+from test_install_state import InstallsFixture, ONE, RECORD, TOKEN_ONE, TOKEN_TWO, TWO, devices  # sets the path
+
+from install_state import MAX_ATTEMPTS, Refused, token_sha256  # noqa: E402
+from kube_api import KubernetesError  # noqa: E402
+import rollouts  # noqa: E402
+from rollouts import RolloutState, RolloutsSecret, parse  # noqa: E402
+
+ROLLOUT_TOKEN = "rollout-token-SECRET-0000001"
+ROLLOUT_TOKEN_2 = "rollout-token-SECRET-0000002"
+NEW_SECRET_TOKEN = "a-new-token-for-device-1"
+UNKNOWN = "dc:a6:32:00:00:09"
+
+
+def secret(**rollouts_by_mac):
+    """The rollouts Secret's object, as the API returns it."""
+    return {"data": {mac.replace(":", "-"): base64.b64encode(json.dumps(values).encode()).decode()
+                     for mac, values in rollouts_by_mac.items()}}
+
+
+def rollout(token=ROLLOUT_TOKEN, image="pi-forge-emeet", channel="v0.3.1", **more):
+    return {"image": image, "channel": channel, "install_token": token, **more}
+
+
+class ParseTest(unittest.TestCase):
+    def setUp(self):
+        self.logs = []
+
+    def log(self, event, **fields):
+        self.logs.append({"event": event, **fields})
+
+    def test_a_rollout_per_mac(self):
+        parsed = parse(secret(**{ONE: rollout()}), self.log)
+        self.assertEqual(list(parsed), [ONE])
+        self.assertEqual(parsed[ONE].values, rollout())
+        self.assertEqual(parsed[ONE].identity, token_sha256(ROLLOUT_TOKEN))
+        self.assertNotIn(ROLLOUT_TOKEN, repr(parsed))
+
+    def test_keys_that_are_no_mac_are_ignored_and_logged(self):
+        parsed = parse({"data": {"dc:a6:32:00:00:01": "e30=", "pi-1": "e30="}}, self.log)
+        self.assertEqual(parsed, {})
+        self.assertEqual([line["event"] for line in self.logs], ["rollout-ignored", "rollout-ignored"])
+
+    def test_broken_values_have_no_values(self):
+        data = {"dc-a6-32-00-00-01": "not base64!", "dc-a6-32-00-00-02": base64.b64encode(b"{").decode(),
+                "dc-a6-32-00-00-03": base64.b64encode(b"x" * (rollouts.MAX_VALUE + 1)).decode()}
+        parsed = parse({"data": data}, self.log)
+        self.assertEqual([rollout.values for rollout in parsed.values()], [None, None, None])
+        # Each still has an identity, of its bytes.
+        self.assertEqual(len({rollout.identity for rollout in parsed.values()}), 3)
+
+    def test_a_missing_secret_is_no_rollouts(self):
+        class Kube:
+            status = 404
+
+            def get_secret(self, name):
+                raise KubernetesError("not found", self.status)
+
+        kube = Kube()
+        self.assertEqual(RolloutsSecret(kube, "netinstall-rollouts", self.log).read(), {})
+        kube.status = 403
+        with self.assertRaises(KubernetesError):
+            RolloutsSecret(kube, "netinstall-rollouts", self.log).read()
+
+
+class RolloutStateTest(unittest.TestCase):
+    def test_round_trip(self):
+        state = RolloutState("a" * 64, "b" * 64, rollouts.INVALID, ("rollout x: image: missing",))
+        self.assertEqual(RolloutState.from_text(state.to_text()), state)
+
+    def test_invalid_states(self):
+        base = {"token_sha256": "a" * 64, "secret_token_sha256": "b" * 64, "state": "armed", "errors": []}
+        for value in ([], {}, {**base, "state": "waiting"}, {**base, "token_sha256": "x"},
+                      {**base, "errors": [1]}, {**base, "more": 1}):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                RolloutState.from_text(json.dumps(value))
+
+
+class RolloutsTest(InstallsFixture):
+    """The rules of pi-forge#87's requirement 4, on the install state."""
+
+    def setUp(self):
+        super().setUp()
+        # Device 1 is installed with its settings' token.
+        self.attempt()
+        self.installs.done(ONE, TOKEN_ONE)
+
+    def roll(self, installs=None, **rollouts_by_mac):
+        """Write the rollouts Secret; a server reads it. A restarted pod reads the same."""
+        self.rollouts = parse(secret(**rollouts_by_mac), self.log)
+        (installs or self.installs).set_rollouts(self.rollouts)
+
+    def recorded(self, mac=ONE):
+        text = self.kube.configmaps[RECORD].get("data", {}).get(mac.replace(":", "-") + ".rollout")
+        return json.loads(text) if text else None
+
+    def assertNoTokenAnywhere(self):
+        for token in (ROLLOUT_TOKEN, ROLLOUT_TOKEN_2, TOKEN_ONE, TOKEN_TWO, NEW_SECRET_TOKEN):
+            self.assertNotIn(token, json.dumps(self.kube.configmaps))
+            self.assertNotIn(token, json.dumps(self.logs))
+
+    def test_the_merge(self):
+        self.assertEqual(self.answered(), [TWO])
+        self.roll(**{ONE: rollout()})
+        # The rollout's token is new: the device is answered again.
+        self.assertEqual(self.answered(), [ONE, TWO])
+        merged = self.installs.begin(ONE)
+        settings = devices()[ONE]
+        self.assertEqual((merged.image.name, merged.channel, merged.install_token),
+                         ("pi-forge-emeet", "v0.3.1", ROLLOUT_TOKEN))
+        # Every other field still comes from the device settings.
+        for name in ("hostname", "disk", "user", "password_hash", "ssh_authorized_keys", "passwordless_sudo",
+                     "wifi", "timezone", "keyboard", "agent_enabled"):
+            self.assertEqual(getattr(merged, name), getattr(settings, name), name)
+        self.assertEqual(self.recorded(), {"token_sha256": token_sha256(ROLLOUT_TOKEN),
+                                           "secret_token_sha256": token_sha256(TOKEN_ONE),
+                                           "state": "armed", "errors": []})
+        self.assertNoTokenAnywhere()
+
+    def test_a_rollout_cannot_set_other_fields(self):
+        self.roll(**{ONE: rollout(hostname="other", disk="usb")})
+        self.assertEqual(self.recorded()["state"], "invalid")
+        self.assertEqual(self.recorded()["errors"], [
+            f"rollout {ONE}: hostname: unknown field; the fields are image, channel, install_token",
+            f"rollout {ONE}: disk: unknown field; the fields are image, channel, install_token"])
+
+    def test_a_rollout_for_an_unknown_mac_is_ignored_and_logged(self):
+        self.roll(**{UNKNOWN: rollout()})
+        self.assertIsNone(self.recorded(UNKNOWN))
+        self.assertEqual(self.answered(), [TWO])
+        self.assertEqual([line for line in self.logs if line["event"] == "rollout-ignored"],
+                         [{"event": "rollout-ignored", "device": UNKNOWN, "reason": "not in the device settings"}])
+        # Logged once, not every round.
+        self.installs.sync()
+        self.assertEqual(len([line for line in self.logs if line["event"] == "rollout-ignored"]), 1)
+        # A device removed from the settings is unknown too.
+        self.roll(**{ONE: rollout()})
+        self.installs.set_devices({TWO: devices()[TWO]})
+        self.assertEqual(self.answered(), [TWO])
+
+    def test_the_merged_result_is_validated(self):
+        cases = {
+            "a Pi 3 image": (rollout(image="pi-forge-nixos-ao-rpi3"), "image: pi-forge-nixos-ao-rpi3 is a Raspberry Pi 3"),
+            "no channel": (rollout(channel="stable"), "channel: 'stable' is no channel"),
+            "a short token": (rollout(token="short"), "install_token: must be 22 to 128"),
+            "a missing field": ({"image": "pi-forge-emeet", "install_token": ROLLOUT_TOKEN}, "channel: missing"),
+            "another device's token": (rollout(token=TOKEN_TWO), "install_token: the same value is set for another device"),
+            "no object": ("pi-forge-emeet", "must be a mapping"),
+        }
+        for what, (values, error) in cases.items():
+            with self.subTest(what):
+                self.roll(**{ONE: values})
+                recorded = self.recorded()
+                self.assertEqual(recorded["state"], "invalid")
+                self.assertIn(error, recorded["errors"][0])
+                # An invalid rollout blocks the device: it gets nothing, rather
+                # than its older settings.
+                self.assertEqual(self.answered(), [TWO])
+                with self.assertRaises(Refused) as refused:
+                    self.installs.begin(ONE)
+                self.assertIn("the rollout of", refused.exception.text)
+        self.assertNotIn("short", json.dumps(self.kube.configmaps))
+        self.assertNotIn(TOKEN_TWO, json.dumps(self.kube.configmaps))
+        # Fixed: armed.
+        self.roll(**{ONE: rollout(token=TOKEN_TWO + "x")})
+        self.assertEqual(self.recorded()["state"], "armed")
+
+    def test_two_rollouts_with_one_token(self):
+        self.roll(**{ONE: rollout(), TWO: rollout()})
+        self.assertEqual([self.recorded(mac)["state"] for mac in (ONE, TWO)], ["invalid", "invalid"])
+
+    def test_the_states_of_a_rollout(self):
+        self.roll(**{ONE: rollout()})
+        self.assertEqual(self.installs.rollout_state(ONE), "armed")
+        self.assertEqual(self.attempt(), 1)
+        self.assertEqual(self.recorded()["state"], "installing")
+        # The attempt and its rollout state are one write.
+        entry = json.loads(self.kube.configmaps[RECORD]["data"]["dc-a6-32-00-00-01"])
+        self.assertEqual((entry["token_sha256"], entry["install"]["image"]),
+                         (token_sha256(ROLLOUT_TOKEN), "pi-forge-emeet"))
+        self.assertTrue(self.installs.done(ONE, ROLLOUT_TOKEN))
+        self.assertEqual(self.recorded()["state"], "done")
+        self.assertEqual(self.answered(), [TWO])
+        self.assertNoTokenAnywhere()
+
+    def test_failed_attempts(self):
+        self.roll(**{ONE: rollout()})
+        self.attempt()
+        # Attempts left: the device is answered again.
+        self.installs.failed(ONE, ROLLOUT_TOKEN)
+        self.assertEqual(self.recorded()["state"], "armed")
+        for _ in range(MAX_ATTEMPTS - 1):
+            self.attempt()
+        self.assertEqual(self.recorded()["state"], "installing")
+        self.installs.failed(ONE, ROLLOUT_TOKEN)
+        self.assertEqual(self.recorded()["state"], "failed")
+        self.assertEqual(self.answered(), [TWO])
+        # The device settings' token does not count for the rollout's install.
+        with self.assertRaises(Refused):
+            self.installs.failed(ONE, TOKEN_ONE)
+
+    def test_an_armed_rollout_whose_attempts_ran_out(self):
+        # Such as attempts that never reported, then a restart.
+        self.roll(**{ONE: rollout()})
+        for _ in range(MAX_ATTEMPTS):
+            self.attempt()
+        restarted = self.pod()
+        self.kube.configmaps[RECORD]["data"]["dc-a6-32-00-00-01.rollout"] = json.dumps(
+            {**self.recorded(), "state": "armed"})
+        restarted.load_record()
+        self.assertEqual(self.recorded()["state"], "failed")
+
+    def test_after_done_the_rollout_stays_applied(self):
+        self.roll(**{ONE: rollout()})
+        self.attempt()
+        self.installs.done(ONE, ROLLOUT_TOKEN)
+        # The settings' older token is not pending again, nor after a restart.
+        self.assertEqual(self.answered(), [TWO])
+        self.pod()
+        self.assertEqual(self.answered(), [TWO])
+        self.assertEqual(self.recorded()["state"], "done")
+
+    def test_removing_a_rollout_returns_the_device_to_its_settings(self):
+        self.roll(**{ONE: rollout()})
+        self.attempt()
+        self.installs.done(ONE, ROLLOUT_TOKEN)
+        self.roll()
+        self.assertIsNone(self.recorded())
+        self.assertEqual(self.installs.begin(ONE).install_token, TOKEN_ONE)
+        # So the settings' older token is pending again: removing a rollout
+        # that installed reinstalls the device with its settings.
+        self.assertEqual(self.answered(), [ONE, TWO])
+
+    def test_removing_an_armed_rollout_changes_nothing_installed(self):
+        self.roll(**{ONE: rollout()})
+        self.roll()
+        self.assertEqual(self.answered(), [TWO])
+
+    def test_a_new_token_in_the_settings_supersedes_the_rollout(self):
+        self.roll(**{ONE: rollout()})
+        self.installs.set_devices(devices(one=NEW_SECRET_TOKEN))
+        self.assertEqual(self.recorded(), {"token_sha256": token_sha256(ROLLOUT_TOKEN),
+                                           "secret_token_sha256": token_sha256(TOKEN_ONE),
+                                           "state": "superseded", "errors": []})
+        self.assertIsNone(self.installs.rollout_state(ONE))
+        # The settings win: their new token is pending, with their image.
+        device = self.installs.begin(ONE)
+        self.assertEqual((device.install_token, device.image.name), (NEW_SECRET_TOKEN, "pi-forge-nixos-ao-rpi4"))
+        # It stays superseded, even when the settings get their old token
+        # back, which installed already.
+        self.installs.set_devices(devices())
+        self.assertEqual(self.recorded()["state"], "superseded")
+        self.assertEqual(self.installs.state(ONE), ("installed", 1))
+        self.assertNoTokenAnywhere()
+
+    def test_supersedes_a_rollout_that_installed_too(self):
+        self.roll(**{ONE: rollout()})
+        self.attempt()
+        self.installs.done(ONE, ROLLOUT_TOKEN)
+        self.installs.set_devices(devices(one=NEW_SECRET_TOKEN))
+        self.assertEqual(self.recorded()["state"], "superseded")
+        self.assertEqual(self.answered(), [ONE, TWO])
+
+    def test_a_new_rollout_records_the_settings_token_of_then(self):
+        self.roll(**{ONE: rollout()})
+        self.installs.set_devices(devices(one=NEW_SECRET_TOKEN))
+        self.roll(**{ONE: rollout(token=ROLLOUT_TOKEN_2)})
+        self.assertEqual(self.recorded(), {"token_sha256": token_sha256(ROLLOUT_TOKEN_2),
+                                           "secret_token_sha256": token_sha256(NEW_SECRET_TOKEN),
+                                           "state": "armed", "errors": []})
+        self.assertEqual(self.installs.begin(ONE).install_token, ROLLOUT_TOKEN_2)
+
+    def test_a_rollout_whose_token_installed_already_is_done(self):
+        self.roll(**{ONE: rollout()})
+        self.attempt()
+        self.installs.done(ONE, ROLLOUT_TOKEN)
+        self.roll()
+        self.roll(**{ONE: rollout()})
+        self.assertEqual(self.recorded()["state"], "done")
+        self.assertEqual(self.answered(), [TWO])
+
+    def test_a_rollout_applies_only_once_the_record_holds_it(self):
+        self.kube.failures = 1
+        self.roll(**{ONE: rollout()})
+        self.assertIsNone(self.recorded())
+        self.assertEqual(self.answered(), [TWO])
+        self.assertEqual(self.installs.begin(TWO).install_token, TOKEN_TWO)
+        self.assertIn("record-failed", [line["event"] for line in self.logs])
+        # The next round writes it.
+        self.installs.sync()
+        self.assertEqual(self.recorded()["state"], "armed")
+        self.assertEqual(self.answered(), [ONE, TWO])
+
+    def test_a_restart_keeps_the_rollouts(self):
+        self.roll(**{ONE: rollout()})
+        self.attempt()
+        restarted = self.pod()
+        self.assertEqual(restarted.rollout_state(ONE), "installing")
+        self.assertEqual(restarted.begin(ONE).install_token, ROLLOUT_TOKEN)
+
+    def test_an_invalid_rollout_state_blocks_its_device(self):
+        self.kube.configmaps[RECORD]["data"]["dc-a6-32-00-00-01.rollout"] = "{"
+        installs = self.pod()
+        self.assertEqual(installs.state(ONE)[0], "invalid")
+        self.assertEqual(self.answered(), [TWO])
+
+    def test_a_record_with_rollouts_reads_back(self):
+        self.roll(**{ONE: rollout(), TWO: rollout(token=ROLLOUT_TOKEN_2)})
+        installs = self.pod()
+        self.assertEqual(installs.record.rollouts, self.installs.record.rollouts)
+        self.assertEqual(sorted(installs.record.entries), [ONE])
+
+
+if __name__ == "__main__":
+    unittest.main()

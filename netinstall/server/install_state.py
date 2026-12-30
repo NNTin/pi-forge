@@ -39,6 +39,11 @@ installs a done device again nor gives a failing one new attempts.
 done and failed reports change nothing unless they carry the device's
 current install token: a LAN peer that knows only the MAC cannot mark a
 device installed.
+
+A device's settings are those of the device settings, or, while the control
+page's rollout for it applies, those with the rollout's image, channel and
+install_token (rollouts); the rollout's state is in the record too, under
+<key>.rollout.
 """
 from dataclasses import dataclass, replace
 import hashlib
@@ -50,6 +55,9 @@ import threading
 import time
 
 from kube_api import Conflict, KubernetesError
+import netinstall_devices
+import rollouts
+from rollouts import RolloutState
 
 MAX_ATTEMPTS = 3
 _MAC = re.compile(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}")
@@ -65,6 +73,13 @@ def token_sha256(token):
 
 def record_key(mac):
     return mac.replace(":", "-")
+
+
+ROLLOUT_SUFFIX = "rollout"
+
+
+def rollout_key(mac):
+    return f"{record_key(mac)}.{ROLLOUT_SUFFIX}"
 
 
 @dataclass(frozen=True)
@@ -140,13 +155,18 @@ class Entry:
 
 
 class InstallRecord:
-    """The ConfigMap of the install record, as the server last read or wrote it."""
+    """The ConfigMap of the install record, as the server last read or wrote it.
+
+    It holds each device's Entry under its record key, and the state of its
+    rollout (rollouts.RolloutState) under the record key and .rollout.
+    """
 
     def __init__(self, kube, name, log):
         self.kube, self.name, self.log = kube, name, log
         self.loaded = False
         self.entries = {}
-        # Devices whose entry is not valid: they get no answer.
+        self.rollouts = {}
+        # Devices whose entry or rollout state is not valid: they get no answer.
         self.invalid = set()
         self._object = None
 
@@ -154,33 +174,47 @@ class InstallRecord:
         self._apply(self.kube.get_configmap(self.name))
 
     def _apply(self, configmap):
-        entries, invalid = {}, set()
+        entries, rollout_states, invalid = {}, {}, set()
         for key, text in (configmap.get("data") or {}).items():
-            if not _KEY.fullmatch(key):
+            base, _, suffix = key.partition(".")
+            if not _KEY.fullmatch(base) or suffix not in ("", ROLLOUT_SUFFIX):
                 continue
-            mac = key.replace("-", ":")
+            mac = base.replace("-", ":")
             try:
-                entries[mac] = Entry.from_text(text)
+                if suffix:
+                    rollout_states[mac] = RolloutState.from_text(text)
+                else:
+                    entries[mac] = Entry.from_text(text)
             except ValueError as error:
                 invalid.add(mac)
                 if mac not in self.invalid:
                     self.log("record-invalid", device=mac, error=str(error))
-        self._object, self.entries, self.invalid, self.loaded = configmap, entries, invalid, True
+        self._object, self.entries, self.rollouts, self.invalid, self.loaded = (
+            configmap, entries, rollout_states, invalid, True)
 
-    def update(self, mac, change):
-        """Store change(entry or None) as the device's entry.
+    def update(self, mac, change=None, rollout_change=None):
+        """Store change(entry or None) as the device's entry, and
+        rollout_change(state or None) as its rollout state (None removes it),
+        in one write; the new entry.
 
         When the ConfigMap changed since it was read, it is read again and
-        change applied to the new entry.
+        the changes applied to what it holds then.
         """
         for _ in range(3):
             configmap = dict(self._object)
             data = dict(configmap.get("data") or {})
-            data[record_key(mac)] = change(self.entries.get(mac)).to_text()
+            if change is not None:
+                data[record_key(mac)] = change(self.entries.get(mac)).to_text()
+            if rollout_change is not None:
+                rollout_state = rollout_change(self.rollouts.get(mac))
+                if rollout_state is None:
+                    data.pop(rollout_key(mac), None)
+                else:
+                    data[rollout_key(mac)] = rollout_state.to_text()
             configmap["data"] = data
             try:
                 self._apply(self.kube.replace_configmap(configmap))
-                return self.entries[mac]
+                return self.entries.get(mac)
             except Conflict:
                 self.load()
         raise KubernetesError(f"the ConfigMap {self.name} kept changing while it was updated")
@@ -207,37 +241,188 @@ PENDING = "pending"
 INSTALLED = "installed"
 FAILED = "failed"
 INVALID = "invalid"
+# Its rollout is not valid: it gets nothing until the rollout is fixed or removed.
+ROLLOUT_INVALID = "rollout-invalid"
 
 
 class Installs:
-    """The device settings and the install record, and whom dnsmasq answers."""
+    """The device settings, the rollouts and the install record, and whom
+    dnsmasq answers.
+
+    devices are the settings each device installs: those of the device
+    settings, with its rollout merged in while the rollout applies. A
+    rollout applies once its state is in the record, for as long as the
+    rollouts Secret holds it and the device settings keep the install_token
+    they had then. The record's rollout states move with the installs:
+    armed while the device is answered, installing once GET /install handed
+    out its install, then done or failed; superseded when the device
+    settings got a new token, invalid while the merged settings are not
+    valid.
+    """
 
     def __init__(self, record, hosts, log, clock=time.time):
         self.record, self.hosts, self.log, self.clock = record, hosts, log, clock
+        # The device settings, and the rollouts: None until they are read.
+        self.settings = {}
+        self.rollouts = None
         self.devices = {}
+        self.blocked = {}
         # (token SHA-256, image SHA-256) of each device's last attempt.
         self.handed = {}
+        self.ignored = set()
         self.lock = threading.RLock()
+
+    # ------------------------------------------------------------ inputs
 
     def set_devices(self, devices):
         with self.lock:
-            self.devices = dict(devices)
-            # A new token, or no device: the attempt it was handed for is over.
-            for mac in list(self.handed):
-                device = self.devices.get(mac)
-                if device is None or token_sha256(device.install_token) != self.handed[mac][0]:
-                    del self.handed[mac]
-            self.refresh()
+            self.settings = dict(devices)
+            self.sync()
+
+    def set_rollouts(self, rollouts_by_mac):
+        with self.lock:
+            if self.rollouts is None or rollouts_by_mac != self.rollouts:
+                self.log("rollouts", devices=sorted(rollouts_by_mac))
+            self.rollouts = dict(rollouts_by_mac)
+            self.sync()
 
     def load_record(self):
         """Read the install record; KubernetesError when that fails."""
         with self.lock:
             self.record.load()
+            self.sync()
+
+    # ---------------------------------------------------------- rollouts
+
+    def sync(self):
+        """Bring the record's rollout states in line with the rollouts, the
+        device settings and the installs, and dnsmasq's answers with all of
+        them. A write that fails is logged and tried again on the next call."""
+        with self.lock:
+            if self.record.loaded and self.rollouts is not None:
+                for mac in sorted(set(self.record.rollouts) - set(self.rollouts)):
+                    # Removed: the device has its settings again.
+                    self._set_rollout(mac, None)
+                for mac, rollout in sorted(self.rollouts.items()):
+                    self._sync_rollout(mac, rollout)
+                self._derive()
+                for mac, recorded in sorted(self.record.rollouts.items()):
+                    if recorded.state == rollouts.ARMED and self._applies(mac):
+                        state = self.state(mac)[0]
+                        if state in (INSTALLED, FAILED):
+                            self._set_rollout(mac, replace(recorded, state=rollouts.DONE if state == INSTALLED
+                                                           else rollouts.FAILED))
+            self._derive()
             self.refresh()
+
+    def _sync_rollout(self, mac, rollout):
+        device = self.settings.get(mac)
+        if device is None:
+            if mac not in self.ignored:
+                self.log("rollout-ignored", device=mac, reason="not in the device settings")
+                self.ignored.add(mac)
+            return
+        self.ignored.discard(mac)
+        secret_digest = token_sha256(device.install_token)
+        recorded = self.record.rollouts.get(mac)
+        same = recorded is not None and recorded.token_sha256 == rollout.identity
+        if same and recorded.state == rollouts.SUPERSEDED:
+            return
+        if same and recorded.secret_token_sha256 != secret_digest:
+            # The device settings won.
+            self._set_rollout(mac, RolloutState(recorded.token_sha256, recorded.secret_token_sha256,
+                                                rollouts.SUPERSEDED))
+            return
+        errors = tuple(self._rollout_errors(mac, device, rollout))
+        if not same:
+            state = rollouts.INVALID if errors else rollouts.ARMED
+            self._set_rollout(mac, RolloutState(rollout.identity, secret_digest, state, errors))
+        elif errors and (recorded.state != rollouts.INVALID or recorded.errors != errors):
+            self._set_rollout(mac, replace(recorded, state=rollouts.INVALID, errors=errors))
+        elif not errors and recorded.state == rollouts.INVALID:
+            self._set_rollout(mac, replace(recorded, state=rollouts.ARMED, errors=()))
+
+    def _rollout_errors(self, mac, device, rollout):
+        """Why the rollout's merged settings are not valid, as the device
+        settings' check would say: its fields, and a token that another
+        device's settings or rollout has too."""
+        try:
+            merged = netinstall_devices.merge_rollout(device, rollout.values)
+        except netinstall_devices.SchemaError as error:
+            return error.errors
+        others = {other.install_token for key, other in self.settings.items() if key != mac}
+        for key, other in (self.rollouts or {}).items():
+            if key != mac and isinstance(other.values, dict):
+                others.add(other.values.get("install_token"))
+        if merged.install_token in others:
+            return [f"rollout {mac}: install_token: the same value is set for another device"]
+        return []
+
+    def _applies(self, mac):
+        """Whether the device's rollout is in the record and not superseded:
+        the rollout, not the device settings, says what the device installs."""
+        rollout = (self.rollouts or {}).get(mac)
+        recorded = self.record.rollouts.get(mac)
+        device = self.settings.get(mac)
+        return (rollout is not None and recorded is not None and device is not None
+                and recorded.token_sha256 == rollout.identity
+                and recorded.secret_token_sha256 == token_sha256(device.install_token)
+                and recorded.state != rollouts.SUPERSEDED)
+
+    def _derive(self):
+        """The devices' settings, with the rollouts that apply."""
+        devices, blocked = {}, {}
+        for mac, device in self.settings.items():
+            if not self._applies(mac):
+                devices[mac] = device
+                continue
+            recorded = self.record.rollouts[mac]
+            try:
+                if recorded.state == rollouts.INVALID:
+                    raise netinstall_devices.SchemaError(recorded.errors)
+                devices[mac] = netinstall_devices.merge_rollout(device, self.rollouts[mac].values)
+            except netinstall_devices.SchemaError as error:
+                blocked[mac] = error.errors
+        self.devices, self.blocked = devices, blocked
+        # A new token, or no device: the attempt it was handed for is over.
+        for mac in list(self.handed):
+            device = self.devices.get(mac)
+            if device is None or token_sha256(device.install_token) != self.handed[mac][0]:
+                del self.handed[mac]
+
+    def _set_rollout(self, mac, state):
+        """Store the device's rollout state (None removes it); False when the record can't."""
+        if self.record.rollouts.get(mac) == state:
+            return True
+        try:
+            self.record.update(mac, rollout_change=lambda _: state)
+        except KubernetesError as error:
+            self.log("record-failed", device=mac, error=str(error))
+            return False
+        self.log("rollout", device=mac, state=state.state if state else "removed")
+        return True
+
+    def _rollout_progress(self, mac, state):
+        """The change of a rollout state that an install event makes, or None."""
+        if not self._applies(mac):
+            return None
+        recorded = self.record.rollouts[mac]
+        if recorded.state == state:
+            return None
+        return lambda _: replace(recorded, state=state)
+
+    def rollout_state(self, mac):
+        """The state of the device's rollout while it applies, else None."""
+        with self.lock:
+            return self.record.rollouts[mac].state if self._applies(mac) else None
+
+    # ----------------------------------------------------------- installs
 
     def state(self, mac):
         """(state, attempts with the current token) of a device."""
         with self.lock:
+            if mac in self.blocked:
+                return ROLLOUT_INVALID, 0
             device = self.devices.get(mac)
             if device is None:
                 return UNKNOWN, 0
@@ -253,9 +438,11 @@ class Installs:
             return PENDING, entry.attempts
 
     def answering(self):
-        """The devices dnsmasq answers: nobody until the record is read."""
+        """The devices dnsmasq answers: nobody until the record and the
+        rollouts are read. Without the rollouts, a device that a rollout
+        installed would look pending with its older settings."""
         with self.lock:
-            if not self.record.loaded:
+            if not self.record.loaded or self.rollouts is None:
                 return []
             return sorted(mac for mac in self.devices if self.state(mac)[0] == PENDING)
 
@@ -279,11 +466,12 @@ class Installs:
     def begin(self, mac):
         """The device's settings, when it may start an install attempt."""
         with self.lock:
-            if not self.record.loaded:
-                raise Unavailable("the server has not read its install record yet")
+            self._ready()
             state, attempts = self.state(mac)
             if state == UNKNOWN:
                 raise Refused(HTTPStatus.NOT_FOUND, f"{mac} is not in the device settings")
+            if state == ROLLOUT_INVALID:
+                raise Refused(HTTPStatus.NOT_FOUND, f"the rollout of {mac} is not valid; fix or remove it")
             if state == INVALID:
                 raise Refused(HTTPStatus.NOT_FOUND, f"the install record of {mac} is not valid; "
                                                     "fix or remove its entry in the ConfigMap")
@@ -310,7 +498,7 @@ class Installs:
                     return Entry(digest, attempts=1, install=install)
                 return replace(entry, attempts=entry.attempts + 1, install=install)
 
-            entry = self._update(mac, attempt)
+            entry = self._update(mac, attempt, self._rollout_progress(mac, rollouts.INSTALLING))
             self.handed[mac] = (digest, image.sha256)
             self.refresh()
             return entry.attempts
@@ -323,11 +511,14 @@ class Installs:
             raise Refused(HTTPStatus.FORBIDDEN, f"the token is not the install token of {mac}")
         return device
 
+    def _ready(self):
+        if not self.record.loaded or self.rollouts is None:
+            raise Unavailable("the server has not read its install record and the rollouts yet")
+
     def done(self, mac, token):
         """Record the install as done; False when it already was."""
         with self.lock:
-            if not self.record.loaded:
-                raise Unavailable("the server has not read its install record yet")
+            self._ready()
             self._check_token(mac, token)
             digest = token_sha256(token)
             entry = self.record.entries.get(mac)
@@ -341,7 +532,7 @@ class Installs:
                     return Entry(digest, attempts=1, done=True, install=Install(finished=finished))
                 return replace(entry, done=True, install=replace(entry.install or Install(), finished=finished))
 
-            self._update(mac, finish)
+            self._update(mac, finish, self._rollout_progress(mac, rollouts.DONE))
             self.refresh()
             return True
 
@@ -349,21 +540,28 @@ class Installs:
         """Check a failure report's token; the attempts so far with it.
 
         The attempt was counted when it started, so the report changes
-        nothing in the record. After the last attempt, the device's image is
-        no longer wanted.
+        nothing in the entry. After the last attempt, the device's image is
+        no longer wanted, and its rollout failed; before it, the device is
+        answered again and its rollout armed.
         """
         with self.lock:
+            self._ready()
             self._check_token(mac, token)
-            if self.state(mac)[0] == FAILED:
+            last = self.state(mac)[0] == FAILED
+            if last:
                 self.handed.pop(mac, None)
+            if self._rollout_progress(mac, rollouts.FAILED if last else rollouts.ARMED) is not None:
+                # The report itself changes nothing: a failed write is only logged.
+                recorded = self.record.rollouts[mac]
+                self._set_rollout(mac, replace(recorded, state=rollouts.FAILED if last else rollouts.ARMED))
             entry = self.record.entries.get(mac)
             if entry is None or entry.token_sha256 != token_sha256(token):
                 return 0
             return entry.attempts
 
-    def _update(self, mac, change):
+    def _update(self, mac, change=None, rollout_change=None):
         try:
-            return self.record.update(mac, change)
+            return self.record.update(mac, change, rollout_change)
         except KubernetesError as error:
             self.log("record-failed", device=mac, error=str(error))
             raise Unavailable("the server cannot update its install record") from None

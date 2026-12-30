@@ -334,6 +334,33 @@ class Evaluate(unittest.TestCase):
         self.assertEqual(nd.load(document()), nd.evaluate(document()).devices)
 
 
+class MergeRollout(unittest.TestCase):
+    """merge_rollout: a rollout sets image, channel and install_token only."""
+
+    def test_merges_the_three_fields(self):
+        device = nd.load(document())[MAC]
+        merged = nd.merge_rollout(device, {"image": "pi-forge-emeet", "channel": "nightly",
+                                           "install_token": "rollout-" + TOKEN})
+        self.assertEqual((merged.image.name, merged.channel, merged.install_token),
+                         ("pi-forge-emeet", "nightly", "rollout-" + TOKEN))
+        self.assertEqual(merged.cloud_init().keys(), device.cloud_init().keys())
+        self.assertEqual((merged.hostname, merged.wifi, merged.password_hash), (device.hostname, device.wifi, HASH))
+
+    def test_errors_hold_no_token(self):
+        device = nd.load(document())[MAC]
+        with self.assertRaises(nd.SchemaError) as raised:
+            nd.merge_rollout(device, {"image": "pi-forge-emeet", "install_token": TOKEN[:10], "wifi": None})
+        self.assertEqual(raised.exception.errors, [
+            f"rollout {MAC}: wifi: unknown field; the fields are image, channel, install_token",
+            f"rollout {MAC}: channel: missing",
+            f"rollout {MAC}: install_token: must be 22 to 128 letters, digits and . _ ~ -, such as "
+            "`python3 -c 'import secrets; print(secrets.token_urlsafe(16))'` prints",
+        ])
+        self.assertNotIn(TOKEN[:10], str(raised.exception))
+        with self.assertRaises(nd.SchemaError):
+            nd.merge_rollout(device, ["pi-forge-emeet"])
+
+
 class Example(unittest.TestCase):
     def test_the_example_is_valid_and_holds_placeholders_only(self):
         devices = nd.load_file(EXAMPLE)

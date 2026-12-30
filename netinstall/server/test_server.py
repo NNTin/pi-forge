@@ -1,6 +1,7 @@
 """pi_forge_netinstall: the server's settings, start and Secret watcher;
 dnsmasq_config and kube_api."""
 from contextlib import redirect_stdout
+import hashlib
 import io
 import ipaddress
 import json
@@ -20,11 +21,13 @@ from image_cache import ImageCache  # noqa: E402
 from install_state import InstallRecord, Installs  # noqa: E402
 from kube_api import Conflict, Kubernetes, KubernetesError  # noqa: E402
 import pi_forge_netinstall as server  # noqa: E402
+from rollouts import RolloutsSecret  # noqa: E402
 
 NETWORK = ipaddress.IPv4Interface("192.168.1.23/24")
 EXAMPLE = (ROOT / "netinstall" / "devices.example.yaml").read_text(encoding="utf-8")
 ENV = {"PI_FORGE_INTERFACE": "enp89s0", "PI_FORGE_INSTALL_RECORD": "netinstall-installed",
-       "PI_FORGE_DEVICES_VIEW": "netinstall-devices-view"}
+       "PI_FORGE_DEVICES_VIEW": "netinstall-devices-view", "PI_FORGE_ROLLOUTS": "netinstall-rollouts"}
+ROLLOUTS = "netinstall-rollouts"
 VIEW = "netinstall-devices-view"
 
 
@@ -50,6 +53,7 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(got.http_port, 8067)
         self.assertEqual(got.install_record, "netinstall-installed")
         self.assertEqual(got.devices_view, "netinstall-devices-view")
+        self.assertEqual(got.rollouts, "netinstall-rollouts")
         self.assertEqual(got.cache_size, 10 << 30)
         self.assertEqual(got.tftp_root, Path("/srv/tftp"))
         self.assertEqual((got.github_api, got.repository), ("https://api.github.com", "NNTin/pi-forge"))
@@ -63,6 +67,7 @@ class SettingsTest(unittest.TestCase):
             {**ENV, "PI_FORGE_INSTALL_RECORD": "Not_A_Name"},
             {**ENV, "PI_FORGE_DEVICES_VIEW": ""},
             {**ENV, "PI_FORGE_DEVICES_VIEW": "Not_A_Name"},
+            {**ENV, "PI_FORGE_ROLLOUTS": ""},
             {**ENV, "PI_FORGE_SUBNET": "192.168.1.5/24"},
             {**ENV, "PI_FORGE_SUBNET": "lan"},
             {**ENV, "PI_FORGE_HTTP_PORT": "http"},
@@ -264,10 +269,11 @@ class WatchTest(unittest.TestCase):
         view = DevicesView(kube, VIEW, server.log)
         settings = server.DeviceSettings(directory)
         # The first round cannot read the record: nobody gets an answer.
-        _, lines = quiet(server.watch, settings, installs, view, cache, stopping)
-        self.assertEqual([line["event"] for line in lines], ["record-unavailable", "settings", "devices-view"])
+        rollouts = RolloutsSecret(kube, ROLLOUTS, server.log)
+        _, lines = quiet(server.watch, settings, rollouts, installs, view, cache, stopping)
+        self.assertEqual([line["event"] for line in lines], ["record-unavailable", "settings", "rollouts", "devices-view"])
         self.assertEqual(hosts.path.read_text(), "")
-        _, lines = quiet(server.watch, settings, installs, view, cache, stopping)
+        _, lines = quiet(server.watch, settings, rollouts, installs, view, cache, stopping)
         self.assertEqual([line["event"] for line in lines], ["answering", "record"])
         self.assertEqual(lines[0]["devices"], ["dc:a6:32:00:00:01", "dc:a6:32:00:00:02"])
         self.assertEqual(sorted(fakes.configmaps[VIEW]["data"]), ["dc-a6-32-00-00-01", "dc-a6-32-00-00-02", "settings"])
@@ -305,13 +311,14 @@ class WatchRecordTest(unittest.TestCase):
         self.cache.wipe()
         self.fakes.add_configmap(VIEW)
         self.view = DevicesView(kube, VIEW, server.log)
+        self.rollouts = RolloutsSecret(kube, ROLLOUTS, server.log)
         self.settings = server.DeviceSettings(directory)
         self.directory = directory
         self.now = 0
 
     def watch(self, between):
-        return quiet(server.watch, self.settings, self.installs, self.view, self.cache, Rounds(between), 5, 30,
-                     lambda: self.now)[1]
+        return quiet(server.watch, self.settings, self.rollouts, self.installs, self.view, self.cache,
+                     Rounds(between), 5, 30, lambda: self.now)[1]
 
     def view_data(self):
         return {key: json.loads(value) for key, value in self.fakes.configmaps[VIEW].get("data", {}).items()}
@@ -339,6 +346,34 @@ class WatchRecordTest(unittest.TestCase):
         self.assertEqual(views[2], {"settings": {"state": "missing", "devices": 0}})
         self.assertEqual(len([line for line in lines if line["event"] == "devices-view"]), 3)
 
+    def test_a_rollout_arms_in_the_next_round(self):
+        # Device 1 is installed with its settings.
+        digest = hashlib.sha256(b"placeholder-token-000000000001").hexdigest()
+        self.fakes.configmaps["netinstall-installed"]["data"] = {
+            "dc-a6-32-00-00-01": json.dumps({"token_sha256": digest, "attempts": 1, "done": True})}
+        rollout = json.dumps({"image": "pi-forge-emeet", "channel": "nightly",
+                              "install_token": "rollout-token-SECRET-0000001"}).encode()
+        answered = []
+
+        def between(round):
+            answered.append(self.hosts.path.read_text().splitlines())
+            if round == 1:
+                self.fakes.set_secret(ROLLOUTS, {"dc-a6-32-00-00-01": rollout})
+            elif round == 2:
+                # The API fails: the rollout read last stays in use.
+                self.fakes.kube_failures = 1
+            return round == 3
+
+        lines = self.watch(between)
+        self.assertEqual(answered[0], ["dc:a6:32:00:00:02,set:pi-forge-install"])
+        self.assertEqual(answered[1], ["dc:a6:32:00:00:01,set:pi-forge-install", "dc:a6:32:00:00:02,set:pi-forge-install"])
+        self.assertEqual(answered[2], answered[1])
+        self.assertEqual(self.installs.rollout_state("dc:a6:32:00:00:01"), "armed")
+        self.assertEqual(self.installs.devices["dc:a6:32:00:00:01"].image.name, "pi-forge-emeet")
+        self.assertEqual([line["event"] for line in lines if line["event"].startswith("rollout")],
+                         ["rollouts", "rollouts", "rollout", "rollouts-unavailable"])
+        self.assertNotIn("rollout-token-SECRET", json.dumps(lines))
+
     def test_a_view_that_cannot_be_written_is_tried_again(self):
         self.fakes.configmaps[VIEW]["data"] = {}
 
@@ -346,11 +381,11 @@ class WatchRecordTest(unittest.TestCase):
             if round == 1:
                 self.assertEqual(self.view_data(), {})
                 # Fails once more: logged once.
-                self.fakes.kube_failures = 2
+                self.fakes.kube_failures = 3
             return round == 3
 
-        # The first round reads neither the record nor the view.
-        self.fakes.kube_failures = 2
+        # The first round reads neither the record nor the rollouts, nor the view.
+        self.fakes.kube_failures = 3
         lines = self.watch(between)
         events = [line["event"] for line in lines if line["event"].startswith("devices-view")]
         self.assertEqual(events, ["devices-view-unavailable", "devices-view"])
@@ -414,6 +449,13 @@ class KubernetesTest(unittest.TestCase):
         # The old resourceVersion conflicts.
         with self.assertRaises(Conflict):
             self.kube.replace_configmap(configmap)
+
+    def test_get_a_secret(self):
+        self.fakes.set_secret("netinstall-rollouts", {"a": b"b"})
+        self.assertEqual(self.kube.get_secret("netinstall-rollouts")["data"], {"a": "Yg=="})
+        with self.assertRaises(KubernetesError) as error:
+            self.kube.get_secret("other")
+        self.assertEqual(error.exception.status, 404)
 
     def test_errors(self):
         with self.assertRaises(KubernetesError) as error:

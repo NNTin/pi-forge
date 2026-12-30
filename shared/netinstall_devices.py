@@ -49,7 +49,7 @@ init_format of the device's image.
 """
 import argparse
 import base64
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 import os
 from pathlib import Path
@@ -578,6 +578,34 @@ def _duplicates(devices, name, value, show):
             errors.append(f"devices {', '.join(keys)}: {name}: {what} set for more than one device")
             shared_by.update(keys)
     return errors, shared_by
+
+
+# What a rollout of the control page sets over a device's settings
+# (pi-forge#87); every other field comes from the device settings only.
+ROLLOUT_FIELDS = ("image", "channel", "install_token")
+
+
+def merge_rollout(device, values):
+    """The Device with a rollout's image, channel and install_token; SchemaError
+    when the rollout is not valid. Errors never hold the token."""
+    if not isinstance(values, dict):
+        raise SchemaError([f"rollout {device.key}: must be a mapping of {', '.join(ROLLOUT_FIELDS)}, "
+                           f"read {_kind(values)}"])
+    errors, checked = [], {}
+    for name in values:
+        if name not in ROLLOUT_FIELDS:
+            errors.append(f"rollout {device.key}: {name}: unknown field; the fields are {', '.join(ROLLOUT_FIELDS)}")
+    for name in ROLLOUT_FIELDS:
+        if name not in values:
+            errors.append(f"rollout {device.key}: {name}: missing")
+            continue
+        try:
+            checked[name] = CHECKS[name](values[name])
+        except Invalid as error:
+            errors.append(f"rollout {device.key}: {name}: {error}")
+    if errors:
+        raise SchemaError(errors)
+    return replace(device, image=checked["image"], channel=checked["channel"], install_token=checked["install_token"])
 
 
 def load_file(path):

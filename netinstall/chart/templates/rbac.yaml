@@ -1,5 +1,7 @@
 # The server may read and update its install record and its device view,
-# each by name, and nothing else.
+# and read the rollouts Secret that the control page writes, each by name,
+# and nothing else. The chart creates no rollouts Secret: without it there
+# are no rollouts.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -20,6 +22,10 @@ rules:
       - {{ include "netinstall.record" . | quote }}
       - {{ include "netinstall.devicesView" . | quote }}
     verbs: [get, update]
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [{{ include "netinstall.rollouts" . | quote }}]
+    verbs: [get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

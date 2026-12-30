@@ -25,6 +25,7 @@ from install_state import InstallRecord, Installs, token_sha256  # noqa: E402
 from kube_api import Kubernetes  # noqa: E402
 import netinstall_devices  # noqa: E402
 from releases import GitHub, Releases  # noqa: E402
+from rollouts import RolloutsSecret  # noqa: E402
 
 EXAMPLE = (ROOT / "netinstall" / "devices.example.yaml").read_text(encoding="utf-8")
 ONE, TWO = "dc:a6:32:00:00:01", "dc:a6:32:00:00:02"
@@ -35,8 +36,9 @@ RECORD = "netinstall-installed"
 NIXOS, EMEET = "pi-forge-nixos-ao-rpi4.img.xz", "pi-forge-emeet.img.xz"
 IMAGES = {NIXOS: b"nixos image " * 50000, EMEET: b"emeet image " * 1000}
 # What no log line may hold: the example's secret values.
+ROLLOUT_TOKEN = "rollout-token-SECRET-0000001"
 SECRETS = (TOKEN_ONE, "placeholder-token-000000000002", "example-passphrase", "Example network",
-           "AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+           "AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", ROLLOUT_TOKEN)
 
 
 class HttpServiceTest(unittest.TestCase):
@@ -55,6 +57,7 @@ class HttpServiceTest(unittest.TestCase):
         token = self.temp / "token"
         token.write_text(fake_services.TOKEN + "\n")
         kube = Kubernetes(self.fakes.base_url, token, None, fake_services.NAMESPACE)
+        self.rollouts = RolloutsSecret(kube, "netinstall-rollouts", self.log)
 
         self.lines = []
         self.lines_lock = threading.Lock()
@@ -63,6 +66,7 @@ class HttpServiceTest(unittest.TestCase):
         self.hosts.started(lambda: None)
         self.installs = Installs(InstallRecord(kube, RECORD, self.log), self.hosts, self.log)
         self.installs.load_record()
+        self.installs.set_rollouts({})
         self.installs.set_devices(netinstall_devices.load(EXAMPLE))
         github = GitHub(self.fakes.base_url, "NNTin/pi-forge")
         self.cache = ImageCache(self.temp / "images", 10 << 20, github.open, self.log)
@@ -154,6 +158,33 @@ class HttpServiceTest(unittest.TestCase):
         status, text = self.install()
         self.assertEqual(status, 404)
         self.assertIn("installed", text)
+
+    def test_a_rollout_from_the_secret_to_done(self):
+        # Device 1 is installed with its settings ...
+        self.install()
+        self.call("/install/done", {"mac": ONE, "token": TOKEN_ONE})
+        self.assertEqual(self.install()[0], 404)
+        # ... when the control page rolls out pi-forge-emeet from nightly.
+        self.fakes.set_secret("netinstall-rollouts", {"dc-a6-32-00-00-01": json.dumps(
+            {"image": "pi-forge-emeet", "channel": "nightly", "install_token": ROLLOUT_TOKEN}).encode()})
+        self.installs.set_rollouts(self.rollouts.read())
+        status, install = self.install()
+        self.assertEqual(status, 200)
+        self.assertEqual((install["token"], install["disk"]), (ROLLOUT_TOKEN, "sd"))
+        self.assertTrue(install["image"]["url"].endswith(f"/{EMEET}?mac={ONE}"))
+        # The cloud-init files are those of the settings, for Raspberry Pi OS.
+        self.assertIn("pi-forge-example-1", install["cloud_init"]["user-data"])
+        self.assertEqual(self.requests()[-1]["release"], "nightly")
+        state = json.loads(self.fakes.configmaps[RECORD]["data"]["dc-a6-32-00-00-01.rollout"])
+        self.assertEqual(state["state"], "installing")
+        # Only the rollout's token is the install's now.
+        self.assertEqual(self.call("/install/done", {"mac": ONE, "token": TOKEN_ONE})[0], 403)
+        self.assertEqual(self.call("/install/done", {"mac": ONE, "token": ROLLOUT_TOKEN})[0], 204)
+        state = json.loads(self.fakes.configmaps[RECORD]["data"]["dc-a6-32-00-00-01.rollout"])
+        self.assertEqual(state["state"], "done")
+        record = json.loads(self.fakes.configmaps[RECORD]["data"]["dc-a6-32-00-00-01"])
+        self.assertEqual((record["install"]["image"], record["install"]["channel"]), ("pi-forge-emeet", "nightly"))
+        self.assertNotIn(ROLLOUT_TOKEN, json.dumps(self.fakes.configmaps))
 
     def test_the_image_of_another_channel(self):
         status, install = self.install(TWO)

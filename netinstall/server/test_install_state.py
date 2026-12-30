@@ -83,7 +83,9 @@ class FakeKube:
         return {key: json.loads(value) for key, value in (self.configmaps[RECORD].get("data") or {}).items()}
 
 
-class InstallsTest(unittest.TestCase):
+class InstallsFixture(unittest.TestCase):
+    """A server's install state against the fake API; no tests of its own."""
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -91,6 +93,7 @@ class InstallsTest(unittest.TestCase):
         self.kube = FakeKube()
         self.logs = []
         self.reloads = 0
+        self.rollouts = {}
         self.installs = self.pod()
 
     def log(self, event, **fields):
@@ -106,6 +109,7 @@ class InstallsTest(unittest.TestCase):
         hosts.started(self.reload)
         installs = Installs(InstallRecord(self.kube, RECORD, self.log), hosts, self.log, clock=lambda: NOW)
         installs.load_record()
+        installs.set_rollouts(self.rollouts)
         installs.set_devices(settings if settings is not None else devices())
         return installs
 
@@ -117,6 +121,9 @@ class InstallsTest(unittest.TestCase):
         device = installs.begin(mac)
         return installs.start(mac, device, release_image(mac, device))
 
+
+
+class InstallsTest(InstallsFixture):
     def test_every_device_without_a_record_has_a_pending_install(self):
         self.assertEqual(self.answered(), [ONE, TWO])
         self.assertEqual(self.installs.state(ONE), ("pending", 0))
@@ -134,6 +141,12 @@ class InstallsTest(unittest.TestCase):
         with self.assertRaises(Unavailable):
             installs.done(ONE, TOKEN_ONE)
         installs.load_record()
+        # Nor before the rollouts are: a device installed by a rollout
+        # would look pending with the older settings.
+        self.assertEqual(self.answered(), [])
+        with self.assertRaises(Unavailable):
+            installs.begin(ONE)
+        installs.set_rollouts({})
         self.assertEqual(self.answered(), [ONE, TWO])
 
     def test_done_stops_the_answers_until_the_token_changes(self):

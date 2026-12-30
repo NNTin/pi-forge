@@ -12,6 +12,9 @@ for the repository NNTin/pi-forge and the namespace pi-forge:
     GET /repos/NNTin/pi-forge/commits/TAG         the commit of a release's tag
     GET /download/TAG/NAME                        a release asset
     GET, PUT /api/v1/namespaces/pi-forge/configmaps/NAME
+    GET, PUT /api/v1/namespaces/pi-forge/secrets/NAME   PUT creates or replaces
+                                                        it, as the control page
+                                                        writes the rollouts
 
 --release adds a release with small stand-ins for the four Pi 4 images, its
 SHA256SUMS and its two Imager manifests; --configmap adds an empty one.
@@ -19,6 +22,7 @@ It is no image of the server: the Dockerfile copies the server's modules
 by name.
 """
 import argparse
+import base64
 from dataclasses import dataclass, field
 import hashlib
 from http import HTTPStatus
@@ -90,6 +94,7 @@ class Fakes:
 
     releases: list = field(default_factory=list)
     configmaps: dict = field(default_factory=dict)
+    secrets: dict = field(default_factory=dict)
     base_url: str = ""
     # The API paths asked for, and the assets downloaded, in order.
     api_requests: list = field(default_factory=list)
@@ -108,6 +113,14 @@ class Fakes:
             "apiVersion": "v1", "kind": "ConfigMap",
             "metadata": {"name": name, "namespace": NAMESPACE, "resourceVersion": "1",
                          "annotations": {"helm.sh/resource-policy": "keep"}},
+        }
+
+    def set_secret(self, name, data):
+        """Create or replace a Secret with {key: bytes}."""
+        self.secrets[name] = {
+            "apiVersion": "v1", "kind": "Secret", "type": "Opaque",
+            "metadata": {"name": name, "namespace": NAMESPACE, "resourceVersion": "1"},
+            "data": {key: base64.b64encode(value).decode() for key, value in data.items()},
         }
 
     def release_json(self, release):
@@ -203,10 +216,22 @@ class Handler(BaseHTTPRequestHandler):
             self.json(HTTPStatus.UNAUTHORIZED, {"kind": "Status", "message": "Unauthorized"})
             return
         match = re.fullmatch(rf"/api/v1/namespaces/{NAMESPACE}/configmaps/([^/]+)", path)
+        secret = re.fullmatch(rf"/api/v1/namespaces/{NAMESPACE}/secrets/([^/]+)", path)
         with fakes.lock:
             if fakes.kube_failures:
                 fakes.kube_failures -= 1
                 self.json(HTTPStatus.INTERNAL_SERVER_ERROR, {"kind": "Status", "message": "etcdserver: timeout"})
+                return
+            if secret and method == "GET":
+                if secret.group(1) in fakes.secrets:
+                    self.json(HTTPStatus.OK, fakes.secrets[secret.group(1)])
+                else:
+                    self.json(HTTPStatus.NOT_FOUND, {"kind": "Status", "message": f"secrets {secret.group(1)!r} not found"})
+                return
+            if secret:
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                fakes.secrets[secret.group(1)] = body
+                self.json(HTTPStatus.OK, body)
                 return
             if not match or match.group(1) not in fakes.configmaps:
                 self.json(HTTPStatus.NOT_FOUND, {"kind": "Status", "message": f"configmaps {path!r} not found"})
