@@ -103,6 +103,14 @@ What it does:
 4. **Image.** It downloads the image from the pod and writes it to the disk while `xzcat` decompresses it. The image must
    be exactly `extract_size` bytes. It then drops the disk's cache, reads the bytes back from the disk and checks them
    against `extract_sha256`.
+
+   **Past `extract_size`** the installer writes nothing. On a disk larger than the image, the old bytes there stay in
+   place, an old GPT's backup header at the disk's last sectors included. That is harmless: the images have an MBR
+   partition table without a protective GPT entry (`0xee`), so the firmware and the kernel read only the MBR and ignore
+   any GPT header, and every partition of the image ends within `extract_size`. When the image grows its root partition
+   at first boot, the old bytes become free space of the new file system, which overwrites them as it fills. They are
+   never part of a file of the new system. A reinstall is not a secure erase, though: whoever reads the raw disk can still
+   find old data there, so wipe a disk that held secrets before it changes hands.
 5. **cloud-init.** It checks that the first MBR partition is FAT, re-reads the partition table, mounts that partition
    and writes the settings' files to it: `user-data`, `network-config` and `meta-data`, as many as the settings hold. The
    image's own files stay unless the settings replace them.
@@ -116,7 +124,7 @@ can't record "done", the installer treats that as a failure too: rebooting would
 ### The pod's HTTP interface
 
 The installer talks only to the server on its kernel command line (`pi_forge.server=ADDRESS:PORT`) and fetches nothing
-from anywhere else. The server ([#57](https://github.com/NNTin/pi-forge/issues/57)) serves:
+from anywhere else. It follows a redirect only to that same server, and fails on any other. The server ([#57](https://github.com/NNTin/pi-forge/issues/57)) serves:
 
 - `GET /install?mac=dc:a6:32:04:aa:0e&serial=10000000ad0e968c`: the device's install, as JSON. `serial` is for the log;
   the MAC is the key. A device without a pending install gets `404` and a line of text, which becomes the reason. A `5xx`
