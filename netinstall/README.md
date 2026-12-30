@@ -6,10 +6,10 @@ the network and has a pending install loads [the installer](#the-installer) over
 settings and its release image from the pod, writes them to the SD card or USB drive and reports back. Every other
 device gets no answer and boots its own disk.
 
-**Tested:** the spike of [#54](https://github.com/NNTin/pi-forge/issues/54) on one Raspberry Pi 4, see
-[Measured on the spare Pi 4](#measured-on-the-spare-pi-4); the server of [#57](https://github.com/NNTin/pi-forge/issues/57)
-in unit tests and in CI's container test only, not yet with a Pi or on the cluster. The end-to-end test on the Pi is
-[#58](https://github.com/NNTin/pi-forge/issues/58).
+**Tested:** on one Raspberry Pi 4 only, onto its SD card: the spike of [#54](https://github.com/NNTin/pi-forge/issues/54),
+see [Measured on the spare Pi 4](#measured-on-the-spare-pi-4), and the end-to-end test of
+[#58](https://github.com/NNTin/pi-forge/issues/58) with the published chart on the cluster, all four Pi 4 images from
+`nightly` and a `v*` tag, see [End-to-end test on the spare Pi 4](#end-to-end-test-on-the-spare-pi-4).
 
 | Path | What it is |
 | --- | --- |
@@ -246,9 +246,9 @@ Both reports are JSON (`Content-Type: application/json`) and are tried again lik
   don't match `extract_sha256` and a device without an install: each is reported, and the installer stays up.
 - `netinstall.yml` builds the Pi 4 installer on ARM, unit tests included.
 
-**Not tested on a Pi.** The installer has run in VMs only. On the spare Pi 4, a read-only look at `/sys/block` under
-Raspberry Pi OS showed the SD card as the disk scan expects it (`mmcblk0`, card type `SD`, under
-`emmc2bus/fe340000.mmc`). An install on the Pi is the end-to-end test of [#58](https://github.com/NNTin/pi-forge/issues/58).
+**On a Pi.** The installer wrote all four Pi 4 images to the SD card of one Raspberry Pi 4, see
+[End-to-end test on the spare Pi 4](#end-to-end-test-on-the-spare-pi-4). Not tested on a Pi: `disk: usb`, the
+refusals and failure reports (VMs only).
 
 ## The device settings
 
@@ -349,6 +349,72 @@ boot.
   networking did not interfere with the `hostNetwork` pod, and the host firewall let the Pi reach UDP 67, 69 and TCP 8067.
   dnsmasq answered on `enp89s0` only, never on Wi-Fi.
 - **Not tested:** the stub's `poweroff`, the pod going down during a TFTP transfer, and more than one Pi.
+
+## End-to-end test on the spare Pi 4
+
+[#58](https://github.com/NNTin/pi-forge/issues/58), on 2026-12-30, by an agent over SSH. The same Pi 4 and bootloader as
+[above](#measured-on-the-spare-pi-4), installing onto its 64 GB SD card (`disk: sd`). The server was the published chart
+`pi-forge-netinstall` `0.0.0-nightly.ga2b3e69c00d2`, deployed by Flux in namespace `pi-forge` on the cluster node
+(NNTin/lair.nntin.xyz#31). `nightly` was the nightly release of a2b3e69 (published 2026-12-30 10:38 UTC), the tag was
+`v0.3.1`. The device Secret held test values only: a test user with the agent's SSH key and a throwaway password hash,
+and a Wi-Fi network that doesn't exist (`pi-forge-test-58`).
+
+**Boot order.** Still network first from #54 (`BOOT_ORDER=0xf412`, `DHCP_TIMEOUT=5000`, `DHCP_REQ_TIMEOUT=500`),
+checked with `rpi-eeprom-config` before the first and after the last install; it was not changed.
+
+### Installs
+
+Each run set a new `install_token` and rebooted the Pi with `systemctl reboot`. Times are from the reboot: the
+installer's `GET /install`, its "done" report, and SSH answering with the new system's host key. Every install was the
+first of its image in the pod, so the pod downloaded the image from GitHub while it served it.
+
+| Run | Image | Channel | `.img.xz` | Settings | `GET /install` | Download from GitHub | Done | SSH up | Result |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| R1 | `pi-forge-nixos-ao-rpi4` | `v0.3.1` | 1.48 GB | sudo on, Wi-Fi | 29 s | 4 min 17 s | 9 min 57 s | 11 min 19 s | Installed; hostname wrong on first boot ([#81](https://github.com/NNTin/pi-forge/issues/81)) |
+| R2 | `pi-forge-ao` | `nightly` | 0.70 GB | sudo off | 30 s | 1 min 55 s | 7 min 41 s | 8 min 59 s | Pass |
+| R3 | `pi-forge-emeet` | `v0.3.1` | 0.79 GB | sudo on, Wi-Fi | 28 s | 2 min 22 s | 8 min 55 s | 10 min 21 s | Pass |
+| R4 | `pi-forge-nixos-emeet-rpi4` | `nightly` | 1.54 GB | sudo off | 28 s | 4 min 42 s | 10 min 28 s | 11 min 41 s | Installed; hostname wrong on first boot (#81) |
+| R5 | `pi-forge-nixos-ao-rpi4` | `nightly` | 1.48 GB | sudo on, Wi-Fi | 31 s | 4 min 08 s | 9 min 52 s | 11 min 21 s | Installed; hostname wrong on first boot (#81) |
+| R6 | `pi-forge-nixos-emeet-rpi4` | `v0.3.1` | 1.54 GB | sudo on | 31 s | 3 min 05 s | 10 min 26 s | 11 min 44 s | Installed; hostname wrong on first boot (#81) |
+| R7 | `pi-forge-ao` | `v0.3.1` | 0.70 GB | sudo on, Wi-Fi | 28 s | 1 min 36 s | 7 min 40 s | 9 min 14 s | Pass |
+
+Every install took one attempt, verified the written bytes against `extract_sha256`, and was recorded as done. After
+"done" the pod dropped the image from its cache.
+
+Checked over SSH after each install, as the configured user with the configured key:
+
+- **Hostname and `.local`.** `/etc/hostname` held the configured name every time, and the Avahi name resolved to the Pi
+  both on the Pi and from the cluster node (an mDNS query from the pod). On the Raspberry Pi OS images the running
+  hostname was right too. On the NixOS images, the first boot ran with the name the router's DHCP hands out for the Pi's
+  MAC, left over from an earlier install, until one or two more reboots: [#81](https://github.com/NNTin/pi-forge/issues/81).
+- **Passwordless sudo.** On: `sudo -n true` works (Raspberry Pi OS R3, R7; NixOS R5, R6). Off: `sudo -n` asks for a
+  password, and sudo works with the user's password (Raspberry Pi OS R2, NixOS R4). The check runs in a fresh session
+  before any other sudo, as Raspberry Pi OS caches sudo credentials globally (`timestamp_type=global`); R1's reading was
+  taken after a sudo with the password and doesn't count.
+- **Wi-Fi.** When set, NetworkManager had a Wi-Fi connection with the test SSID and a PSK (Raspberry Pi OS:
+  `netplan-wlan0-…`, NixOS: `pi-forge-…`). When not set, there was none. The test network doesn't exist, so nothing
+  connected.
+- **Service.** AO: `ao.service` active, port 3001 answering. EMEET: `emeet-pixyd` running as user `pixy` (lingering),
+  port 8090 on loopback answering `200`. No camera was attached, so that shows only that the daemon runs.
+- **Host keys.** Every install had new SSH host keys, different from the previous install's and from each other.
+
+### Reinstall rules
+
+| Case | What happened |
+| --- | --- |
+| Token changed | Installed, R1 to R7. |
+| Pod restarted after an install (pod deleted, Deployment made a new one) | The new pod read the install record and didn't answer the Pi: on reboot dnsmasq logged `proxy-ignored`, no `GET /install`, the Pi booted its disk with the same host key in 61 s. |
+| Pod down (HelmRelease suspended, replicas 0), with a new token pending | The Pi booted its own disk with the same host key in 37 s and 41 s, as the 38 to 40 s of #54. After the pod came back, the next reboot installed. |
+| Reboot with nothing pending, pod up | NixOS AO 3 times: 57 to 64 s; NixOS EMEET 5 times: 63 to 71 s, once 134 s. Each sent PXE and got no answer. |
+
+**Missed network boots.** Twice the Pi skipped network boot: two reboots in a row of the R4 install (NixOS EMEET
+nightly), with R5's token pending, sent dnsmasq no DHCP request, and the Pi booted its SD card (`boot-mode` 1) in 65 and
+66 s. The third reboot installed R5. The other 16 reboots of an installed system with the pod up sent their request (5 of 5
+from NixOS EMEET v0.3.1), so this didn't follow an image. The cause is unknown: the bootloader logs to its UART only. A pending
+install is then installed on a later reboot only.
+
+**Not tested:** `disk: usb`, a device with Wi-Fi only, real Wi-Fi credentials, a camera, the `latest` channel, a
+power cut during an install, more than one Pi, and Raspberry Pi 3.
 
 ## Publishing
 
