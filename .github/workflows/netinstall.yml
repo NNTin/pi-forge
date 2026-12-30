@@ -222,7 +222,8 @@ jobs:
           cp netinstall/devices.example.yaml "$fake/devices/devices.yaml"
           chmod 0644 "$fake"/account/* "$fake/devices/devices.yaml"
           python3 netinstall/server/fake_services.py "$address" 8443 "$fake/cert.pem" "$fake/key.pem" \
-            --release v0.9.0 --release nightly --configmap netinstall-installed >"$fake/fake.log" 2>&1 &
+            --release v0.9.0 --release nightly --configmap netinstall-installed \
+            --configmap netinstall-devices-view >"$fake/fake.log" 2>&1 &
           for _ in $(seq 30); do
             curl -fsS --cacert "$fake/account/ca.crt" "https://$address:8443/repos/NNTin/pi-forge/releases" >/dev/null && break
             sleep 1
@@ -242,6 +243,7 @@ jobs:
             --volume "$fake/account:/var/run/secrets/kubernetes.io/serviceaccount:ro" \
             --volume "$fake/devices:/etc/pi-forge/devices:ro" \
             --env "PI_FORGE_INTERFACE=$IFACE" --env PI_FORGE_INSTALL_RECORD=netinstall-installed \
+            --env PI_FORGE_DEVICES_VIEW=netinstall-devices-view \
             --env PI_FORGE_CACHE=/var/cache/pi-forge --env PI_FORGE_CACHE_SIZE=1Gi \
             --env "KUBERNETES_SERVICE_HOST=$ADDRESS" --env KUBERNETES_SERVICE_PORT=8443 \
             --env "PI_FORGE_GITHUB_API=https://$ADDRESS:8443" \
@@ -305,12 +307,31 @@ jobs:
             --data "{\"mac\": \"$one\", \"serial\": \"10000000ad0e968c\", \"token\": \"$token\"}" "$server/install/done")
           test "$code" = 204
           test "$(hosts)" = "$two,set:pi-forge-install"
-          # The record holds the token's SHA-256, not the token.
+          # The record holds the token's SHA-256, not the token, and what
+          # was installed: the release v0.9.0 that latest resolved to, and
+          # its commit (fake_services.commit_of).
           digest=$(python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest())' "$token")
-          curl -fsS --cacert "$fake/account/ca.crt" -H 'Authorization: Bearer fake-token' \
-            "https://$ADDRESS:8443/api/v1/namespaces/pi-forge/configmaps/netinstall-installed" |
-            jq -e --arg digest "$digest" \
-              '.data["dc-a6-32-00-00-01"] | fromjson | . == {"token_sha256": $digest, "attempts": 1, "done": true}'
+          commit=$(python3 -c 'import hashlib; print(hashlib.sha1(b"commit of v0.9.0").hexdigest())')
+          image_sha256=$(grep -F '  pi-forge-nixos-ao-rpi4.img.xz' SHA256SUMS | cut -d' ' -f1)
+          kube() {
+            curl -fsS --cacert "$fake/account/ca.crt" -H 'Authorization: Bearer fake-token' \
+              "https://$ADDRESS:8443/api/v1/namespaces/pi-forge/configmaps/$1"
+          }
+          kube netinstall-installed | tee record.json |
+            jq -e --arg digest "$digest" --arg commit "$commit" --arg image "$image_sha256" \
+              '.data["dc-a6-32-00-00-01"] | fromjson |
+                (.install.finished | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")) and
+                del(.install.finished) == {"token_sha256": $digest, "attempts": 1, "done": true, "install": {
+                  "image": "pi-forge-nixos-ao-rpi4", "channel": "latest", "release": "v0.9.0",
+                  "commit": $commit, "image_sha256": $image, "disk": "sd"}}'
+
+          # The device view: the settings without their secrets.
+          kube netinstall-devices-view | tee view.json | jq -e '.data | map_values(fromjson) == {
+            "settings": {"state": "valid", "devices": 2},
+            "dc-a6-32-00-00-01": {"hostname": "pi-forge-example-1", "image": "pi-forge-nixos-ao-rpi4",
+              "channel": "latest", "disk": "sd", "agent": false, "valid": true},
+            "dc-a6-32-00-00-02": {"hostname": "pi-forge-example-2", "image": "pi-forge-emeet",
+              "channel": "nightly", "disk": "usb", "agent": false, "valid": true}}'
 
           # A restart never installs device 1 again.
           docker restart netinstall
@@ -331,13 +352,19 @@ jobs:
           grep -F '"event": "download-done", "image": "pi-forge-nixos-ao-rpi4.img.xz", "release": "v0.9.0"' server.log
           grep -F '"event": "request", "status": 204, "method": "POST", "path": "/install/done"' server.log
           if grep -F '"event": "reload-failed"' server.log; then exit 1; fi
-          # No secret value of the device settings is in the log.
+          # No secret value of the device settings is in the log, and none
+          # of them, nor a token's hash, in the record or the view.
           for secret in placeholder-token- example-passphrase "Example network" AAAAC3NzaC1lZDI1NTE5; do
-            if grep -F "$secret" server.log; then
-              echo "the log holds a secret value" >&2
+            if grep -F "$secret" server.log record.json view.json; then
+              echo "the log, the record or the view holds a secret value" >&2
               exit 1
             fi
           done
+          # The view above is exactly its fields; it holds no token hash either.
+          if grep -F "$digest" view.json; then
+            echo "the view holds a token hash" >&2
+            exit 1
+          fi
           grep -F 'TFTP root is /srv/tftp' server.log
           grep -F 'sent /srv/tftp/config.txt' server.log
 

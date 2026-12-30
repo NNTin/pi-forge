@@ -14,8 +14,10 @@ dnsmasq answers only the devices with a pending install (install_state);
 every other device gets no answer and boots its own disk. The server reads
 the device settings from the mounted Secret, and again whenever the kubelet
 updates it, and keeps the install record in a ConfigMap through the
-Kubernetes API. The HTTP service (http_service) hands each device its
-install and the release image (releases, image_cache).
+Kubernetes API. It publishes the device view, the settings without their
+secrets, in another ConfigMap whenever they change (devices_view). The HTTP
+service (http_service) hands each device its install and the release image
+(releases, image_cache).
 
 Settings come from the environment (the Helm chart sets them):
 
@@ -25,6 +27,8 @@ Settings come from the environment (the Helm chart sets them):
                              another one. Empty: the interface's own.
     PI_FORGE_HTTP_PORT       the TCP port of the HTTP service (8067)
     PI_FORGE_INSTALL_RECORD  the name of the install record's ConfigMap
+                             (required)
+    PI_FORGE_DEVICES_VIEW    the name of the device view's ConfigMap
                              (required)
     PI_FORGE_DEVICES         the mounted device Secret; it may be missing
     PI_FORGE_CACHE           the image cache, an emptyDir
@@ -57,6 +61,8 @@ import threading
 import time
 import urllib.request
 
+import devices_view
+from devices_view import DevicesView
 import dnsmasq_config
 from http_service import App, Server
 from image_cache import ImageCache, parse_quantity
@@ -90,6 +96,7 @@ class Settings:
     subnet: object
     http_port: int
     install_record: str
+    devices_view: str
     devices: Path
     cache: Path
     cache_size: int
@@ -117,6 +124,9 @@ class Settings:
         record = env.get("PI_FORGE_INSTALL_RECORD", "")
         if not CONFIGMAP_NAME.fullmatch(record):
             raise ValueError(f"PI_FORGE_INSTALL_RECORD must name the install record's ConfigMap, not {record!r}")
+        view = env.get("PI_FORGE_DEVICES_VIEW", "")
+        if not CONFIGMAP_NAME.fullmatch(view):
+            raise ValueError(f"PI_FORGE_DEVICES_VIEW must name the device view's ConfigMap, not {view!r}")
         cache_size = parse_quantity(env.get("PI_FORGE_CACHE_SIZE", "10Gi"))
         repository = env.get("PI_FORGE_REPOSITORY", "NNTin/pi-forge")
         if not REPOSITORY.fullmatch(repository):
@@ -129,6 +139,7 @@ class Settings:
             subnet=subnet,
             http_port=int(port_text),
             install_record=record,
+            devices_view=view,
             devices=Path(env.get("PI_FORGE_DEVICES", "/etc/pi-forge/devices")),
             cache=Path(env.get("PI_FORGE_CACHE", "/var/cache/pi-forge")),
             cache_size=cache_size,
@@ -189,6 +200,23 @@ def prepare_tftp_root(settings, address):
         path.chmod(0o755 if path.is_dir() else 0o644)
 
 
+@dataclass(frozen=True)
+class Snapshot:
+    """The device settings as one read found them.
+
+    state is devices_view's MISSING, INVALID or VALID; devices, the
+    {device key: Device} the server installs, is empty unless they are
+    valid; summaries holds each device key's netinstall_devices.Summary.
+    """
+
+    state: str
+    devices: dict
+    summaries: dict
+
+    def view(self):
+        return devices_view.view_data(self.state, self.summaries)
+
+
 class DeviceSettings:
     """The device settings of the mounted Secret, read again when they change.
 
@@ -201,7 +229,7 @@ class DeviceSettings:
         self.digest = ""
 
     def read(self):
-        """{device key: Device} when the Secret changed since the last read, else None."""
+        """A Snapshot when the Secret changed since the last read, else None."""
         try:
             data = self.path.read_bytes()
         except FileNotFoundError:
@@ -215,28 +243,31 @@ class DeviceSettings:
         self.digest = digest
         if data is None:
             log("settings", devices=[], secret=False)
-            return {}
+            return Snapshot(devices_view.MISSING, {}, {})
         try:
-            devices = netinstall_devices.load(data.decode("utf-8"))
+            text = data.decode("utf-8")
         except UnicodeDecodeError:
             log("settings-invalid", errors=["the Secret is not UTF-8"])
-            return {}
-        except netinstall_devices.SchemaError as error:
-            log("settings-invalid", errors=error.errors)
-            return {}
-        log("settings", devices=sorted(devices), secret=True)
-        return devices
+            return Snapshot(devices_view.INVALID, {}, {})
+        evaluation = netinstall_devices.evaluate(text)
+        if evaluation.errors:
+            log("settings-invalid", errors=evaluation.errors)
+            return Snapshot(devices_view.INVALID, {}, evaluation.summaries)
+        log("settings", devices=sorted(evaluation.devices), secret=True)
+        return Snapshot(devices_view.VALID, evaluation.devices, evaluation.summaries)
 
 
-def watch(device_settings, installs, cache, stopping, interval=WATCH_INTERVAL,
+def watch(device_settings, installs, view, cache, stopping, interval=WATCH_INTERVAL,
           record_interval=RECORD_INTERVAL, clock=time.monotonic):
     """Read the install record every record_interval seconds, and the device
-    settings whenever they change; drop the images nobody needs.
+    settings whenever they change, and publish their view; drop the images
+    nobody needs.
 
     The record is read again so that an edit of the ConfigMap, such as a
-    fixed or removed entry, takes effect without a restart. Only a change is
-    logged."""
+    fixed or removed entry, takes effect without a restart. A view that
+    cannot be written is tried again every round. Only a change is logged."""
     record_error = None
+    view_error = None
     record_seen = None
     record_read = None
     while True:
@@ -257,9 +288,17 @@ def watch(device_settings, installs, cache, stopping, interval=WATCH_INTERVAL,
                     if str(error) != record_error:
                         log("record-unavailable", error=str(error))
                     record_error = str(error)
-            devices = device_settings.read()
-            if devices is not None:
-                installs.set_devices(devices)
+            snapshot = device_settings.read()
+            if snapshot is not None:
+                installs.set_devices(snapshot.devices)
+                view.set(snapshot.view())
+            try:
+                view.flush()
+                view_error = None
+            except KubernetesError as error:
+                if str(error) != view_error:
+                    log("devices-view-unavailable", error=str(error))
+                view_error = str(error)
             # Also signals dnsmasq again when the last signal failed.
             installs.refresh()
             cache.keep(installs.wanted_images())
@@ -296,6 +335,7 @@ def serve(env=os.environ):
         network=str(subnet),
         http_port=settings.http_port,
         install_record=settings.install_record,
+        devices_view=settings.devices_view,
         cache_size=settings.cache_size,
         repository=settings.repository,
     )
@@ -328,7 +368,8 @@ def serve(env=os.environ):
     cache.wipe()
 
     stopping = threading.Event()
-    threading.Thread(target=watch, args=(DeviceSettings(settings.devices), installs, cache, stopping),
+    view = DevicesView(kube, settings.devices_view, log)
+    threading.Thread(target=watch, args=(DeviceSettings(settings.devices), installs, view, cache, stopping),
                      daemon=True).start()
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     log("listening", http=f"{address}:{settings.http_port}")

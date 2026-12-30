@@ -23,3 +23,8 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- define "netinstall.record" -}}
 {{ .Release.Name }}-installed
 {{- end }}
+
+{{/* The device view: the device settings without their secrets, for the control page. */}}
+{{- define "netinstall.devicesView" -}}
+{{ .Release.Name }}-devices-view
+{{- end }}

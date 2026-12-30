@@ -13,6 +13,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "shared"))
 
+from devices_view import DevicesView  # noqa: E402
 import dnsmasq_config  # noqa: E402
 import fake_services  # noqa: E402
 from image_cache import ImageCache  # noqa: E402
@@ -22,7 +23,9 @@ import pi_forge_netinstall as server  # noqa: E402
 
 NETWORK = ipaddress.IPv4Interface("192.168.1.23/24")
 EXAMPLE = (ROOT / "netinstall" / "devices.example.yaml").read_text(encoding="utf-8")
-ENV = {"PI_FORGE_INTERFACE": "enp89s0", "PI_FORGE_INSTALL_RECORD": "netinstall-installed"}
+ENV = {"PI_FORGE_INTERFACE": "enp89s0", "PI_FORGE_INSTALL_RECORD": "netinstall-installed",
+       "PI_FORGE_DEVICES_VIEW": "netinstall-devices-view"}
+VIEW = "netinstall-devices-view"
 
 
 def quiet(function, *args):
@@ -46,6 +49,7 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(got.subnet, ipaddress.IPv4Network("192.168.1.0/24"))
         self.assertEqual(got.http_port, 8067)
         self.assertEqual(got.install_record, "netinstall-installed")
+        self.assertEqual(got.devices_view, "netinstall-devices-view")
         self.assertEqual(got.cache_size, 10 << 30)
         self.assertEqual(got.tftp_root, Path("/srv/tftp"))
         self.assertEqual((got.github_api, got.repository), ("https://api.github.com", "NNTin/pi-forge"))
@@ -57,6 +61,8 @@ class SettingsTest(unittest.TestCase):
             {**ENV, "PI_FORGE_INTERFACE": "eth0; reboot"},
             {**ENV, "PI_FORGE_INSTALL_RECORD": ""},
             {**ENV, "PI_FORGE_INSTALL_RECORD": "Not_A_Name"},
+            {**ENV, "PI_FORGE_DEVICES_VIEW": ""},
+            {**ENV, "PI_FORGE_DEVICES_VIEW": "Not_A_Name"},
             {**ENV, "PI_FORGE_SUBNET": "192.168.1.5/24"},
             {**ENV, "PI_FORGE_SUBNET": "lan"},
             {**ENV, "PI_FORGE_HTTP_PORT": "http"},
@@ -203,28 +209,34 @@ class DeviceSettingsTest(unittest.TestCase):
             (self.directory / "devices.yaml").symlink_to("..data/devices.yaml")
 
     def test_a_missing_secret_is_no_devices(self):
-        devices, lines = quiet(self.settings.read)
-        self.assertEqual(devices, {})
+        snapshot, lines = quiet(self.settings.read)
+        self.assertEqual((snapshot.state, snapshot.devices, snapshot.summaries), ("missing", {}, {}))
         self.assertEqual(lines, [{"time": lines[0]["time"], "event": "settings", "devices": [], "secret": False}])
         self.assertEqual(quiet(self.settings.read), (None, []))
 
     def test_changes_are_read_without_a_restart(self):
         self.mount(EXAMPLE, 1)
-        devices, lines = quiet(self.settings.read)
-        self.assertEqual(sorted(devices), ["dc:a6:32:00:00:01", "dc:a6:32:00:00:02"])
+        snapshot, lines = quiet(self.settings.read)
+        self.assertEqual(snapshot.state, "valid")
+        self.assertEqual(sorted(snapshot.devices), ["dc:a6:32:00:00:01", "dc:a6:32:00:00:02"])
         self.assertEqual(lines[0]["devices"], ["dc:a6:32:00:00:01", "dc:a6:32:00:00:02"])
         self.assertEqual(quiet(self.settings.read), (None, []))
         self.mount(EXAMPLE.replace("placeholder-token-000000000001", "a-new-token-for-device-1"), 2)
-        devices, _ = quiet(self.settings.read)
-        self.assertEqual(devices["dc:a6:32:00:00:01"].install_token, "a-new-token-for-device-1")
+        snapshot, _ = quiet(self.settings.read)
+        self.assertEqual(snapshot.devices["dc:a6:32:00:00:01"].install_token, "a-new-token-for-device-1")
 
     def test_invalid_settings_are_no_devices_and_logged_without_values(self):
         self.mount(EXAMPLE.replace('password: "example-passphrase"', 'password: "short"'), 1)
-        devices, lines = quiet(self.settings.read)
-        self.assertEqual(devices, {})
+        snapshot, lines = quiet(self.settings.read)
+        self.assertEqual((snapshot.state, snapshot.devices), ("invalid", {}))
+        # The defaults are broken: neither device is valid.
+        self.assertEqual([summary.valid for summary in snapshot.summaries.values()], [False, False])
         self.assertEqual(lines[0]["event"], "settings-invalid")
         self.assertIn("wifi.password", lines[0]["errors"][0])
         self.assertNotIn("short", json.dumps(lines))
+        self.mount("{", 2)
+        snapshot, _ = quiet(self.settings.read)
+        self.assertEqual((snapshot.state, snapshot.summaries), ("invalid", {}))
 
 
 class WatchTest(unittest.TestCase):
@@ -248,14 +260,17 @@ class WatchTest(unittest.TestCase):
         cache.wipe()
         stopping = threading.Event()
         stopping.set()
+        fakes.add_configmap(VIEW)
+        view = DevicesView(kube, VIEW, server.log)
         settings = server.DeviceSettings(directory)
         # The first round cannot read the record: nobody gets an answer.
-        _, lines = quiet(server.watch, settings, installs, cache, stopping)
-        self.assertEqual([line["event"] for line in lines], ["record-unavailable", "settings"])
+        _, lines = quiet(server.watch, settings, installs, view, cache, stopping)
+        self.assertEqual([line["event"] for line in lines], ["record-unavailable", "settings", "devices-view"])
         self.assertEqual(hosts.path.read_text(), "")
-        _, lines = quiet(server.watch, settings, installs, cache, stopping)
+        _, lines = quiet(server.watch, settings, installs, view, cache, stopping)
         self.assertEqual([line["event"] for line in lines], ["answering", "record"])
         self.assertEqual(lines[0]["devices"], ["dc:a6:32:00:00:01", "dc:a6:32:00:00:02"])
+        self.assertEqual(sorted(fakes.configmaps[VIEW]["data"]), ["dc-a6-32-00-00-01", "dc-a6-32-00-00-02", "settings"])
 
 
 class Rounds:
@@ -288,12 +303,58 @@ class WatchRecordTest(unittest.TestCase):
         self.installs = Installs(InstallRecord(kube, "netinstall-installed", server.log), self.hosts, server.log)
         self.cache = ImageCache(directory / "images", 1 << 20, None, server.log)
         self.cache.wipe()
+        self.fakes.add_configmap(VIEW)
+        self.view = DevicesView(kube, VIEW, server.log)
         self.settings = server.DeviceSettings(directory)
+        self.directory = directory
         self.now = 0
 
     def watch(self, between):
-        return quiet(server.watch, self.settings, self.installs, self.cache, Rounds(between), 5, 30,
+        return quiet(server.watch, self.settings, self.installs, self.view, self.cache, Rounds(between), 5, 30,
                      lambda: self.now)[1]
+
+    def view_data(self):
+        return {key: json.loads(value) for key, value in self.fakes.configmaps[VIEW].get("data", {}).items()}
+
+    def test_the_view_follows_the_settings_without_a_restart(self):
+        views = []
+
+        def between(round):
+            views.append(self.view_data())
+            if round == 1:
+                (self.directory / "devices.yaml").write_text(
+                    EXAMPLE.replace("hostname: pi-forge-example-2", "hostname: pi-forge-renamed")
+                    .replace("    disk: usb\n", "    disk: usb\n    agent: {enabled: true}\n"), encoding="utf-8")
+            elif round == 2:
+                (self.directory / "devices.yaml").unlink()
+            return round == 3
+
+        lines = self.watch(between)
+        self.assertEqual(views[0]["settings"], {"state": "valid", "devices": 2})
+        self.assertEqual(views[0]["dc-a6-32-00-00-02"], {
+            "hostname": "pi-forge-example-2", "image": "pi-forge-emeet", "channel": "nightly", "disk": "usb",
+            "agent": False, "valid": True})
+        self.assertEqual(views[1]["dc-a6-32-00-00-02"]["hostname"], "pi-forge-renamed")
+        self.assertTrue(views[1]["dc-a6-32-00-00-02"]["agent"])
+        self.assertEqual(views[2], {"settings": {"state": "missing", "devices": 0}})
+        self.assertEqual(len([line for line in lines if line["event"] == "devices-view"]), 3)
+
+    def test_a_view_that_cannot_be_written_is_tried_again(self):
+        self.fakes.configmaps[VIEW]["data"] = {}
+
+        def between(round):
+            if round == 1:
+                self.assertEqual(self.view_data(), {})
+                # Fails once more: logged once.
+                self.fakes.kube_failures = 2
+            return round == 3
+
+        # The first round reads neither the record nor the view.
+        self.fakes.kube_failures = 2
+        lines = self.watch(between)
+        events = [line["event"] for line in lines if line["event"].startswith("devices-view")]
+        self.assertEqual(events, ["devices-view-unavailable", "devices-view"])
+        self.assertEqual(self.view_data()["settings"], {"state": "valid", "devices": 2})
 
     def test_an_edit_of_the_record_takes_effect_without_a_restart(self):
         answered = []

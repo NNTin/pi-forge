@@ -8,11 +8,26 @@ other device gets no answer and boots its own disk.
 The install record is the chart's ConfigMap <release>-installed. Each device
 has one entry, under its MAC with - for : (ConfigMap keys allow no colon):
 
-    {"token_sha256": "<hex>", "attempts": 2, "done": false}
+    {"token_sha256": "<hex>", "attempts": 2, "done": false, "install": {...}}
 
 It holds the SHA-256 of the token, never the token itself: the ConfigMap is
 no Secret, and the token is what proves that a report comes from the
 device's installer. Changing the token in the settings starts afresh.
+
+install describes the last attempt, and once it is done, what the device
+runs (pi-forge#87):
+
+    {"image": "pi-forge-nixos-ao-rpi4", "channel": "latest",
+     "release": "v0.3.1", "commit": "<hex>" or null,
+     "image_sha256": "<hex>", "disk": "sd",
+     "finished": "2026-12-30T10:38:00Z" or null}
+
+channel is the one the settings asked for, release the tag it resolved to
+(nightly for nightly), commit that of the release when GitHub told it, and
+image_sha256 the SHA-256 of the .img.xz. finished is the time of the done
+report. Entries without install, from older servers, are still valid; so
+is a done report for an attempt the record has no install of, which stores
+only finished.
 
 An attempt is an install the server handed out (GET /install). It ends
 with done, or it failed: the installer reported the failure, or it never
@@ -32,6 +47,7 @@ from http import HTTPStatus
 import json
 import re
 import threading
+import time
 
 from kube_api import Conflict, KubernetesError
 
@@ -39,6 +55,8 @@ MAX_ATTEMPTS = 3
 _MAC = re.compile(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}")
 _KEY = re.compile(r"[0-9a-f]{2}(-[0-9a-f]{2}){5}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+_COMMIT = re.compile(r"[0-9a-f]{40}")
+_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 
 
 def token_sha256(token):
@@ -50,22 +68,65 @@ def record_key(mac):
 
 
 @dataclass(frozen=True)
+class Install:
+    """What an attempt installs; empty strings are unknown (null in JSON)."""
+
+    image: str = ""
+    channel: str = ""
+    release: str = ""
+    commit: str = ""
+    image_sha256: str = ""
+    disk: str = ""
+    finished: str = ""
+
+    FIELDS = ("image", "channel", "release", "commit", "image_sha256", "disk", "finished")
+
+    @classmethod
+    def of(cls, device, image):
+        """The install of a device's settings with a ReleaseImage."""
+        return cls(image=device.image.name, channel=device.channel, release=image.tag, commit=image.commit,
+                   image_sha256=image.sha256, disk=device.disk)
+
+    def to_json(self):
+        return {name: getattr(self, name) or None for name in self.FIELDS}
+
+    @classmethod
+    def from_json(cls, value):
+        if not isinstance(value, dict) or set(value) != set(cls.FIELDS):
+            raise ValueError("install is not an install of the record")
+        for name in cls.FIELDS:
+            if value[name] is not None and not (isinstance(value[name], str) and value[name]):
+                raise ValueError(f"install.{name} is not a text or null")
+        for name, pattern in (("commit", _COMMIT), ("image_sha256", _SHA256), ("finished", _TIME)):
+            if value[name] is not None and not pattern.fullmatch(value[name]):
+                raise ValueError(f"install.{name} is not valid")
+        return cls(**{name: value[name] or "" for name in cls.FIELDS})
+
+
+@dataclass(frozen=True)
 class Entry:
     """A device's install record."""
 
     token_sha256: str
     attempts: int = 0
     done: bool = False
+    install: Install = None
+
+    REQUIRED = ("token_sha256", "attempts", "done")
+    OPTIONAL = ("install",)
 
     def to_text(self):
-        return json.dumps({"token_sha256": self.token_sha256, "attempts": self.attempts, "done": self.done},
-                          sort_keys=True)
+        value = {"token_sha256": self.token_sha256, "attempts": self.attempts, "done": self.done}
+        if self.install is not None:
+            value["install"] = self.install.to_json()
+        return json.dumps(value, sort_keys=True)
 
     @classmethod
     def from_text(cls, text):
         """The entry of the ConfigMap's value; ValueError if it is not one."""
         value = json.loads(text)
-        if not isinstance(value, dict) or set(value) != {"token_sha256", "attempts", "done"}:
+        if (not isinstance(value, dict) or not set(cls.REQUIRED) <= set(value)
+                or not set(value) <= {*cls.REQUIRED, *cls.OPTIONAL}):
             raise ValueError("not an install record entry")
         digest, attempts, done = value["token_sha256"], value["attempts"], value["done"]
         if not isinstance(digest, str) or not _SHA256.fullmatch(digest):
@@ -74,7 +135,8 @@ class Entry:
             raise ValueError("attempts is not a count")
         if not isinstance(done, bool):
             raise ValueError("done is not true or false")
-        return cls(digest, attempts, done)
+        install = Install.from_json(value["install"]) if "install" in value else None
+        return cls(digest, attempts, done, install)
 
 
 class InstallRecord:
@@ -150,8 +212,8 @@ INVALID = "invalid"
 class Installs:
     """The device settings and the install record, and whom dnsmasq answers."""
 
-    def __init__(self, record, hosts, log):
-        self.record, self.hosts, self.log = record, hosts, log
+    def __init__(self, record, hosts, log, clock=time.time):
+        self.record, self.hosts, self.log, self.clock = record, hosts, log, clock
         self.devices = {}
         # (token SHA-256, image SHA-256) of each device's last attempt.
         self.handed = {}
@@ -234,20 +296,22 @@ class Installs:
             return self.devices[mac]
 
     def start(self, mac, device, image):
-        """Record an attempt with the settings begin returned; its number."""
+        """Record an attempt with the settings begin returned and the
+        ReleaseImage it installs; its number."""
         with self.lock:
             current = self.begin(mac)
             if current.install_token != device.install_token:
                 raise Unavailable("the device settings changed meanwhile; ask again")
             digest = token_sha256(device.install_token)
+            install = Install.of(device, image)
 
             def attempt(entry):
                 if entry is None or entry.token_sha256 != digest:
-                    return Entry(digest, attempts=1)
-                return replace(entry, attempts=entry.attempts + 1)
+                    return Entry(digest, attempts=1, install=install)
+                return replace(entry, attempts=entry.attempts + 1, install=install)
 
             entry = self._update(mac, attempt)
-            self.handed[mac] = (digest, image)
+            self.handed[mac] = (digest, image.sha256)
             self.refresh()
             return entry.attempts
 
@@ -270,10 +334,12 @@ class Installs:
             if entry is not None and entry.token_sha256 == digest and entry.done:
                 return False
 
+            finished = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.clock()))
+
             def finish(entry):
                 if entry is None or entry.token_sha256 != digest:
-                    return Entry(digest, attempts=1, done=True)
-                return replace(entry, done=True)
+                    return Entry(digest, attempts=1, done=True, install=Install(finished=finished))
+                return replace(entry, done=True, install=replace(entry.install or Install(), finished=finished))
 
             self._update(mac, finish)
             self.refresh()

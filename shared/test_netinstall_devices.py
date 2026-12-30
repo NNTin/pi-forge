@@ -301,6 +301,39 @@ class Rendering(unittest.TestCase):
                 self.assertIn(f"psk={device.wifi.password}\n", next(iter(files.values())))
 
 
+class Evaluate(unittest.TestCase):
+    """evaluate: every device key's summary, valid or not, for the device view."""
+
+    def test_a_valid_device(self):
+        evaluation = nd.evaluate(document({"agent": {"enabled": True}}))
+        self.assertEqual((evaluation.errors, list(evaluation.devices)), ([], [MAC]))
+        self.assertEqual(evaluation.summaries, {MAC: nd.Summary(
+            key=MAC, valid=True, hostname="pi-1", image="pi-forge-nixos-ao-rpi4", channel="latest", disk="sd",
+            agent_enabled=True)})
+
+    def test_an_invalid_device_keeps_its_valid_fields(self):
+        evaluation = nd.evaluate(document({"image": "pi-forge-nixos-ao-rpi3", "disk": "nvme"}))
+        self.assertEqual(evaluation.devices, {})
+        self.assertEqual(len(evaluation.errors), 2)
+        # Its own broken image is no value, not the default's.
+        self.assertEqual(evaluation.summaries[MAC], nd.Summary(key=MAC, valid=False, hostname="pi-1", channel="latest"))
+
+    def test_a_broken_default_makes_every_device_invalid(self):
+        evaluation = nd.evaluate(document(defaults={"channel": "stable"}))
+        self.assertFalse(evaluation.summaries[MAC].valid)
+        self.assertEqual(evaluation.summaries[MAC].channel, "")
+
+    def test_unreadable_documents(self):
+        for text in ("{", "[]", "devices: 1"):
+            with self.subTest(text=text):
+                evaluation = nd.evaluate(text)
+                self.assertTrue(evaluation.errors)
+                self.assertEqual((evaluation.devices, evaluation.summaries), ({}, {}))
+
+    def test_load_is_evaluate_without_errors(self):
+        self.assertEqual(nd.load(document()), nd.evaluate(document()).devices)
+
+
 class Example(unittest.TestCase):
     def test_the_example_is_valid_and_holds_placeholders_only(self):
         devices = nd.load_file(EXAMPLE)

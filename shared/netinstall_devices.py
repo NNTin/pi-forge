@@ -458,12 +458,40 @@ def _device_key(key):
     return f"device {key!r}: the key must be the MAC of the device's Ethernet port, such as dc:a6:32:00:00:01"
 
 
-def load(text):
-    """{device key: Device} from the text of a devices.yaml; SchemaError lists every problem."""
-    document = parse(text)
+@dataclass(frozen=True)
+class Summary:
+    """What the settings of one device say, without a secret: for the device
+    view of the control page (pi-forge#87). A field that is missing or not
+    valid is empty."""
+
+    key: str
+    valid: bool
+    hostname: str = ""
+    image: str = ""
+    channel: str = ""
+    disk: str = ""
+    agent_enabled: bool = False
+
+
+@dataclass(frozen=True)
+class Evaluation:
+    """Everything a devices.yaml says: the devices it sets up completely, the
+    summary of each device key, valid or not, and every problem."""
+
+    devices: dict
+    summaries: dict
+    errors: list
+
+
+def evaluate(text):
+    """The Evaluation of the text of a devices.yaml; it raises nothing."""
+    try:
+        document = parse(text)
+    except SchemaError as error:
+        return Evaluation({}, {}, error.errors)
     errors = []
     if not isinstance(document, dict):
-        raise SchemaError([f"the file must be a mapping with defaults and devices, YAML read {_kind(document)}"])
+        return Evaluation({}, {}, [f"the file must be a mapping with defaults and devices, YAML read {_kind(document)}"])
     for name in document:
         if name not in ("defaults", "devices"):
             errors.append(f"{name}: unknown section; the sections are defaults and devices")
@@ -476,7 +504,7 @@ def load(text):
         errors.append(f"devices: must be a mapping of device keys to settings, YAML read {_kind(sections)}")
         sections = {}
 
-    devices = {}
+    devices, merged_values, invalid = {}, {}, set()
     for key, values in sections.items():
         problem = _device_key(key)
         if problem:
@@ -486,6 +514,9 @@ def load(text):
         own_errors = []
         own, own_given = _section(values if values is not None else {}, where, own_errors, True)
         merged = {**defaults, **own}
+        # What the summary shows: a field the device gives but gets wrong
+        # is no value, not the default's.
+        merged_values[key] = {**merged, **{name: None for name in own_given if name not in own}}
         errors += own_errors
         # null in the device removes the default.
         given = own_given | {name for name in defaults_given if name not in own}
@@ -497,6 +528,7 @@ def load(text):
                 errors.append(f"{where}: {name}: missing; set it for the device or in defaults")
         # A device that inherits a broken default is reported by the default.
         if own_errors or missing or defaults_errors:
+            invalid.add(key)
             continue
         name, password_hash = merged["user"]
         devices[key] = Device(
@@ -508,24 +540,44 @@ def load(text):
             agent_enabled=bool(merged.get("agent")),
         )
 
-    errors += _duplicates(devices.values(), "hostname", lambda device: device.hostname, show=True)
-    errors += _duplicates(devices.values(), "install_token", lambda device: device.install_token, show=False)
-    if errors:
-        raise SchemaError(errors)
-    return devices
+    for name, value, show in (("hostname", lambda device: device.hostname, True),
+                              ("install_token", lambda device: device.install_token, False)):
+        duplicate_errors, holders = _duplicates(devices.values(), name, value, show)
+        errors += duplicate_errors
+        invalid |= holders
+    summaries = {key: _summary(key, merged, key not in invalid) for key, merged in merged_values.items()}
+    return Evaluation(devices, summaries, errors)
+
+
+def _summary(key, merged, valid):
+    image = merged.get("image")
+    return Summary(
+        key=key, valid=valid, hostname=merged.get("hostname") or "", image=image.name if image else "",
+        channel=merged.get("channel") or "", disk=merged.get("disk") or "", agent_enabled=bool(merged.get("agent")),
+    )
+
+
+def load(text):
+    """{device key: Device} from the text of a devices.yaml; SchemaError lists every problem."""
+    evaluation = evaluate(text)
+    if evaluation.errors:
+        raise SchemaError(evaluation.errors)
+    return evaluation.devices
 
 
 def _duplicates(devices, name, value, show):
-    """An error for each value that more than one device has."""
+    """An error for each value that more than one device has, and the keys
+    of the devices that share one."""
     holders = {}
     for device in devices:
         holders.setdefault(value(device), []).append(device.key)
-    errors = []
+    errors, shared_by = [], set()
     for shared, keys in holders.items():
         if len(keys) > 1:
             what = f"{shared} is" if show else "the same value is"
             errors.append(f"devices {', '.join(keys)}: {name}: {what} set for more than one device")
-    return errors
+            shared_by.update(keys)
+    return errors, shared_by
 
 
 def load_file(path):

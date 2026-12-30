@@ -60,10 +60,25 @@ class ReleasesTest(unittest.TestCase):
     def test_a_channel_is_kept_for_the_ttl(self):
         self.image("latest")
         self.image("latest", RASPIOS, "cloudinit-rpi")
-        self.assertEqual(self.fakes.api_requests, ["/releases"])
+        self.assertEqual(self.fakes.api_requests, ["/releases", "/commits/v0.3.1"])
         self.now += 301
         self.image("latest")
-        self.assertEqual(len(self.fakes.api_requests), 2)
+        self.assertEqual(len(self.fakes.api_requests), 4)
+
+    def test_the_commit_of_a_release(self):
+        # A tag's commit is the one it points to; GitHub's target_commitish
+        # of a tag is only the branch.
+        self.assertEqual(self.image("v0.3.1").commit, fake_services.commit_of("v0.3.1"))
+        self.assertIn("/commits/v0.3.1", self.fakes.api_requests)
+        # images.yml targets nightly at its commit: no second request.
+        self.fakes.api_requests.clear()
+        self.assertEqual(self.image("nightly").commit, fake_services.commit_of("nightly"))
+        self.assertEqual(self.fakes.api_requests, ["/releases/tags/nightly"])
+
+    def test_an_unknown_commit_stops_no_install(self):
+        self.fakes.releases[0].commit = ""
+        image = self.image("v0.3.0")
+        self.assertEqual((image.tag, image.commit), ("v0.3.0", ""))
 
     def test_a_new_nightly_is_seen_after_the_ttl(self):
         first = self.image("nightly")

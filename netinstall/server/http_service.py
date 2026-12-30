@@ -62,7 +62,7 @@ class App:
             self.cache.prepare(image)
         except CacheError as error:
             raise Refused(error.status, error.text) from None
-        attempt = self.installs.start(mac, device, image.sha256)
+        attempt = self.installs.start(mac, device, image)
         install = {
             "token": device.install_token,
             "image": {

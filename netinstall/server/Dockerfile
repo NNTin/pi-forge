@@ -14,7 +14,7 @@ RUN apk add --no-cache 'dnsmasq~2.91' python3 py3-yaml \
     && dnsmasq --version | head -n 1 \
     && test "$(id -u dnsmasq):$(id -g dnsmasq)" = 100:101
 
-COPY --chmod=0644 dnsmasq_config.py http_service.py image_cache.py install_state.py kube_api.py releases.py \
+COPY --chmod=0644 devices_view.py dnsmasq_config.py http_service.py image_cache.py install_state.py kube_api.py releases.py \
     /usr/lib/pi-forge-netinstall/
 COPY --from=shared --chmod=0644 netinstall_devices.py imager_cloudinit.py /usr/lib/pi-forge-netinstall/
 COPY --chmod=0755 pi_forge_netinstall.py /usr/lib/pi-forge-netinstall/

@@ -10,6 +10,11 @@ its .img.xz asset, its SHA-256 from the release's SHA256SUMS, and the
 extract_sha256 and extract_size of the Imager manifest that describes it.
 The manifests are checked against SHA256SUMS too. A channel's release is
 kept for TTL seconds, so that installs don't spend the API's rate limit.
+
+The commit of a release, for the install record, is its target_commitish
+when that is a commit, as images.yml sets it for nightly, and otherwise the
+commit its tag points to. When GitHub can't tell, the commit is unknown
+(empty): it never stops an install.
 """
 from dataclasses import dataclass
 import hashlib
@@ -28,6 +33,7 @@ IMAGE_SUFFIX = ".img.xz"
 MAX_SMALL_ASSET = 1 << 20
 _SUMS_LINE = re.compile(r"([0-9a-f]{64}) [ *]([^/\s]+)")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+_COMMIT = re.compile(r"[0-9a-f]{40}")
 PER_PAGE = 100
 MAX_PAGES = 10
 
@@ -45,6 +51,8 @@ class ReleaseImage:
     """One image of a release, as the server downloads and hands it out."""
 
     tag: str
+    # The commit of the release, or empty when unknown.
+    commit: str
     name: str
     url: str
     size: int
@@ -59,6 +67,7 @@ class ReleaseImage:
 @dataclass(frozen=True)
 class Release:
     tag: str
+    commit: str
     images: dict
     # Why an image of the release cannot be installed, by asset name.
     problems: dict
@@ -195,28 +204,41 @@ class Releases:
         for manifest in MANIFESTS:
             if manifest not in assets:
                 continue
-            data = self.github.fetch(assets[manifest]["browser_download_url"])
-            if sums.get(manifest) != hashlib.sha256(data).hexdigest():
+            manifest_data = self.github.fetch(assets[manifest]["browser_download_url"])
+            if sums.get(manifest) != hashlib.sha256(manifest_data).hexdigest():
                 raise ReleaseError(f"{manifest} of release {tag} does not match its {SUMS}")
             try:
-                os_list = json.loads(data)["os_list"]
+                os_list = json.loads(manifest_data)["os_list"]
                 for entry in os_list:
                     entries[_name(entry["url"])] = entry
             except (ValueError, KeyError, TypeError):
                 raise ReleaseError(f"{manifest} of release {tag} is not an Imager manifest") from None
 
+        commit = self._commit(data)
         images, problems = {}, {}
         for name, asset in assets.items():
             if not name.endswith(IMAGE_SUFFIX):
                 continue
             try:
-                images[name] = self._image(tag, name, asset, sums, entries.get(name))
+                images[name] = self._image(tag, commit, name, asset, sums, entries.get(name))
             except ReleaseError as error:
                 problems[name] = str(error)
-        return Release(tag=tag, images=images, problems=problems)
+        return Release(tag=tag, commit=commit, images=images, problems=problems)
+
+    def _commit(self, data):
+        """The release's commit, or empty when GitHub doesn't tell."""
+        target = str(data.get("target_commitish") or "")
+        if _COMMIT.fullmatch(target):
+            return target
+        try:
+            commit = self.github.api_json(f"/commits/{quote(data.get('tag_name', ''), safe='')}") or {}
+        except ReleaseError:
+            return ""
+        sha = commit.get("sha") if isinstance(commit, dict) else None
+        return sha if isinstance(sha, str) and _COMMIT.fullmatch(sha) else ""
 
     @staticmethod
-    def _image(tag, name, asset, sums, entry):
+    def _image(tag, commit, name, asset, sums, entry):
         if name not in sums:
             raise ReleaseError(f"{SUMS} of release {tag} does not list {name}")
         if entry is None:
@@ -235,6 +257,6 @@ class Releases:
         if entry.get("image_download_size", size) != size:
             raise ReleaseError(f"the manifest and GitHub disagree on the size of {name} of release {tag}")
         return ReleaseImage(
-            tag=tag, name=name, url=asset["browser_download_url"], size=size, sha256=sums[name],
+            tag=tag, commit=commit, name=name, url=asset["browser_download_url"], size=size, sha256=sums[name],
             extract_sha256=extract_sha256, extract_size=extract_size, init_format=entry.get("init_format", ""),
         )

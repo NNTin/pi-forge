@@ -9,6 +9,7 @@ for the repository NNTin/pi-forge and the namespace pi-forge:
 
     GET /repos/NNTin/pi-forge/releases            the releases, newest first
     GET /repos/NNTin/pi-forge/releases/tags/TAG   one release
+    GET /repos/NNTin/pi-forge/commits/TAG         the commit of a release's tag
     GET /download/TAG/NAME                        a release asset
     GET, PUT /api/v1/namespaces/pi-forge/configmaps/NAME
 
@@ -41,6 +42,13 @@ class Release:
     assets: dict
     id: int = 1
     draft: bool = False
+    # images.yml targets nightly at its commit; the v* tags say main, and
+    # their commit is that of the tag.
+    commit: str = ""
+
+    @property
+    def target_commitish(self):
+        return self.commit if self.tag == "nightly" else "main"
 
 
 def extract_of(data):
@@ -68,7 +76,12 @@ def pi_forge_release(tag, images, published_at="2026-12-29T13:34:59Z", id=1):
             assets[manifest] = (json.dumps({"imager": {"devices": []}, "os_list": entries}, indent=2) + "\n").encode()
     assets["SHA256SUMS"] = "".join(
         f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in assets.items()).encode()
-    return Release(tag=tag, published_at=published_at, assets=assets, id=id)
+    return Release(tag=tag, published_at=published_at, assets=assets, id=id, commit=commit_of(tag))
+
+
+def commit_of(tag):
+    """The stand-in commit of a release."""
+    return hashlib.sha1(f"commit of {tag}".encode()).hexdigest()
 
 
 @dataclass
@@ -100,6 +113,7 @@ class Fakes:
     def release_json(self, release):
         return {
             "id": release.id, "tag_name": release.tag, "draft": release.draft, "prerelease": True,
+            "target_commitish": release.target_commitish,
             "published_at": release.published_at,
             "assets": [
                 {"name": name, "size": len(data), "browser_download_url": f"{self.base_url}/download/{release.tag}/{name}"}
@@ -153,6 +167,12 @@ class Handler(BaseHTTPRequestHandler):
                     self.json(HTTPStatus.OK, fakes.release_json(release))
                     return
             self.json(HTTPStatus.NOT_FOUND, {"message": "Not Found"})
+        elif match := re.fullmatch(r"/commits/([^/]+)", path):
+            release = next((release for release in fakes.releases if release.tag == unquote(match.group(1))), None)
+            if release is None or not release.commit:
+                self.json(HTTPStatus.UNPROCESSABLE_ENTITY, {"message": "No commit found for SHA"})
+            else:
+                self.json(HTTPStatus.OK, {"sha": release.commit})
         else:
             self.json(HTTPStatus.NOT_FOUND, {"message": "Not Found"})
 

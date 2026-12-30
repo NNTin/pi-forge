@@ -1,0 +1,10 @@
+# The device view (pi-forge#87): what the control page reads of the device
+# settings, without their secrets. The server rewrites it whenever the
+# settings change, so it holds no state of its own: the chart ships it
+# without data, an upgrade leaves the data alone, and an uninstall removes it.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "netinstall.devicesView" . }}
+  labels:
+    {{- include "netinstall.labels" . | nindent 4 }}
