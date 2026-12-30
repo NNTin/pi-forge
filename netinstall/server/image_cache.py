@@ -67,10 +67,17 @@ class ImageCache:
         self.lock = threading.Lock()
 
     def wipe(self):
-        """Start empty: what a container restart left behind was not kept track of."""
-        if self.directory.exists():
-            shutil.rmtree(self.directory)
-        self.directory.mkdir(parents=True)
+        """Start empty: what a container restart left behind was not kept track of.
+
+        It empties the directory and keeps it: the server, as dnsmasq's user,
+        may not be allowed to create it again in its parent.
+        """
+        self.directory.mkdir(parents=True, exist_ok=True)
+        for path in self.directory.iterdir():
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path)
+            else:
+                path.unlink()
 
     def used(self):
         with self.lock:

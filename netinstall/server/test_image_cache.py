@@ -135,8 +135,13 @@ class ImageCacheTest(unittest.TestCase):
         # A small one still fits.
         small.prepare(self.image(name=OTHER))
 
-    def test_wipe_starts_empty(self):
+    def test_wipe_empties_the_directory_and_keeps_it(self):
         (self.directory / "left.img.xz.part").write_bytes(b"x")
+        (self.directory / "old").mkdir()
+        (self.directory / "old" / "x").write_bytes(b"x")
+        # As in the pod: the server may not create the directory again.
+        self.directory.parent.chmod(0o555)
+        self.addCleanup(self.directory.parent.chmod, 0o755)
         self.cache.wipe()
         self.assertEqual(list(self.directory.iterdir()), [])
 

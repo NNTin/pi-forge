@@ -297,9 +297,13 @@ def serve(env=os.environ):
 
     dnsmasq = subprocess.Popen(["dnsmasq", f"--conf-file={config}"])
     hosts.started(lambda: dnsmasq.send_signal(signal.SIGHUP))
+    # The cache volume is root's; the server fills it as dnsmasq's user. Its
+    # owner may change its mode without a capability, not its owner.
+    settings.cache.mkdir(parents=True, exist_ok=True)
+    settings.cache.chmod(0o1777)
     installs = Installs(InstallRecord(kube, settings.install_record, log), hosts, log)
     github = GitHub(settings.github_api, settings.repository)
-    cache = ImageCache(settings.cache / "images", settings.cache_size, github.open, log)
+    cache = ImageCache(settings.cache, settings.cache_size, github.open, log)
     app = App(installs, Releases(github), cache, subnet, lambda: dnsmasq.poll() is None, log)
     httpd = Server((address, settings.http_port), app)
     (settings.run_dir / "http-address").write_text(f"{address}:{settings.http_port}\n", encoding="utf-8")
