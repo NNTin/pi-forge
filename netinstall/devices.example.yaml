@@ -1,0 +1,57 @@
+# The device settings of the network install: the key devices.yaml of the
+# Secret that the chart's devicesSecret names (pi-forge#56). Every value here
+# is a placeholder. Keep the real file out of Git and out of every image, with
+# mode 0600; NNTin/lair.nntin.xyz's tools/pi-forge/provision-secrets.py turns
+# ~/.config/pi-forge/devices.yaml into the Secret pi-forge-devices unchanged.
+#
+# Check a file before you apply it; the check prints no secret value:
+#
+#   python3 shared/netinstall_devices.py check ~/.config/pi-forge/devices.yaml
+#
+# A device's own value of a field replaces the default as a whole (all of
+# user, all of wifi); null removes a default, such as `wifi: null`.
+
+defaults:
+  # pi-forge-ao, pi-forge-emeet, pi-forge-nixos-ao-rpi4 or
+  # pi-forge-nixos-emeet-rpi4. The Raspberry Pi 3 images are refused.
+  image: pi-forge-nixos-ao-rpi4
+  # A v* release tag such as v0.3.1, latest (the newest v* release) or nightly.
+  channel: latest
+  # sd: the SD card. usb: the one USB drive.
+  disk: sd
+  user:
+    name: pi-forge
+    # Optional: a crypt(3) hash, such as `mkpasswd -m yescrypt` prints. A
+    # plain password is refused. Without it the account has no password:
+    # sign in with an SSH key, and sudo works only with passwordless_sudo.
+    # password_hash: "$y$j9T$..."
+  # One or more SSH public keys: the lines of the .pub files.
+  ssh_authorized_keys:
+    - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA placeholder
+  passwordless_sudo: true
+  # Optional. Leave password out for an open network. Quote the country:
+  # YAML reads an unquoted NO as false.
+  wifi:
+    ssid: "Example network"
+    password: "example-passphrase"
+    country: "DE"
+  # Optional, as Imager offers them. NixOS images don't apply them.
+  timezone: Europe/Berlin
+  keyboard: de
+
+devices:
+  # By the MAC of the device's Ethernet port, in lower case and quoted.
+  "dc:a6:32:00:00:01":
+    hostname: pi-forge-example-1
+    # Changing it installs the device again. At least 22 characters, and
+    # different for every device: the server takes it as proof that an
+    # install report comes from this device's installer. Make one with
+    #   python3 -c 'import secrets; print(secrets.token_urlsafe(16))'
+    install_token: placeholder-token-000000000001
+  "dc:a6:32:00:00:02":
+    hostname: pi-forge-example-2
+    image: pi-forge-emeet
+    channel: nightly
+    disk: usb
+    wifi: null
+    install_token: placeholder-token-000000000002

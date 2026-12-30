@@ -1,0 +1,84 @@
+# Test settings for test_netinstall_devices.py: placeholders only. The
+# devices cover both OS families, passwordless sudo on and off, and Wi-Fi on
+# and off; expected/HOSTNAME/ holds the files Imager writes for each.
+defaults:
+  channel: latest
+  disk: sd
+  user:
+    name: pi-forge
+  ssh_authorized_keys:
+    - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA test@pi-forge
+  passwordless_sudo: false
+  wifi:
+    ssid: Test network
+    password: test-passphrase
+    country: de
+  timezone: Europe/Berlin
+  keyboard: de
+
+devices:
+  # Raspberry Pi OS (cloudinit-rpi)
+  "02:00:00:00:00:01":
+    hostname: raspios-sudo-wifi
+    install_token: test-token-raspios-sudo-wifi
+    image: pi-forge-ao
+    passwordless_sudo: true
+  "02:00:00:00:00:02":
+    hostname: raspios-sudo-nowifi
+    install_token: test-token-raspios-sudo-nowifi
+    image: pi-forge-emeet
+    passwordless_sudo: true
+    wifi: null
+    user:
+      name: imager_test
+      password_hash: "$y$j9T$testtesttesttesttestt.$0000000000000000000000000000000000000000000"
+  "02:00:00:00:00:03":
+    hostname: raspios-nosudo-wifi
+    install_token: test-token-raspios-nosudo-wifi
+    image: pi-forge-ao
+    channel: v0.3.1
+    disk: usb
+    # An open network, with characters Imager escapes.
+    wifi:
+      ssid: "Café \"Pi\" \\ net"
+      country: GB
+  "02:00:00:00:00:04":
+    hostname: raspios-nosudo-nowifi
+    install_token: test-token-raspios-nosudo-nowifi
+    image: pi-forge-emeet
+    wifi: null
+    timezone: null
+    keyboard: null
+  # NixOS (cloudinit)
+  "02:00:00:00:00:05":
+    hostname: nixos-sudo-wifi
+    install_token: test-token-nixos-sudo-wifi
+    image: pi-forge-nixos-ao-rpi4
+    channel: nightly
+    passwordless_sudo: true
+    ssh_authorized_keys:
+      - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA first
+      - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB second
+    wifi:
+      ssid: Test network
+      password: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+      country: NL
+  "02:00:00:00:00:06":
+    hostname: nixos-sudo-nowifi
+    install_token: test-token-nixos-sudo-nowifi
+    image: pi-forge-nixos-emeet-rpi4
+    passwordless_sudo: true
+    wifi: null
+  "02:00:00:00:00:07":
+    hostname: nixos-nosudo-wifi
+    install_token: test-token-nixos-nosudo-wifi
+    image: pi-forge-nixos-ao-rpi4
+    user:
+      name: pi-forge
+      password_hash: "$6$testsalt$000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+  "02:00:00:00:00:08":
+    hostname: nixos-nosudo-nowifi
+    install_token: test-token-nixos-nosudo-nowifi
+    image: pi-forge-nixos-emeet-rpi4
+    disk: usb
+    wifi: null

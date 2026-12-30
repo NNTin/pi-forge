@@ -163,6 +163,12 @@ what both need:
   modules read it with `builtins.fromJSON`. The workflow renders the Raspberry
   Pi OS units from it with `os/raspios/render-unit.py` and the templates
   `os/raspios/*.service.in`, which hold what only Raspberry Pi OS sets.
+- **Imager's cloud-init files.** `shared/imager_cloudinit.py` writes the
+  `user-data` and `network-config` that Raspberry Pi Imager writes for a
+  hostname, a user, SSH keys, passwordless sudo, Wi-Fi, time zone and
+  keyboard layout. The Raspberry Pi OS boot test and the network install
+  ([netinstall/README.md](netinstall/README.md#the-device-settings)) both use
+  it.
 - **Image checks.** `os/raspios/verify-image.sh` and
   `os/nixos/verify-image.sh` check a built image as root. Both source
   `shared/image-checks.sh` for the checks every image must pass: under 2 GiB,
@@ -172,8 +178,8 @@ what both need:
   emeet-pixyd's NixOS module sets on the NixOS images. The flake check
   `emeet-udev-rules` fails when the two differ.
 
-Run the unit tests of `shared/` and `os/` with one command; the NixOS tests
-need PyYAML. A second command runs shellcheck on the shell scripts in `os/` and
+Run the unit tests of `shared/`, `os/` and `netinstall/` with one command;
+the tests of `shared/`, the NixOS tests and the chart's need PyYAML. A second command runs shellcheck on the shell scripts in `os/` and
 `shared/` and on the `run:` script of every workflow and action step:
 
 ```sh

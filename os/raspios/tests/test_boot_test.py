@@ -109,8 +109,10 @@ def healthy_guest(sudo):
 class PureFunctionsTest(unittest.TestCase):
     def test_user_data_is_what_imager_writes_with_passwordless_sudo(self):
         self.assertEqual(
-            boot_test.user_data("ssh-ed25519 AAAA test", True),
+            boot_test.seed("ssh-ed25519 AAAA test", True)["user-data"],
             "#cloud-config\n"
+            "manage_resolv_conf: false\n"
+            "\n"
             'hostname: "imager-firstboot"\n'
             "manage_etc_hosts: true\n"
             "packages:\n"
@@ -136,8 +138,8 @@ class PureFunctionsTest(unittest.TestCase):
         )
 
     def test_user_data_without_passwordless_sudo_removes_the_default_rule(self):
-        with_sudo = boot_test.user_data("ssh-ed25519 AAAA test", True).splitlines()
-        without = boot_test.user_data("ssh-ed25519 AAAA test", False).splitlines()
+        with_sudo = boot_test.seed("ssh-ed25519 AAAA test", True)["user-data"].splitlines()
+        without = boot_test.seed("ssh-ed25519 AAAA test", False)["user-data"].splitlines()
         # `sudo: null` instead of the rule, and no sudoers file.
         self.assertEqual(
             without,
@@ -154,7 +156,8 @@ class PureFunctionsTest(unittest.TestCase):
 
     def test_network_config_is_the_one_of_the_nixos_first_boot_test(self):
         fixture = ROOT / "os/nixos/tests/fixtures/network-config"
-        self.assertEqual(boot_test.NETWORK_CONFIG, fixture.read_text(encoding="utf-8"))
+        self.assertEqual(boot_test.seed("ssh-ed25519 AAAA test", True)["network-config"],
+                         fixture.read_text(encoding="utf-8"))
 
     def test_partitions_are_read_from_the_mbr(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -400,8 +403,9 @@ class BootTest(FakeMachineCase):
 
         public_key = (self.work / "login-key.pub").read_text().strip()
         self.assertTrue(public_key.startswith("ssh-ed25519 "))
-        self.assertEqual((self.state / "written-user-data").read_text(), boot_test.user_data(public_key, True))
-        self.assertEqual((self.state / "written-network-config").read_text(), boot_test.NETWORK_CONFIG)
+        seed = boot_test.seed(public_key, True)
+        self.assertEqual((self.state / "written-user-data").read_text(), seed["user-data"])
+        self.assertEqual((self.state / "written-network-config").read_text(), seed["network-config"])
 
     def test_every_ssh_call_is_bounded_and_checks_the_host_key(self):
         self.boot()

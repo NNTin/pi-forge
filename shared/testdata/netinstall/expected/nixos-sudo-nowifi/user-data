@@ -1,0 +1,29 @@
+#cloud-config
+manage_resolv_conf: false
+
+hostname: "nixos-sudo-nowifi"
+manage_etc_hosts: true
+packages:
+- avahi-daemon
+apt:
+  preserve_sources_list: true
+  conf: |
+    Acquire {
+      Check-Date "false";
+    };
+timezone: "Europe/Berlin"
+keyboard:
+  model: pc105
+  layout: "de"
+user:
+  name: "pi-forge"
+  shell: /bin/bash
+  lock_passwd: true
+  ssh_authorized_keys:
+    - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA test@pi-forge"
+  sudo: ALL=(ALL) NOPASSWD:ALL
+ssh_pwauth: false
+runcmd:
+  - [ systemctl, enable, --now, ssh ]
+  - [ sh, -c, "echo 'pi-forge ALL=(ALL) NOPASSWD:ALL' >'/etc/sudoers.d/010_pi-forge-nopasswd'" ]
+  - [ sh, -c, "chmod 0440 '/etc/sudoers.d/010_pi-forge-nopasswd'" ]

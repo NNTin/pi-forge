@@ -18,7 +18,8 @@ interface: ""
 # The TCP port of the HTTP endpoint on the interface's address.
 httpPort: 8067
 
-# The Secret with the device settings (pi-forge#56). Optional: the server
+# The Secret with the device settings (pi-forge#56): its key devices.yaml,
+# as netinstall/devices.example.yaml shows. Optional: the server
 # starts without it, and the Secret may be created later.
 devicesSecret: ""
 

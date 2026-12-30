@@ -51,6 +51,7 @@ import time
 SHARED = Path(__file__).resolve().parent.parent.parent / "shared"
 SERVICES = json.loads((SHARED / "services.json").read_text(encoding="utf-8"))
 sys.path.insert(0, str(SHARED))
+import imager_cloudinit  # noqa: E402
 import pins  # noqa: E402
 
 # What the firmware of a Pi 3 Model B loads from the boot partition of a
@@ -172,67 +173,19 @@ def require_tools():
 
 # ------------------------------------------------------------- the seed
 
-# As Imager writes it when a Wi-Fi network is set (generateCloudInitNetworkConfig
-# in src/customization_generator.cpp of raspberrypi/rpi-imager). The network
-# does not exist; the guest's Ethernet is eth0.
-NETWORK_CONFIG = """\
-network:
-  version: 2
-  ethernets:
-    eth0:
-      dhcp4: true
-      dhcp6: true
-      optional: true
-  wifis:
-    wlan0:
-      dhcp4: true
-      regulatory-domain: "DE"
-      access-points:
-        "Example SSID":
-          password: "example-passphrase-not-real"
-      optional: true
-"""
+def seed(public_key, passwordless_sudo):
+    """The user-data and network-config Imager writes for the test's settings.
 
-
-def user_data(public_key, passwordless_sudo, user=LOGIN_USER, hostname=HOSTNAME):
-    """The user-data of Imager 2.x for a hostname, a user and an SSH key.
-
-    Line for line what generateCloudInitUserData writes (rpi-imager
-    59702384, v2.1.0 and later) for: a hostname, a user name without a
-    password, SSH with public-key authentication and that one key, and
-    "Enable passwordless sudo" ticked or not. Without it, Imager writes
-    `sudo: null` and no sudoers file.
+    shared/imager_cloudinit.py renders them, as for a network install: a
+    hostname, a user without a password, SSH with that one public key, the
+    passwordless sudo choice, and a Wi-Fi network. The network does not
+    exist; the guest's Ethernet is eth0.
     """
-    lines = [
-        "#cloud-config",
-        f'hostname: "{hostname}"',
-        "manage_etc_hosts: true",
-        "packages:",
-        "- avahi-daemon",
-        "apt:",
-        "  preserve_sources_list: true",
-        "  conf: |",
-        "    Acquire {",
-        '      Check-Date "false";',
-        "    };",
-        "user:",
-        f'  name: "{user}"',
-        "  shell: /bin/bash",
-        "  lock_passwd: true",
-        "  ssh_authorized_keys:",
-        f'    - "{public_key}"',
-        "  sudo: ALL=(ALL) NOPASSWD:ALL" if passwordless_sudo else "  sudo: null",
-        "ssh_pwauth: false",
-        "runcmd:",
-        "  - [ systemctl, enable, --now, ssh ]",
-    ]
-    if passwordless_sudo:
-        sudoers = f"/etc/sudoers.d/010_{user}-nopasswd"
-        lines += [
-            f"  - [ sh, -c, \"echo '{user} ALL=(ALL) NOPASSWD:ALL' >'{sudoers}'\" ]",
-            f"  - [ sh, -c, \"chmod 0440 '{sudoers}'\" ]",
-        ]
-    return "\n".join(lines) + "\n"
+    settings = imager_cloudinit.Settings(
+        hostname=HOSTNAME, user=LOGIN_USER, ssh_keys=(public_key,), passwordless_sudo=passwordless_sudo,
+        wifi_ssid="Example SSID", wifi_password="example-passphrase-not-real", wifi_country="DE",
+    )
+    return imager_cloudinit.files(settings, imager_cloudinit.RASPBERRY_PI_OS)
 
 
 # ------------------------------------------------------------ the image
@@ -725,11 +678,7 @@ def prepare(options, work, limits):
     run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "pi-forge boot test", "-f", key],
         what="generating the login key", timeout=limits.tool)
     public_key = key.with_suffix(".pub").read_text(encoding="utf-8").strip()
-    seed = {
-        "user-data": user_data(public_key, options.passwordless_sudo),
-        "network-config": NETWORK_CONFIG,
-    }
-    for name, content in seed.items():
+    for name, content in seed(public_key, options.passwordless_sudo).items():
         (work / name).write_text(content, encoding="utf-8")
         image.write(work / name, name)
     say(f"ok: wrote user-data and network-config as Raspberry Pi Imager does: user {LOGIN_USER}, "
