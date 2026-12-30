@@ -41,17 +41,35 @@ func NewPod(server, mac, serial string, log func(string, ...any)) *Pod {
 			Proxy:              nil,
 		}
 	}
+	onPod := onlyServer(server)
 	return &Pod{
 		Server: server,
 		MAC:    mac,
 		Serial: serial,
-		Client: &http.Client{Transport: transport(), Timeout: 30 * time.Second},
+		Client: &http.Client{Transport: transport(), Timeout: 30 * time.Second, CheckRedirect: onPod},
 		// No overall timeout: a large image takes minutes. WriteImage stops
 		// a download that stalls.
-		Images:   &http.Client{Transport: transport()},
+		Images:   &http.Client{Transport: transport(), CheckRedirect: onPod},
 		Attempts: 5,
 		Pause:    3 * time.Second,
 		Log:      log,
+	}
+}
+
+// maxRedirects is as many redirects as net/http follows by default.
+const maxRedirects = 10
+
+// onlyServer follows a redirect only to the pod itself: the installer
+// fetches nothing from anywhere else, not even when the pod says so.
+func onlyServer(server string) func(*http.Request, []*http.Request) error {
+	return func(request *http.Request, via []*http.Request) error {
+		if request.URL.Scheme != "http" || request.URL.Host != server || request.URL.User != nil {
+			return fmt.Errorf("the pod redirected to %s, which is not on the pod (http://%s)", printable(request.URL.Redacted()), server)
+		}
+		if len(via) >= maxRedirects {
+			return fmt.Errorf("the pod redirected %d times", len(via))
+		}
+		return nil
 	}
 }
 

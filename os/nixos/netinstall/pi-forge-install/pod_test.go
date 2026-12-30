@@ -324,3 +324,78 @@ func TestParseFlags(t *testing.T) {
 		}
 	}
 }
+
+func TestRedirectsStayOnThePod(t *testing.T) {
+	elsewhere := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("the installer fetched %s from another host", r.URL)
+	}))
+	defer elsewhere.Close()
+	pod := newFakePod(t)
+	mux := http.NewServeMux()
+	mux.Handle("/", pod.server.Config.Handler)
+	mux.HandleFunc("GET /images/moved.img.xz", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/images/test.img.xz", http.StatusFound)
+	})
+	mux.HandleFunc("GET /images/away.img.xz", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, elsewhere.URL+"/images/test.img.xz", http.StatusFound)
+	})
+	pod.server.Config.Handler = mux
+	pod.images["test.img.xz"] = []byte("image")
+	client := pod.client(t)
+
+	response, err := client.Images.Get("http://" + pod.address() + "/images/moved.img.xz")
+	if err != nil {
+		t.Fatalf("a redirect on the pod: %v", err)
+	}
+	body, _ := io.ReadAll(response.Body)
+	response.Body.Close()
+	if string(body) != "image" {
+		t.Errorf("body %q", body)
+	}
+
+	for name, get := range map[string]*http.Client{"Images": client.Images, "Client": client.Client} {
+		_, err := get.Get("http://" + pod.address() + "/images/away.img.xz")
+		if err == nil || !strings.Contains(err.Error(), "the pod redirected to "+elsewhere.URL+"/images/test.img.xz, which is not on the pod") {
+			t.Errorf("%s: a redirect to another host: %v", name, err)
+		}
+	}
+	pod.install = func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, elsewhere.URL+"/install", http.StatusFound)
+	}
+	if _, err := client.FetchInstall(context.Background()); err == nil || !strings.Contains(err.Error(), "which is not on the pod") {
+		t.Errorf("FetchInstall followed a redirect to another host: %v", err)
+	}
+}
+
+func TestRunRefusesAnImageRedirectedElsewhere(t *testing.T) {
+	elsewhere := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("the installer fetched %s from another host", r.URL)
+	}))
+	defer elsewhere.Close()
+	image := testImage(64 << 10)
+	pod := newFakePod(t)
+	mux := http.NewServeMux()
+	mux.Handle("/", pod.server.Config.Handler)
+	mux.HandleFunc("GET /images/test.img.xz", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, elsewhere.URL+"/test.img.xz", http.StatusFound)
+	})
+	pod.server.Config.Handler = mux
+	pod.answer(http.StatusOK, installFor(t, image, "sd"))
+	sys := newFakeSys(t)
+	sys.addSD("mmcblk0", 1024)
+	dev := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dev, "mmcblk0"), make([]byte, 128<<10), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	status, reason := runInstall(t, pod, sys, dev)
+	if status != 1 || !strings.Contains(reason, "cannot download the image") || !strings.Contains(reason, "which is not on the pod") {
+		t.Errorf("status %d, reason %q", status, reason)
+	}
+	if failed := pod.reports["/install/failed"]; len(failed) != 1 || failed[0].Reason != reason {
+		t.Errorf("reports %+v", pod.reports)
+	}
+	data, _ := os.ReadFile(filepath.Join(dev, "mmcblk0"))
+	if strings.Trim(string(data), "\x00") != "" {
+		t.Error("the disk was written")
+	}
+}
