@@ -19,12 +19,15 @@ applies from the device's next install only.
 
 Its state is in the install record under the key <mac>.rollout:
 
-    {"token_sha256": "<hex>", "secret_token_sha256": "<hex>", "state": "armed", "errors": []}
+    {"token_sha256": "<hex>", "secret_token_sha256": "<hex>", "state": "armed", "errors": [],
+     "agent": {"result": "accepted", "reason": null, "time": "2026-12-30T10:38:00Z"}}
 
 secret_token_sha256 is the SHA-256 of the device settings' install_token
 when the server first applied the rollout: once the settings have another
 token, they win and the rollout is superseded. errors are those of an
-invalid rollout; they never hold a token.
+invalid rollout; they never hold a token. agent, when present, is the
+device agent's last answer to the command "reboot for install": accepted,
+or refused with the reason it gave.
 """
 import base64
 import binascii
@@ -104,6 +107,36 @@ class RolloutsSecret:
         return parse(secret, self.log)
 
 
+ACCEPTED, REFUSED = "accepted", "refused"
+MAX_REASON = 500
+_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+
+
+@dataclass(frozen=True)
+class AgentAnswer:
+    """The agent's answer to the command of a rollout; reason only when refused."""
+
+    result: str
+    reason: str
+    time: str
+
+    def to_json(self):
+        return {"result": self.result, "reason": self.reason or None, "time": self.time}
+
+    @classmethod
+    def from_json(cls, value):
+        if not isinstance(value, dict) or set(value) != {"result", "reason", "time"}:
+            raise ValueError("agent is not an answer of the agent")
+        if value["result"] not in (ACCEPTED, REFUSED):
+            raise ValueError("agent.result is not accepted or refused")
+        reason = value["reason"]
+        if reason is not None and not (isinstance(reason, str) and len(reason) <= MAX_REASON):
+            raise ValueError("agent.reason is not a text or null")
+        if not isinstance(value["time"], str) or not _TIME.fullmatch(value["time"]):
+            raise ValueError("agent.time is not a time")
+        return cls(value["result"], reason or "", value["time"])
+
+
 @dataclass(frozen=True)
 class RolloutState:
     """A rollout's state in the install record."""
@@ -112,16 +145,21 @@ class RolloutState:
     secret_token_sha256: str
     state: str
     errors: tuple = ()
+    agent: AgentAnswer = None
 
     def to_text(self):
-        return json.dumps({"token_sha256": self.token_sha256, "secret_token_sha256": self.secret_token_sha256,
-                           "state": self.state, "errors": list(self.errors)}, sort_keys=True)
+        value = {"token_sha256": self.token_sha256, "secret_token_sha256": self.secret_token_sha256,
+                 "state": self.state, "errors": list(self.errors)}
+        if self.agent is not None:
+            value["agent"] = self.agent.to_json()
+        return json.dumps(value, sort_keys=True)
 
     @classmethod
     def from_text(cls, text):
         """The state of the ConfigMap's value; ValueError if it is not one."""
         value = json.loads(text)
-        if not isinstance(value, dict) or set(value) != {"token_sha256", "secret_token_sha256", "state", "errors"}:
+        required = {"token_sha256", "secret_token_sha256", "state", "errors"}
+        if not isinstance(value, dict) or not required <= set(value) <= required | {"agent"}:
             raise ValueError("not a rollout state")
         for name in ("token_sha256", "secret_token_sha256"):
             if not isinstance(value[name], str) or not _SHA256.fullmatch(value[name]):
@@ -131,4 +169,5 @@ class RolloutState:
         errors = value["errors"]
         if not isinstance(errors, list) or not all(isinstance(error, str) for error in errors):
             raise ValueError("errors is not a list of texts")
-        return cls(value["token_sha256"], value["secret_token_sha256"], value["state"], tuple(errors))
+        agent = AgentAnswer.from_json(value["agent"]) if "agent" in value else None
+        return cls(value["token_sha256"], value["secret_token_sha256"], value["state"], tuple(errors), agent)

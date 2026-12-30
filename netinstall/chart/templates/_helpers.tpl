@@ -33,3 +33,13 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- define "netinstall.rollouts" -}}
 {{ .Release.Name }}-rollouts
 {{- end }}
+
+{{/* The agents: their keys, pending enrollments and last reports. The server writes it. */}}
+{{- define "netinstall.agents" -}}
+{{ .Release.Name }}-agents
+{{- end }}
+
+{{/* The approvals of the agents' keys: the control page writes it, the server reads it. */}}
+{{- define "netinstall.approvals" -}}
+{{ .Release.Name }}-approvals
+{{- end }}

@@ -219,9 +219,12 @@ The pod:
 The install record, ConfigMap `<release>-installed`, has no `data` in the chart and the annotation
 `helm.sh/resource-policy: keep`: an upgrade never changes what the server recorded, and Helm keeps it on uninstall. The
 [device view](#the-device-view), ConfigMap `<release>-devices-view`, has no `data` in the chart either, but no `keep`:
-the server writes it again from the settings. The server's service account may get and update these two ConfigMaps, and
-get the Secret `<release>-rollouts` that the control page writes ([rollouts](#rollouts)), each by name, and nothing
-else. The chart creates no rollouts Secret: without it there are no rollouts.
+the server writes it again from the settings. The [agents](#the-device-api), ConfigMap `<release>-agents`, and the
+approvals, ConfigMap `<release>-approvals`, have no `data` in the chart and `keep`: the server keeps the enrolled keys in
+the one, the control page its decisions in the other. The server's service account may get and update the record, the
+view and the agents, get the approvals and the Secret `<release>-rollouts` that the control page writes
+([rollouts](#rollouts)), each by name, and nothing else. The chart creates no rollouts Secret: without it there are no
+rollouts.
 
 **NNTin's cluster.** [NNTin/lair.nntin.xyz](https://github.com/NNTin/lair.nntin.xyz) deploys the chart with Flux
 ([lair#31](https://github.com/NNTin/lair.nntin.xyz/issues/31)): the HelmRelease `netinstall` in namespace `pi-forge`
@@ -510,6 +513,7 @@ the host firewall's own rule (NNTin/lair.nntin.xyz#31). There is no Service, Ing
 | `GET /install?mac=…&serial=…` | The device's install, see [the pod's HTTP interface](#the-pods-http-interface) |
 | `GET /images/SHA256/NAME.img.xz?mac=…` | The image of an install, from the cache |
 | `POST /install/done`, `POST /install/failed` | The installer's reports |
+| `GET /agent/challenge`, `POST /agent/enroll`, `POST /agent/report`, `GET /agent/commands`, `POST /agent/commands` | [The device API](#the-device-api) of the agents |
 
 **Channels.** `channel` is a `v*` tag, `nightly`, or `latest`: the newest published `v*` release by `published_at`,
 as the website chooses its release. The pi-forge releases are prereleases, so GitHub's own latest release doesn't apply.
@@ -536,8 +540,59 @@ which the installer tries again, and costs no attempt.
 
 **Logs.** One JSON line per request (`"event": "request"`) with the method, path, client, status and the device key,
 and what the request did: the release and attempt of an install, the bytes of an image, whether "done" was recorded, the
-reason of a failure. The server never logs a token, a password hash, a Wi-Fi network or passphrase, or a key, and
-neither do its errors; the cloud-init files go to the installer only.
+reason of a failure. The server never logs a token, an enrollment proof, a password hash, a Wi-Fi network or
+passphrase, or a key, and neither do its errors; the cloud-init files go to the installer only.
+
+### The device API
+
+The pi-forge agent ([#89](https://github.com/NNTin/pi-forge/issues/89)) on an installed device talks to the server
+under `/agent/`, on the same address and port, for clients of the LAN only, like the rest of the HTTP service. Every
+request but the challenge is signed with the device's ed25519 key:
+
+- `X-Pi-Forge-Key`: the 32 bytes of the public key, in base64. The server knows a key by its fingerprint, the SHA-256
+  of these bytes in hex.
+- `X-Pi-Forge-Challenge`: a challenge from `GET /agent/challenge`, `{"challenge": "…", "expires_in": 60}`. It is valid
+  for 60 s by the server's clock, never the device's (a Pi has no real-time clock, and without internet access no
+  NTP), and for one request: a replayed, unknown or expired challenge gets `401`, and so does a wrong signature.
+- `X-Pi-Forge-Signature`: the 64 bytes of the signature, in base64, over
+
+  ```text
+  pi-forge-agent-v1\n<METHOD>\n<PATH>\n<SHA-256 of the body in hex>\n<CHALLENGE>
+  ```
+
+  With openssl: `openssl pkeyutl -sign -rawin -inkey key.pem -in message | base64 -w0`.
+
+| Request | Body | Answer |
+| --- | --- | --- |
+| `GET /agent/challenge` | none | `200`, a challenge |
+| `POST /agent/enroll` | `{"public_key": "…", "macs": ["dc:a6:32:…"], "hostname": "…", "proof": "…"}`, `proof` optional, at most 4 KiB | `200` `{"status": "approved"}` or `{"status": "pending"}`; `403` `{"status": "rejected"}`; `429` when 20 keys are pending, or too many new keys come at once |
+| `POST /agent/report` | Any of `image` and each of `links` (objects of up to 16 short values), `boot_order`, `uptime` (seconds) and `agent_version`, at most 8 KiB | `204`; `429` for more than one report per 10 s |
+| `GET /agent/commands` | none | `200` `{"commands": [{"id": "…", "command": "reboot-for-install"}]}`, or no commands |
+| `POST /agent/commands` | `{"id": "…", "result": "accepted"}`, or `"refused"` with a `reason`, at most 1 KiB | `204`; `409` when the id is not the command of the device's rollout |
+
+POST bodies are JSON (`Content-Type: application/json`) with a `Content-Length`, unknown fields are refused, and the
+answers are JSON and unsigned. Nothing secret goes either way but the proof, which the server never stores or logs.
+`503` while the server has not read the agents and the approvals, or can't write the agents.
+
+- **Approval.** An unknown, pending or rejected key may only enroll; report and commands need an approved key (`403`).
+  The control page approves and rejects keys in the ConfigMap `<release>-approvals`, `{fingerprint: "approved"}` or
+  `"rejected"`, which the server reads every 5 s. A rejection always wins: the server drops the key from the agents and
+  refuses it from then on. A key is also approved by a valid enrollment proof.
+- **Enrollment proof.** When a device's settings enable the agent (`agent.enabled`), its `GET /install` adds a
+  `write_files` entry to the user-data, which cloud-init writes on the first boot, NixOS images included:
+  `/var/lib/pi-forge-agent/enrollment.json`, mode `0600`, with `{"enrollment_proof": "…", "server": "ADDRESS:PORT"}`.
+  The proof is new for every install, 256 random bits, and the record keeps its SHA-256 only, with the device's entry.
+  An enroll with it approves the key for that device, once: the record forgets the hash then, and a new install hands
+  out a new proof. With the agent off, the user-data is exactly Imager's.
+- **The agents**, ConfigMap `<release>-agents`, which only the server writes: one key per fingerprint,
+  `{"public_key": "…", "macs": […], "hostname": "…", "enrolled": "…", "proof_device": "dc:a6:32:…" or null, "report":
+  {…} or null, "reported": "…" or null}`, with the server's times. A key's device is that of its proof, or else the one
+  device of the device settings among its MACs.
+- **Commands.** The only command is "reboot for install", for an approved key whose device has an `armed`
+  [rollout](#rollouts); its id is the SHA-256 of the rollout's token. The agent's answer goes into the rollout's state
+  in the record, `"agent": {"result": "accepted", "reason": null, "time": "…"}`, and a refusal with its reason.
+- **Logs.** One line per request, with the key's fingerprint and status, the MACs and host name of an enrollment,
+  whether it carried a valid proof, and the device and result of a command; never the proof.
 
 ## The installer
 
@@ -626,13 +681,17 @@ Both reports are JSON (`Content-Type: application/json`) and are tried again lik
 
 - The server's unit tests (`server/test_*.py`, run by `shared/run-tests.py`): the token logic and its record, what
   the record says was installed and the records of older servers, a pod restart, the failure limit, the Secret's
-  changes, the device view and that it holds no secret, channel resolution and release commits and the cache against a
-  fake GitHub, the Kubernetes client against a fake API, the dnsmasq configuration, and the HTTP service end to end,
-  with a check that no secret value reaches the log. The chart's (`chart/test_chart.py`) render it with `helm template`.
+  changes, the device view and that it holds no secret, rollouts (the merge, unknown MACs, superseded, the states),
+  the device API (signatures, challenges and replays, approvals, the pending cap, the proof once, commands), channel
+  resolution and release commits and the cache against a fake GitHub, the Kubernetes client against a fake API, the
+  dnsmasq configuration, and the HTTP service end to end, with a check that no secret value reaches the log. The chart's (`chart/test_chart.py`) render it with `helm template`.
 - `netinstall.yml`'s container test starts the image on the runner as the chart starts it, against
   `fake_services.py` over TLS: the ports, the installer over TFTP, `GET /install`, the image against `SHA256SUMS`, a
   refused and an accepted "done", the record with the installed release, the device view, and a restart that answers
-  the installed device no more.
+  the installed device no more; a rollout from armed to done; and the device API with openssl's ed25519: the proof in
+  the user-data, enrollment with it and its reuse, a replayed challenge, a report in the agents, the command of a
+  rollout and its acknowledgement, and a rejection. No secret and no proof is in the log, the record, the view or the
+  agents.
 - `pi-forge-install`'s unit tests run in its Nix build: the settings' checks, the pod client against a fake pod, the disk
   scan on a fake `/sys/block`, the refusals, the write and read-back check, the stall watchdog and `run`'s failure
   reports.

@@ -5,11 +5,17 @@
     GET  /images/SHA256/NAME?mac=...   a release image, from the cache
     POST /install/done                 the install is on the disk
     POST /install/failed               the install failed, and why
+    GET, POST /agent/...               the device API of the agents (agents)
 
-netinstall/README.md describes them as the installer uses them. It listens
-on the LAN interface's address only, and answers clients of that LAN only.
-Each request is one JSON line in the log, with the device's key (its MAC);
-no line holds a token, a password hash, a Wi-Fi passphrase or a key.
+netinstall/README.md describes them as the installer and the agents use
+them. It listens on the LAN interface's address only, and answers clients of
+that LAN only. Each request is one JSON line in the log, with the device's
+key (its MAC) or the agent's key fingerprint; no line holds a token, an
+enrollment proof, a password hash, a Wi-Fi passphrase or a key.
+
+When a device's settings enable the agent, its install adds the agent's
+configuration to user-data: this server's address and port, and a new
+one-time enrollment proof, whose SHA-256 the record keeps with the attempt.
 """
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,8 +24,10 @@ import json
 import re
 from urllib.parse import parse_qs, urlsplit
 
+import agents
 from image_cache import CacheError
-from install_state import Refused, Unavailable
+from install_state import Refused, Unavailable, token_sha256
+from netinstall_devices import AgentEnrollment
 from releases import ReleaseError
 
 MAC = re.compile(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}")
@@ -33,10 +41,13 @@ REPORT_FIELDS = {"/install/done": {"mac", "serial", "token"}, "/install/failed":
 
 
 class App:
-    """What the HTTP service serves: the installs, the releases and the cache."""
+    """What the HTTP service serves: the installs, the releases, the cache
+    and the device API; server is this service's address:port, as the
+    agents reach it."""
 
-    def __init__(self, installs, releases, cache, network, healthy, log):
+    def __init__(self, installs, releases, cache, device_api, server, network, healthy, log):
         self.installs, self.releases, self.cache = installs, releases, cache
+        self.device_api, self.server = device_api, server
         self.network, self.healthy, self.log = network, healthy, log
 
     def on_lan(self, client):
@@ -62,7 +73,9 @@ class App:
             self.cache.prepare(image)
         except CacheError as error:
             raise Refused(error.status, error.text) from None
-        attempt = self.installs.start(mac, device, image)
+        proof = agents.new_proof() if device.agent_enabled else None
+        attempt = self.installs.start(mac, device, image, proof_sha256=token_sha256(proof) if proof else "")
+        enrollment = AgentEnrollment(server=self.server, proof=proof) if proof else None
         install = {
             "token": device.install_token,
             "image": {
@@ -71,9 +84,9 @@ class App:
                 "extract_size": image.extract_size,
             },
             "disk": device.disk,
-            "cloud_init": device.cloud_init(),
+            "cloud_init": device.cloud_init(enrollment),
         }
-        return install, {"image": image.name, "release": image.tag, "attempt": attempt}
+        return install, {"image": image.name, "release": image.tag, "attempt": attempt, "agent": proof is not None}
 
 
 class Server(ThreadingHTTPServer):
@@ -110,7 +123,9 @@ class Handler(BaseHTTPRequestHandler):
             if not app.on_lan(self.client_address[0]):
                 raise Refused(HTTPStatus.FORBIDDEN, "the server answers its LAN only")
             image = IMAGE_PATH.fullmatch(url.path)
-            if method == "GET" and url.path == "/install":
+            if url.path.startswith(agents.PREFIX):
+                self.agent_request(app, method, url)
+            elif method == "GET" and url.path == "/install":
                 self.get_install(app, url.query)
             elif method == "GET" and image:
                 self.get_image(app, image.group(1), image.group(2), url.query)
@@ -197,6 +212,32 @@ class Handler(BaseHTTPRequestHandler):
                 # It failed before it had settings: nothing to check.
                 self.fields["settings"] = False
         self.reply(HTTPStatus.NO_CONTENT, b"")
+
+    def agent_request(self, app, method, url):
+        if url.query:
+            raise Refused(HTTPStatus.BAD_REQUEST, "the device API takes no query")
+        body = self.read_body(agents.MAX_BODY.get(url.path[len(agents.PREFIX):], 0), method == "POST")
+        request = agents.Request(method=method, path=url.path, headers=self.headers, body=body, fields=self.fields)
+        status, value = app.device_api.handle(request)
+        if value is None:
+            self.reply(status, b"")
+        else:
+            self.reply(status, json.dumps(value).encode(), "application/json")
+
+    def read_body(self, limit, json_body):
+        """The request's body, of at most limit bytes; JSON for a POST."""
+        length = self.headers.get("Content-Length", "")
+        if not json_body:
+            if length not in ("", "0"):
+                raise Refused(HTTPStatus.BAD_REQUEST, "the request has no body")
+            return b""
+        if self.headers.get_content_type() != "application/json":
+            raise Refused(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "the body must be application/json")
+        if not length.isdigit():
+            raise Refused(HTTPStatus.LENGTH_REQUIRED, "the request needs a Content-Length")
+        if int(length) > limit:
+            raise Refused(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, f"the body is larger than {limit} bytes")
+        return self.rfile.read(int(length))
 
     def read_report(self, allowed):
         if self.headers.get_content_type() != "application/json":

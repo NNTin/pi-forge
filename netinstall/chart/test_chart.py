@@ -63,6 +63,8 @@ class ChartTest(unittest.TestCase):
         self.assertEqual(
             sorted(self.objects),
             [
+                ("ConfigMap", "netinstall-agents"),
+                ("ConfigMap", "netinstall-approvals"),
                 ("ConfigMap", "netinstall-devices-view"),
                 ("ConfigMap", "netinstall-installed"),
                 ("Deployment", "netinstall"),
@@ -133,12 +135,24 @@ class ChartTest(unittest.TestCase):
         self.assertNotIn("annotations", view["metadata"])
         self.assertEqual(self.env()["PI_FORGE_DEVICES_VIEW"], "netinstall-devices-view")
 
-    def test_the_server_may_change_its_record_and_view_and_read_the_rollouts_only(self):
+    def test_the_agents_and_approvals_have_no_data_and_are_kept(self):
+        for name in ("netinstall-agents", "netinstall-approvals"):
+            with self.subTest(name=name):
+                configmap = self.objects["ConfigMap", name]
+                self.assertNotIn("data", configmap)
+                self.assertNotIn("binaryData", configmap)
+                self.assertEqual(configmap["metadata"]["annotations"]["helm.sh/resource-policy"], "keep")
+        env = self.env()
+        self.assertEqual((env["PI_FORGE_AGENTS"], env["PI_FORGE_APPROVALS"]), ("netinstall-agents", "netinstall-approvals"))
+
+    def test_the_server_may_change_its_own_objects_and_read_the_pages_only(self):
         role = self.objects["Role", "netinstall-server"]
         self.assertEqual(
             role["rules"],
             [{"apiGroups": [""], "resources": ["configmaps"],
-              "resourceNames": ["netinstall-installed", "netinstall-devices-view"], "verbs": ["get", "update"]},
+              "resourceNames": ["netinstall-installed", "netinstall-devices-view", "netinstall-agents"],
+              "verbs": ["get", "update"]},
+             {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": ["netinstall-approvals"], "verbs": ["get"]},
              {"apiGroups": [""], "resources": ["secrets"], "resourceNames": ["netinstall-rollouts"], "verbs": ["get"]}],
         )
         self.assertEqual(self.env()["PI_FORGE_ROLLOUTS"], "netinstall-rollouts")

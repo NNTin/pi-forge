@@ -10,13 +10,14 @@ FROM alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada1
 
 # dnsmasq 2.91 is the version whose capabilities were measured
 # (NNTin/lair.nntin.xyz#31). The chart's fsGroup is the group of its user.
-RUN apk add --no-cache 'dnsmasq~2.91' python3 py3-yaml \
+# py3-cryptography checks the agents' ed25519 signatures.
+RUN apk add --no-cache 'dnsmasq~2.91' python3 py3-yaml py3-cryptography \
     && dnsmasq --version | head -n 1 \
+    && python3 -c 'from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey' \
     && test "$(id -u dnsmasq):$(id -g dnsmasq)" = 100:101
 
-COPY --chmod=0644 devices_view.py dnsmasq_config.py http_service.py image_cache.py install_state.py kube_api.py releases.py \
-    rollouts.py \
-    /usr/lib/pi-forge-netinstall/
+COPY --chmod=0644 agents.py devices_view.py dnsmasq_config.py http_service.py image_cache.py install_state.py \
+    kube_api.py releases.py rollouts.py /usr/lib/pi-forge-netinstall/
 COPY --from=shared --chmod=0644 netinstall_devices.py imager_cloudinit.py /usr/lib/pi-forge-netinstall/
 COPY --chmod=0755 pi_forge_netinstall.py /usr/lib/pi-forge-netinstall/
 # The root file system is read-only at run time: compile now. Python finds

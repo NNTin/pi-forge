@@ -14,6 +14,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "shared"))
 
+from agents import AgentRecord, Approvals, DeviceApi  # noqa: E402
 from devices_view import DevicesView  # noqa: E402
 import dnsmasq_config  # noqa: E402
 import fake_services  # noqa: E402
@@ -26,7 +27,8 @@ from rollouts import RolloutsSecret  # noqa: E402
 NETWORK = ipaddress.IPv4Interface("192.168.1.23/24")
 EXAMPLE = (ROOT / "netinstall" / "devices.example.yaml").read_text(encoding="utf-8")
 ENV = {"PI_FORGE_INTERFACE": "enp89s0", "PI_FORGE_INSTALL_RECORD": "netinstall-installed",
-       "PI_FORGE_DEVICES_VIEW": "netinstall-devices-view", "PI_FORGE_ROLLOUTS": "netinstall-rollouts"}
+       "PI_FORGE_DEVICES_VIEW": "netinstall-devices-view", "PI_FORGE_ROLLOUTS": "netinstall-rollouts",
+       "PI_FORGE_AGENTS": "netinstall-agents", "PI_FORGE_APPROVALS": "netinstall-approvals"}
 ROLLOUTS = "netinstall-rollouts"
 VIEW = "netinstall-devices-view"
 
@@ -54,6 +56,7 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(got.install_record, "netinstall-installed")
         self.assertEqual(got.devices_view, "netinstall-devices-view")
         self.assertEqual(got.rollouts, "netinstall-rollouts")
+        self.assertEqual((got.agents, got.approvals), ("netinstall-agents", "netinstall-approvals"))
         self.assertEqual(got.cache_size, 10 << 30)
         self.assertEqual(got.tftp_root, Path("/srv/tftp"))
         self.assertEqual((got.github_api, got.repository), ("https://api.github.com", "NNTin/pi-forge"))
@@ -68,6 +71,8 @@ class SettingsTest(unittest.TestCase):
             {**ENV, "PI_FORGE_DEVICES_VIEW": ""},
             {**ENV, "PI_FORGE_DEVICES_VIEW": "Not_A_Name"},
             {**ENV, "PI_FORGE_ROLLOUTS": ""},
+            {**ENV, "PI_FORGE_AGENTS": ""},
+            {**ENV, "PI_FORGE_APPROVALS": "Not_A_Name"},
             {**ENV, "PI_FORGE_SUBNET": "192.168.1.5/24"},
             {**ENV, "PI_FORGE_SUBNET": "lan"},
             {**ENV, "PI_FORGE_HTTP_PORT": "http"},
@@ -270,10 +275,14 @@ class WatchTest(unittest.TestCase):
         settings = server.DeviceSettings(directory)
         # The first round cannot read the record: nobody gets an answer.
         rollouts = RolloutsSecret(kube, ROLLOUTS, server.log)
-        _, lines = quiet(server.watch, settings, rollouts, installs, view, cache, stopping)
-        self.assertEqual([line["event"] for line in lines], ["record-unavailable", "settings", "rollouts", "devices-view"])
+        fakes.add_configmap("netinstall-agents")
+        device_api = DeviceApi(AgentRecord(kube, "netinstall-agents", server.log),
+                               Approvals(kube, "netinstall-approvals", server.log), installs, server.log)
+        _, lines = quiet(server.watch, settings, rollouts, installs, view, device_api, cache, stopping)
+        self.assertEqual([line["event"] for line in lines],
+                         ["record-unavailable", "settings", "rollouts", "devices-view", "approvals"])
         self.assertEqual(hosts.path.read_text(), "")
-        _, lines = quiet(server.watch, settings, rollouts, installs, view, cache, stopping)
+        _, lines = quiet(server.watch, settings, rollouts, installs, view, device_api, cache, stopping)
         self.assertEqual([line["event"] for line in lines], ["answering", "record"])
         self.assertEqual(lines[0]["devices"], ["dc:a6:32:00:00:01", "dc:a6:32:00:00:02"])
         self.assertEqual(sorted(fakes.configmaps[VIEW]["data"]), ["dc-a6-32-00-00-01", "dc-a6-32-00-00-02", "settings"])
@@ -312,13 +321,16 @@ class WatchRecordTest(unittest.TestCase):
         self.fakes.add_configmap(VIEW)
         self.view = DevicesView(kube, VIEW, server.log)
         self.rollouts = RolloutsSecret(kube, ROLLOUTS, server.log)
+        self.fakes.add_configmap("netinstall-agents")
+        self.device_api = DeviceApi(AgentRecord(kube, "netinstall-agents", server.log),
+                                    Approvals(kube, "netinstall-approvals", server.log), self.installs, server.log)
         self.settings = server.DeviceSettings(directory)
         self.directory = directory
         self.now = 0
 
     def watch(self, between):
-        return quiet(server.watch, self.settings, self.rollouts, self.installs, self.view, self.cache,
-                     Rounds(between), 5, 30, lambda: self.now)[1]
+        return quiet(server.watch, self.settings, self.rollouts, self.installs, self.view, self.device_api,
+                     self.cache, Rounds(between), 5, 30, lambda: self.now)[1]
 
     def view_data(self):
         return {key: json.loads(value) for key, value in self.fakes.configmaps[VIEW].get("data", {}).items()}
@@ -373,6 +385,21 @@ class WatchRecordTest(unittest.TestCase):
         self.assertEqual([line["event"] for line in lines if line["event"].startswith("rollout")],
                          ["rollouts", "rollouts", "rollout", "rollouts-unavailable"])
         self.assertNotIn("rollout-token-SECRET", json.dumps(lines))
+
+    def test_approvals_are_read_without_a_restart(self):
+        approvals = []
+
+        def between(round):
+            approvals.append(self.device_api.approvals)
+            if round == 1:
+                self.fakes.add_configmap("netinstall-approvals")
+                self.fakes.configmaps["netinstall-approvals"]["data"] = {"a" * 64: "approved", "b" * 64: "rejected"}
+            return round == 2
+
+        lines = self.watch(between)
+        self.assertEqual(approvals, [{}, {"a" * 64: "approved", "b" * 64: "rejected"}])
+        self.assertTrue(self.device_api.agents.loaded)
+        self.assertEqual([line for line in lines if line["event"] == "approvals"][-1]["rejected"], 1)
 
     def test_a_view_that_cannot_be_written_is_tried_again(self):
         self.fakes.configmaps[VIEW]["data"] = {}

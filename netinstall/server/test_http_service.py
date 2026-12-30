@@ -1,4 +1,5 @@
 """http_service: the installer's side of the pod, end to end against the fakes."""
+import base64
 from contextlib import redirect_stderr
 import hashlib
 import io
@@ -14,11 +15,17 @@ import unittest
 import urllib.error
 import urllib.request
 
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+import yaml
+
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "shared"))
 
 import dnsmasq_config  # noqa: E402
 import fake_services  # noqa: E402
+import agents  # noqa: E402
+from agents import AgentRecord, Approvals, DeviceApi  # noqa: E402
 from http_service import App, Server  # noqa: E402
 from image_cache import ImageCache  # noqa: E402
 from install_state import InstallRecord, Installs, token_sha256  # noqa: E402
@@ -31,6 +38,8 @@ EXAMPLE = (ROOT / "netinstall" / "devices.example.yaml").read_text(encoding="utf
 ONE, TWO = "dc:a6:32:00:00:01", "dc:a6:32:00:00:02"
 TOKEN_ONE = "placeholder-token-000000000001"
 RECORD = "netinstall-installed"
+AGENTS, APPROVALS = "netinstall-agents", "netinstall-approvals"
+SERVER = "192.168.1.23:8067"
 # Device 1 installs pi-forge-nixos-ao-rpi4 from latest, device 2
 # pi-forge-emeet from nightly (netinstall/devices.example.yaml).
 NIXOS, EMEET = "pi-forge-nixos-ao-rpi4.img.xz", "pi-forge-emeet.img.xz"
@@ -41,7 +50,9 @@ SECRETS = (TOKEN_ONE, "placeholder-token-000000000002", "example-passphrase", "E
            "AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", ROLLOUT_TOKEN)
 
 
-class HttpServiceTest(unittest.TestCase):
+class HttpServiceFixture(unittest.TestCase):
+    """The HTTP service against the fakes; no tests of its own."""
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -72,8 +83,13 @@ class HttpServiceTest(unittest.TestCase):
         self.cache = ImageCache(self.temp / "images", 10 << 20, github.open, self.log)
         self.cache.wipe()
         self.healthy = True
-        self.app = App(self.installs, Releases(github), self.cache, ipaddress.IPv4Network("127.0.0.0/8"),
-                       lambda: self.healthy, self.log)
+        self.fakes.add_configmap(AGENTS)
+        self.device_api = DeviceApi(AgentRecord(kube, AGENTS, self.log), Approvals(kube, APPROVALS, self.log),
+                                    self.installs, self.log)
+        self.device_api.load()
+        self.device_api.set_approvals(self.device_api.approvals_reader.read())
+        self.app = App(self.installs, Releases(github), self.cache, self.device_api, SERVER,
+                       ipaddress.IPv4Network("127.0.0.0/8"), lambda: self.healthy, self.log)
         self.httpd = Server(("127.0.0.1", 0), self.app)
         self.addCleanup(self.httpd.server_close)
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
@@ -115,6 +131,9 @@ class HttpServiceTest(unittest.TestCase):
         status, body, headers = self.call(f"/install?mac={mac}&serial=10000000ad0e968c")
         return status, json.loads(body) if status == 200 else body.decode()
 
+
+
+class HttpServiceTest(HttpServiceFixture):
     def test_health_follows_dnsmasq(self):
         self.assertEqual(self.call("/healthz")[:2], (200, b"ok\n"))
         self.healthy = False
@@ -308,6 +327,130 @@ class HttpServiceTest(unittest.TestCase):
                 self.assertEqual([line["event"] for line in lines], ["http-error", "http"])
                 self.assertEqual(lines[1]["status"], int(status))
         self.assertEqual(self.call("/healthz")[0], 200)
+
+
+
+class DeviceApiOverHttpTest(HttpServiceFixture):
+    """The device API through the HTTP service, and the enrollment proof of an install."""
+
+    def setUp(self):
+        super().setUp()
+        self.installs.set_devices(netinstall_devices.load(AGENT_ON))
+        self.key = Ed25519PrivateKey.generate()
+        self.public_key = base64.b64encode(self.key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)).decode()
+        self.proofs = []
+
+    def tearDown(self):
+        super().tearDown()
+        text = "\n".join(self.lines)
+        for proof in self.proofs:
+            self.assertNotIn(proof, text)
+
+    def signed(self, method, name, body=None, content_type="application/json", challenge=None):
+        """(status, body) of a signed request of the device API."""
+        data = b"" if body is None else (body if isinstance(body, bytes) else json.dumps(body).encode())
+        if challenge is None:
+            challenge = json.loads(self.call("/agent/challenge")[1])["challenge"]
+        path = "/agent/" + name
+        signature = self.key.sign(agents.signed_message(method, path, data, challenge))
+        request = urllib.request.Request(self.base + path, data=data if method == "POST" else None, method=method)
+        request.add_header("X-Pi-Forge-Key", self.public_key)
+        request.add_header("X-Pi-Forge-Challenge", challenge)
+        request.add_header("X-Pi-Forge-Signature", base64.b64encode(signature).decode())
+        if method == "POST":
+            request.add_header("Content-Type", content_type)
+        try:
+            with urllib.request.urlopen(request, timeout=10) as response:
+                return response.status, response.read()
+        except urllib.error.HTTPError as error:
+            return error.code, error.read()
+
+    def enrollment(self, proof=None, macs=(TWO,)):
+        body = {"public_key": self.public_key, "macs": list(macs), "hostname": "pi-forge-example-2"}
+        if proof:
+            body["proof"] = proof
+        return body
+
+    def proof_of_install(self, mac=TWO):
+        status, install = self.install(mac)
+        self.assertEqual(status, 200)
+        (entry,) = yaml.safe_load(install["cloud_init"]["user-data"])["write_files"]
+        configuration = json.loads(entry["content"])
+        self.assertEqual(configuration["server"], SERVER)
+        self.proofs.append(configuration["enrollment_proof"])
+        return configuration["enrollment_proof"]
+
+    def test_the_install_hands_out_a_new_proof_and_records_its_hash(self):
+        first = self.proof_of_install()
+        record = json.loads(self.fakes.configmaps[RECORD]["data"]["dc-a6-32-00-00-02"])
+        self.assertEqual(record["proof_sha256"], token_sha256(first))
+        self.assertTrue(self.requests()[-1]["agent"])
+        # Each attempt has its own.
+        second = self.proof_of_install()
+        self.assertNotEqual(first, second)
+        self.assertNotIn(first, json.dumps(self.fakes.configmaps))
+        self.assertNotIn(second, json.dumps(self.fakes.configmaps))
+
+    def test_with_the_agent_off_there_is_no_proof(self):
+        self.installs.set_devices(netinstall_devices.load(EXAMPLE))
+        status, install = self.install(TWO)
+        self.assertEqual(install["cloud_init"], netinstall_devices.load(EXAMPLE)[TWO].cloud_init())
+        self.assertNotIn("proof_sha256", self.fakes.configmaps[RECORD]["data"]["dc-a6-32-00-00-02"])
+        self.assertFalse(self.requests()[-1]["agent"])
+
+    def test_enroll_with_the_proof_then_report(self):
+        proof = self.proof_of_install()
+        self.assertEqual(self.signed("POST", "enroll", self.enrollment(proof)), (200, b'{"status": "approved"}'))
+        line = self.requests()[-1]
+        self.assertEqual((line["path"], line["status"], line["key"], line["key_status"]),
+                         ("/agent/enroll", 200, agents.fingerprint(base64.b64decode(self.public_key)), "approved"))
+        self.assertTrue(line["proof_valid"])
+        self.assertEqual(self.signed("POST", "report", {"uptime": 3, "agent_version": "0.1.0"})[0], 204)
+        stored = json.loads(self.fakes.configmaps[AGENTS]["data"][line["key"]])
+        self.assertEqual((stored["proof_device"], stored["report"]), (TWO, {"uptime": 3, "agent_version": "0.1.0"}))
+        # The proof is used up.
+        self.key = Ed25519PrivateKey.generate()
+        self.public_key = base64.b64encode(self.key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)).decode()
+        self.assertEqual(self.signed("POST", "enroll", self.enrollment(proof)), (200, b'{"status": "pending"}'))
+        self.assertFalse(self.requests()[-1]["proof_valid"])
+
+    def test_a_replayed_challenge(self):
+        challenge = json.loads(self.call("/agent/challenge")[1])["challenge"]
+        self.assertEqual(self.signed("POST", "enroll", self.enrollment(), challenge=challenge)[0], 200)
+        self.assertEqual(self.signed("POST", "enroll", self.enrollment(), challenge=challenge)[0], 401)
+
+    def test_bodies_are_small(self):
+        status, _ = self.signed("POST", "enroll", b"{" + b" " * agents.MAX_BODY["enroll"] + b"}")
+        self.assertEqual(status, 413)
+        status, _ = self.signed("POST", "enroll", self.enrollment(), content_type="text/plain")
+        self.assertEqual(status, 415)
+
+    def test_the_device_api_takes_no_query_and_answers_the_lan_only(self):
+        self.assertEqual(self.call("/agent/challenge?x=1")[0], 400)
+        self.app.network = ipaddress.IPv4Network("192.168.1.0/24")
+        self.assertEqual(self.call("/agent/challenge")[0], 403)
+
+    def test_commands_over_http(self):
+        self.signed("POST", "enroll", self.enrollment(macs=(ONE,)))
+        self.fakes.configmaps[APPROVALS] = {"metadata": {"name": APPROVALS},
+                                            "data": {agents.fingerprint(base64.b64decode(self.public_key)): "approved"}}
+        self.device_api.set_approvals(self.device_api.approvals_reader.read())
+        self.assertEqual(json.loads(self.signed("GET", "commands")[1]), {"commands": []})
+        # Device 1 installed, then a rollout arms it.
+        self.install()
+        self.call("/install/done", {"mac": ONE, "token": TOKEN_ONE})
+        self.fakes.set_secret("netinstall-rollouts", {"dc-a6-32-00-00-01": json.dumps(
+            {"image": "pi-forge-emeet", "channel": "nightly", "install_token": ROLLOUT_TOKEN}).encode()})
+        self.installs.set_rollouts(self.rollouts.read())
+        (command,) = json.loads(self.signed("GET", "commands")[1])["commands"]
+        self.assertEqual(command["command"], "reboot-for-install")
+        self.assertEqual(self.signed("POST", "commands", {"id": command["id"], "result": "accepted"})[0], 204)
+        state = json.loads(self.fakes.configmaps[RECORD]["data"]["dc-a6-32-00-00-01.rollout"])
+        self.assertEqual(state["agent"]["result"], "accepted")
+
+
+# The example's devices with the agent on.
+AGENT_ON = EXAMPLE.replace("  agent:\n    enabled: false", "  agent:\n    enabled: true")
 
 
 if __name__ == "__main__":
