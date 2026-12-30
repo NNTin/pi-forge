@@ -442,4 +442,13 @@ the same publish job, and `deploy` moved the same way. If the nightly or an earl
 commit, the run builds and tests it, publishes nothing and leaves `deploy` as it is, so dispatching twice, or a
 dispatch followed by the schedule, does no harm. Runs of the default branch run one at a time, whatever started them:
 a new run waits until the running one has finished and never cancels it; a run that is still waiting is replaced by a
-newer one, which builds the same or a later commit. A tag push and the default branch never publish at the same time.
+newer one, which builds the same or a later commit.
+
+**Tags and the default branch.** Runs of different refs publish different versions, so a tag push and the default
+branch may push their image and chart at the same time; neither ever waits for, replaces or cancels the other's push.
+Only the move of `deploy` is shared: the last version published wins, whatever its ref. The moves of all refs run one
+at a time in the job `deploy` and are never cancelled, so each ends with `deploy` on its version. If two publishes
+finish while a move runs, GitHub replaces the first one's waiting move with the second's. That move would have been
+overwritten by the second anyway, so `deploy` still ends on the last version published. The first run then shows its
+`deploy` job as cancelled, but its version is published. A tag published after the nightly therefore becomes `deploy`
+until the next commit of the default branch is published, and the reverse holds too.

@@ -1,10 +1,13 @@
 """.github/workflows/netinstall.yml: which runs publish the server and chart.
 
-The selection and the skip of a published version only matter on tag pushes,
-the schedule and dispatches, so these tests run those steps, read from the
-workflow, as the jobs would: the skip against a fake helm that knows which
-chart versions are published.
+The selection, the skip of a published version and the move of `deploy` only
+matter on tag pushes, the schedule and dispatches, so these tests run those
+steps, read from the workflow, as the jobs would: the skip against a fake helm
+that knows which chart versions are published, the move against a fake curl
+that answers as GitHub Container Registry.
 """
+import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -17,6 +20,7 @@ from workflow_steps import ROOT, job_block, step_script, steps
 WORKFLOW = ROOT / ".github/workflows/netinstall.yml"
 SELECT_STEP = "Select what this run publishes"
 SKIP_STEP = "Skip a version that is already published"
+MOVE_STEP = "Move the tag deploy to this chart"
 COMMIT = "a2b3e69c00d2" + "f" * 28
 NIGHTLY = "0.0.0-nightly.ga2b3e69c00d2"
 TEST = {"version": "0.0.0-test", "publish": "false"}
@@ -34,6 +38,54 @@ grep -qxF -- "$5" "$FAKE_HELM/published" || { echo "Error: $3:$5: not found" >&2
 echo "name: pi-forge-netinstall"
 echo "version: $5"
 """
+
+
+# Stands in for curl against GitHub Container Registry: a token for the
+# chart's repository, and its manifests in $FAKE_REGISTRY/manifests/<tag>,
+# read with GET or HEAD and written with PUT. Like curl -f, it fails with 22
+# on a missing manifest.
+FAKE_CURL = r'''#!/usr/bin/env python3
+import hashlib, json, os, sys
+from pathlib import Path
+
+root = Path(os.environ["FAKE_REGISTRY"])
+args = sys.argv[1:]
+with open(root / "calls", "a") as calls:
+    calls.write(" ".join(args) + "\n")
+url = next(a for a in args if a.startswith("https://"))
+method = args[args.index("-X") + 1] if "-X" in args else "HEAD" if "-I" in args else "GET"
+headers = [args[i + 1] for i, a in enumerate(args) if a == "-H"]
+
+def fail(message):
+    print(f"curl: (22) {message}", file=sys.stderr)
+    sys.exit(22)
+
+prefix = "https://ghcr.io/"
+if url == prefix + "token?service=ghcr.io&scope=repository:nntin/charts/pi-forge-netinstall:pull,push":
+    assert "-u" in args
+    print(json.dumps({"token": "fake-registry-token"}))
+    sys.exit(0)
+manifests = prefix + "v2/nntin/charts/pi-forge-netinstall/manifests/"
+if not url.startswith(manifests) or "Authorization: Bearer fake-registry-token" not in headers:
+    fail(f"The requested URL returned error: 401 {url}")
+tag = url[len(manifests):]
+path = root / "manifests" / tag
+if method == "PUT":
+    data = args[args.index("--data-binary") + 1]
+    path.write_bytes(Path(data[1:]).read_bytes())
+    sys.exit(0)
+if not path.exists():
+    fail("The requested URL returned error: 404")
+body = path.read_bytes()
+if method == "HEAD":
+    digest = "sha256:" + hashlib.sha256(body).hexdigest()
+    sys.stdout.write(f"HTTP/2 200\r\ncontent-type: application/vnd.oci.image.manifest.v1+json\r\n"
+                     f"docker-content-digest: {digest}\r\n\r\n")
+elif "-o" in args:
+    Path(args[args.index("-o") + 1]).write_bytes(body)
+else:
+    sys.stdout.buffer.write(body)
+'''
 
 
 class StepTest(unittest.TestCase):
@@ -159,6 +211,87 @@ class SkipTest(StepTest):
         self.assertEqual(self.skip("0.9.0")[0], "true")
 
 
+class MoveTest(StepTest):
+    """The deploy job: `deploy` ends on the last version published."""
+
+    def setUp(self):
+        super().setUp()
+        self.registry = self.root / "registry"
+        (self.registry / "bin").mkdir(parents=True)
+        (self.registry / "manifests").mkdir()
+        (self.registry / "bin/curl").write_text(FAKE_CURL)
+        (self.registry / "bin/curl").chmod(0o755)
+        (self.registry / "calls").write_text("")
+        self.runner_temp = self.root / "runner-temp"
+        self.runner_temp.mkdir()
+        self.env.update(
+            PATH=f"{self.registry / 'bin'}{os.pathsep}{os.environ['PATH']}",
+            FAKE_REGISTRY=str(self.registry),
+            RUNNER_TEMP=str(self.runner_temp),
+            CHART_REPOSITORY="ghcr.io/nntin/charts",
+            CHART="pi-forge-netinstall",
+            GH_TOKEN="x",
+            ACTOR="nntin-bot",
+        )
+
+    def publish(self, version):
+        """The publish job's push of the chart: a manifest of its own."""
+        manifest = json.dumps({"schemaVersion": 2, "annotations": {"version": version}})
+        (self.registry / "manifests" / version).write_text(manifest)
+
+    def deploy(self):
+        """The manifest `deploy` points to, by the version it was pushed as."""
+        path = self.registry / "manifests/deploy"
+        return json.loads(path.read_text())["annotations"]["version"] if path.exists() else None
+
+    def move(self, version, status=0):
+        script = step_script(WORKFLOW, MOVE_STEP)
+        self.assertNotIn("${{", script, "an expression the test does not substitute")
+        result = subprocess.run(
+            ["bash", "-c", script], cwd=self.root, env={**self.env, "VERSION": version},
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+        return result
+
+    def test_moves_deploy_to_its_version(self):
+        self.publish("0.9.0")
+        result = self.move("0.9.0")
+        self.assertEqual(self.deploy(), "0.9.0")
+        digest = "sha256:" + hashlib.sha256((self.registry / "manifests/0.9.0").read_bytes()).hexdigest()
+        self.assertIn(f"pi-forge-netinstall 0.9.0: {digest}; deploy: {digest}", result.stdout)
+
+    def test_the_last_version_published_wins(self):
+        # Whatever the refs: a tag after the nightly, then a nightly after it.
+        self.publish(NIGHTLY)
+        self.move(NIGHTLY)
+        self.publish("1.0.0")
+        self.move("1.0.0")
+        self.assertEqual(self.deploy(), "1.0.0")
+        self.publish("0.0.0-nightly.gb00000000000")
+        self.move("0.0.0-nightly.gb00000000000")
+        self.assertEqual(self.deploy(), "0.0.0-nightly.gb00000000000")
+
+    def test_a_replaced_waiting_move_ends_where_both_moves_would(self):
+        # Two publishes finish while a move runs: GitHub replaces the first
+        # one's waiting move with the second's. deploy ends as if both ran.
+        both, replaced = self.root / "both", self.root / "replaced"
+        for versions, keep in (([NIGHTLY, "1.0.0"], both), (["1.0.0"], replaced)):
+            for version in (NIGHTLY, "1.0.0"):
+                self.publish(version)
+            for version in versions:
+                self.move(version)
+            (self.registry / "manifests/deploy").rename(keep)
+        self.assertEqual(both.read_bytes(), replaced.read_bytes())
+        self.assertEqual(json.loads(both.read_text())["annotations"]["version"], "1.0.0")
+
+    def test_a_version_that_is_not_published_leaves_deploy_as_it_is(self):
+        self.publish("0.9.0")
+        self.move("0.9.0")
+        self.move("0.9.1", status=22)
+        self.assertEqual(self.deploy(), "0.9.0")
+
+
 class WorkflowTest(unittest.TestCase):
     def setUp(self):
         self.text = WORKFLOW.read_text(encoding="utf-8")
@@ -197,14 +330,36 @@ class WorkflowTest(unittest.TestCase):
             "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
         )
 
-    def test_publishing_is_serialised_and_never_cancelled(self):
+    def test_pushes_of_different_refs_never_replace_each_other(self):
+        # The run's group, per ref, serialises the publishes of one ref. A
+        # group of the publish job shared across refs would let GitHub drop
+        # a waiting tag publish for a later one of the default branch.
         publish = job_block(WORKFLOW, "publish")
         self.assertIn("    if: needs.source.outputs.publish == 'true'\n", publish)
         self.assertIn("    needs: [source, installer, chart, image]\n", publish)
+        self.assertNotIn("concurrency:", publish)
+        self.assertIn("    outputs:\n      pushed: ${{ steps.published.outputs.skip == 'false' }}\n", publish)
+
+    def test_deploy_moves_one_at_a_time_after_a_push_and_are_never_cancelled(self):
+        deploy = job_block(WORKFLOW, "deploy")
+        self.assertIn("    needs: [source, publish]\n", deploy)
+        self.assertIn("    if: needs.publish.outputs.pushed == 'true'\n", deploy)
         self.assertIn(
-            "    concurrency:\n      group: netinstall-publish\n      cancel-in-progress: false\n", publish,
+            "    concurrency:\n      group: netinstall-deploy\n      cancel-in-progress: false\n", deploy,
         )
-        self.assertEqual(publish.count("packages: write"), 1)
+        self.assertEqual(re.findall(r"- name: (.*)", deploy), [MOVE_STEP])
+        self.assertNotIn("- uses:", deploy)
+
+    def test_the_only_groups_are_the_runs_and_the_deploy_moves(self):
+        self.assertEqual(
+            re.findall(r"^ *group: (.*)$", self.text, re.MULTILINE),
+            ["netinstall-${{ github.ref }}", "netinstall-deploy"],
+        )
+
+    def test_only_the_publish_and_deploy_jobs_write_packages(self):
+        for job in ("publish", "deploy"):
+            with self.subTest(job=job):
+                self.assertEqual(job_block(WORKFLOW, job).count("packages: write"), 1)
         for job in ("source", "installer", "chart", "image"):
             with self.subTest(job=job):
                 self.assertNotIn("packages: write", job_block(WORKFLOW, job))
@@ -213,20 +368,19 @@ class WorkflowTest(unittest.TestCase):
         publish = job_block(WORKFLOW, "publish")
         names = [step.name for step in steps(WORKFLOW) if f"- name: {step.name}\n" in publish]
         after = names[names.index(SKIP_STEP) + 1:]
-        self.assertEqual(after, [
-            "Push the image", "Push the chart with the image's digest", "Move the tag deploy to this chart",
-        ])
+        self.assertEqual(after, ["Push the image", "Push the chart with the image's digest"])
         for name in after:
             with self.subTest(step=name):
                 step = publish.split(f"- name: {name}\n", 1)[1]
                 self.assertRegex(step, r"^\s+(id: \w+\n\s+)?if: steps\.published\.outputs\.skip == 'false'\n")
 
     def test_every_published_version_comes_from_the_selection(self):
-        # The publish job takes its version from the source job only.
-        publish = job_block(WORKFLOW, "publish")
-        versions = re.findall(r"^ +VERSION: (.*)$", publish, re.MULTILINE)
-        self.assertTrue(versions)
-        self.assertEqual(set(versions), {"${{ needs.source.outputs.version }}"})
+        # The publish and deploy jobs take their version from the source job only.
+        for job in ("publish", "deploy"):
+            with self.subTest(job=job):
+                versions = re.findall(r"^ +VERSION: (.*)$", job_block(WORKFLOW, job), re.MULTILINE)
+                self.assertTrue(versions)
+                self.assertEqual(set(versions), {"${{ needs.source.outputs.version }}"})
 
 
 if __name__ == "__main__":
