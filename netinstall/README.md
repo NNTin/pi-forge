@@ -159,8 +159,9 @@ Both reports are JSON (`Content-Type: application/json`) and are tried again lik
   reports.
 - `checks.x86_64-linux.netinstall-installer-vm`, in NixOS / Check: the installer's initramfs, built for QEMU's x86_64
   kernel, boots in VMs with blank virtual disks (an SD card on SDHCI, USB drives on xHCI) against a fake pod with a 24 MiB
-  test image. It installs onto the SD card and onto a USB drive and checks the bytes, the cloud-init files and that the
-  other disk stayed blank. It also covers a missing disk, two USB drives, a disk smaller than `extract_size`, bytes that
+  test image. It installs onto a USB drive and onto the SD card. It checks that the disk holds the image byte for byte
+  outside the boot partition, that `fsck.fat` finds the boot partition clean, the cloud-init files and the image's own
+  `meta-data` in it, and that the other disk stayed blank. It also covers a missing disk, two USB drives, a disk smaller than `extract_size`, bytes that
   don't match `extract_sha256` and a device without an install: each is reported, and the installer stays up.
 - `netinstall.yml` builds the Pi 4 installer on ARM, unit tests included.
 
