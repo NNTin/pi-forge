@@ -93,15 +93,20 @@ order, which stays through every install:
 
 ```ini
 BOOT_ORDER=0xf412
-DHCP_TIMEOUT=5000
+DHCP_TIMEOUT=10000
 DHCP_REQ_TIMEOUT=500
 ```
 
 `0xf412` is read from the right: network, then SD card, then USB drive, then start again. With no install pending the
 pod stays silent and the Pi boots its SD card, or its USB drive when there is no bootable card; for `disk: usb`, leave no
-bootable SD card in the Pi. The two timeouts make that fall back faster: with them the Pi booted its card about 1.5 s
-later than without network boot, with the bootloader's defaults about 43 s later
-([measured](#measured-on-the-spare-pi-4)).
+bootable SD card in the Pi. The two timeouts make that fall back faster than the bootloader's defaults, with which the
+Pi booted its card about 43 s later than without network boot ([measured](#measured-on-the-spare-pi-4)). With these
+it boots its card about 6.5 s later: 1.5 s measured with `DHCP_TIMEOUT=5000`, plus the 5 s that 10000 adds.
+
+Don't set `DHCP_TIMEOUT` lower. The bootloader resets the Ethernet PHY at every boot, and the time the link takes to
+come up again counts against `DHCP_TIMEOUT`: 3.8 to 6.9 s on the tested Pi. With `DHCP_TIMEOUT=5000`, one reboot in
+five ran out of time before the Pi sent its DHCP request, and the Pi booted its SD card even with an install pending
+([missed network boots](#missed-network-boots)).
 
 ### Over SSH
 
@@ -124,6 +129,9 @@ sudo reboot
 
 After the reboot, `rpi-eeprom-config` prints the new configuration. Copy `bootconf.backup.txt` off the Pi: the next
 install wipes its disk.
+
+A Pi set to network first before [#83](https://github.com/NNTin/pi-forge/issues/83) has `DHCP_TIMEOUT=5000`. Set it to
+10000 the same way, from Raspberry Pi OS.
 
 `--apply` puts the configuration onto the newest bootloader release the OS's `rpi-eeprom` package holds, so it may also
 update the bootloader. The tested Pi kept its bootloader 2025-12-08: its configuration went onto that release's image,
@@ -339,7 +347,9 @@ cluster node, by an agent over SSH ([#54](https://github.com/NNTin/pi-forge/issu
   `nightly` and from `v0.3.1`, onto its SD card: hostname, user and SSH key, passwordless sudo, Wi-Fi settings and the
   image's service checked after each install ([End-to-end test](#end-to-end-test-on-the-spare-pi-4));
 - reinstalling by a new token, and no reinstall after a pod restart or with the pod down
-  ([reinstall rules](#reinstall-rules)).
+  ([reinstall rules](#reinstall-rules));
+- network boot on every reboot with `DHCP_TIMEOUT=10000`, 45 of 45, where 5000 missed one in five
+  ([missed network boots](#missed-network-boots)).
 
 Not tested on hardware: `disk: usb`, the [blank Pi](#on-a-blank-pi) and [restoring](#restoring-the-previous-boot-order)
 the boot order, the `latest` channel, more than one Pi, and the rest that [the end-to-end test](#reinstall-rules)
@@ -348,10 +358,6 @@ the network, and the device settings refuse its images.
 
 ### Known limitations
 
-- **The Pi sometimes skips its network boot entry** ([#83](https://github.com/NNTin/pi-forge/issues/83)). Of 18 reboots
-  of an installed system with the pod up, two in a row sent no DHCP request while an install was pending, and the Pi
-  booted its SD card; the third reboot installed. If the pod's log shows no `GET /install` after a reboot, reboot the Pi
-  again. The cause is unknown.
 - **A reinstall is no secure erase.** The installer writes only the image's bytes; whoever reads the raw disk may still
   find old data past them ([the installer](#the-installer)).
 
@@ -606,7 +612,8 @@ boot.
   decided on the DHCP request, so the MAC is the key; the stub reports the full serial number (`10000000ad0e968c`).
 - **Silent pod.** With the default `DHCP_TIMEOUT` (45 s) the Pi boots its SD card about 43 s later than without network
   boot; with 5000 and 500 about 1.5 s later. The stub still booted every time with those, as the router and the pod
-  answer within 3 ms.
+  answer within 3 ms. 5000 later turned out too short for the link to come up every time: see
+  [missed network boots](#missed-network-boots).
 - **Pod down.** The same as a silent pod: the router's offer has no boot server, and the Pi falls back.
 - **Stub.** TFTP of the whole stub takes about 5 s; the stub reports at 6.2 to 7.2 s of kernel uptime.
 - **Pod permissions.** All five capabilities are needed: without `NET_RAW` or `NET_ADMIN` dnsmasq refuses to start,
@@ -701,11 +708,51 @@ after cloud-init.
 **Missed network boots.** Twice the Pi skipped network boot: two reboots in a row of the R4 install (NixOS EMEET
 nightly), with R5's token pending, sent dnsmasq no DHCP request, and the Pi booted its SD card (`boot-mode` 1) in 65 and
 66 s. The third reboot installed R5. The other 16 reboots of an installed system with the pod up sent their request (5 of 5
-from NixOS EMEET v0.3.1), so this didn't follow an image. The cause is unknown: the bootloader logs to its UART only. A pending
-install is then installed on a later reboot only.
+from NixOS EMEET v0.3.1), so this didn't follow an image. A pending install is then installed on a later reboot only.
+The cause was found later: the Ethernet link took longer to come up than `DHCP_TIMEOUT=5000` allows
+([missed network boots](#missed-network-boots)).
 
 **Not tested:** `disk: usb`, a device with Wi-Fi only, real Wi-Fi credentials, a camera, the `latest` channel, a
 power cut during an install, more than one Pi, and Raspberry Pi 3.
+
+### Missed network boots
+
+[#83](https://github.com/NNTin/pi-forge/issues/83), on 2026-12-30, on the same Pi and bootloader 2025-12-08 (kept), by
+an agent over SSH, without a serial console. Each reboot was `systemctl reboot` of the installed system, with the
+published chart's pod up. The bootloader sends its DHCP request before it can know of an install, so a reboot with
+nothing pending shows it too: dnsmasq logs it as `PXE(enp89s0) <MAC> proxy-ignored`. A second pod on the node logged
+every frame from the Pi's MAC, and the bootloader's own log came over the LAN through its `NETCONSOLE` setting
+(`NETCONSOLE=6665@<Pi's address>/,6666@/`, for the test only). Every EEPROM change went onto the image of the running
+version, as [above](#measured-on-the-spare-pi-4).
+
+| EEPROM, besides `BOOT_ORDER=0xf412` and `DHCP_REQ_TIMEOUT=500` | Installed system | Reboots | No DHCP request, booted the SD card |
+| --- | --- | --- | --- |
+| `DHCP_TIMEOUT=5000` | pi-forge AO `v0.3.1` | 30 | 6 |
+| `DHCP_TIMEOUT=5000`, `NETCONSOLE` | pi-forge AO `v0.3.1` | 10 | 2 |
+| `DHCP_TIMEOUT=10000`, `NETCONSOLE` | pi-forge AO `v0.3.1` | 25 | 0 |
+| `DHCP_TIMEOUT=10000` | pi-forge NixOS EMEET `nightly` | 20 | 0 |
+
+- **The link comes up within `DHCP_TIMEOUT`.** At shutdown the OS leaves `eth0` up. At every boot the bootloader
+  resets the PHY, waits for the 1 Gbit/s link and only then sends its DHCP request, all within `DHCP_TIMEOUT`. The
+  request reached the node 0.3 to 1.0 s before the bootloader logged `Stopping network` with 5000, and 3.1 to 6.2 s
+  before with 10000: the link took 3.8 to 6.9 s (median 4.3 s), and 5 of those 25 boots took more than 5 s.
+- **A miss** is a boot whose link took longer than `DHCP_TIMEOUT`. The attempt ended before the Pi sent anything: the
+  bootloader's first line on the LAN was `Stopping network` with `RX: 0`, and the SD card's lines followed once the
+  link was up. The firmware's log (`vclog --msg`) started at the same time as on a boot that sent its request, so the
+  bootloader didn't skip the network entry, it ran out of time.
+- **Not an image.** Raspberry Pi OS missed too, 6 of 30. The [end-to-end test](#reinstall-rules) saw 2 misses in 18
+  reboots, both from NixOS.
+- **The cost.** With 10000 the firmware's log starts 5.0 s later (its first timestamp 15.5 s instead of 10.5 s), so
+  a reboot with nothing pending takes about 5 s longer. With 10000 the bootloader also repeats its request after 2 s,
+  which leaves room for one lost frame.
+- **The bootloader release.** The release notes after 2025-12-08, up to 2026-12-15, list no change to Ethernet, link
+  or DHCP handling, and `DHCP_TIMEOUT` explains the misses, so the Pi kept 2025-12-08 rather than the 2026-11-17 its OS
+  offers.
+- **Checking a Pi.** For every reboot, the pod's log should have a `PXE(…)` line with the Pi's MAC. If one is missing,
+  the link took longer than `DHCP_TIMEOUT`, and a larger value fixes that.
+
+**Not tested:** a cold power-on (no physical access), `reboot -f`, turning off Energy Efficient Ethernet (on, and
+active, on `eth0`), another switch or router, a 100 Mbit/s link, and another Pi: the link time depends on both ends.
 
 ## Publishing
 
