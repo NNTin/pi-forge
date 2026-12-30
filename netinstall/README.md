@@ -565,7 +565,7 @@ request but the challenge is signed with the device's ed25519 key:
 | Request | Body | Answer |
 | --- | --- | --- |
 | `GET /agent/challenge` | none | `200`, a challenge |
-| `POST /agent/enroll` | `{"public_key": "…", "macs": ["dc:a6:32:…"], "hostname": "…", "proof": "…"}`, `proof` optional, at most 4 KiB | `200` `{"status": "approved"}` or `{"status": "pending"}`; `403` `{"status": "rejected"}`; `429` when 20 keys are pending, or too many new keys come at once |
+| `POST /agent/enroll` | `{"public_key": "…", "macs": ["dc:a6:32:…"], "hostname": "…", "proof": "…"}`, `proof` optional, at most 4 KiB | `200` `{"status": "approved"}` or `{"status": "pending"}`; `403` `{"status": "rejected"}`; `409` when an enrolled key names other MACs; `429` when 20 keys are pending, or too many new keys come at once |
 | `POST /agent/report` | Any of `image` and each of `links` (objects of up to 16 short values), `boot_order`, `uptime` (seconds) and `agent_version`, at most 8 KiB | `204`; `429` for more than one report per 10 s |
 | `GET /agent/commands` | none | `200` `{"commands": [{"id": "…", "command": "reboot-for-install"}]}`, or no commands |
 | `POST /agent/commands` | `{"id": "…", "result": "accepted"}`, or `"refused"` with a `reason`, at most 1 KiB | `204`; `409` when the id is not the command of the device's rollout |
@@ -577,7 +577,8 @@ answers are JSON and unsigned. Nothing secret goes either way but the proof, whi
 - **Approval.** An unknown, pending or rejected key may only enroll; report and commands need an approved key (`403`).
   The control page approves and rejects keys in the ConfigMap `<release>-approvals`, `{fingerprint: "approved"}` or
   `"rejected"`, which the server reads every 5 s. A rejection always wins: the server drops the key from the agents and
-  refuses it from then on. A key is also approved by a valid enrollment proof.
+  refuses it from then on. A key is also approved by a valid enrollment proof. The MACs of a key, which choose its
+  device, are those of its first enrollment: the control page approves them, so a key never names other MACs later.
 - **Enrollment proof.** When a device's settings enable the agent (`agent.enabled`), its `GET /install` adds a
   `write_files` entry to the user-data, which cloud-init writes on the first boot, NixOS images included:
   `/var/lib/pi-forge-agent/enrollment.json`, mode `0600`, with `{"enrollment_proof": "…", "server": "ADDRESS:PORT"}`.

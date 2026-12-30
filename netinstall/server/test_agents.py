@@ -383,6 +383,40 @@ class DeviceApiTest(InstallsFixture):
         self.approve(self.device, other)
         self.assertEqual(self.send("GET", "commands", device=other)[1], {"commands": []})
 
+    def test_an_approved_key_cannot_take_another_devices_mac(self):
+        # Device 2 has an armed rollout; the key of device 1 is approved.
+        self.attempt(TWO)
+        self.installs.done(TWO, devices()[TWO].install_token)
+        self.rollouts = parse(secret(**{TWO: rollout()}), self.log)
+        self.installs.set_rollouts(self.rollouts)
+        command = self.installs.record.rollouts[TWO].token_sha256
+        self.approved()
+        refused = (HTTPStatus.CONFLICT, "the MACs of an enrolled key don't change; enroll a new key")
+        for macs in ((TWO,), (ONE, TWO), ("b8:27:eb:00:00:01",)):
+            with self.subTest(macs=macs):
+                self.assertEqual(self.send("POST", "enroll", self.device.enrollment(macs=macs)), refused)
+        self.assertEqual(self.stored()["macs"], [ONE])
+        # Neither device 2's command nor its acknowledgement.
+        self.assertEqual(self.send("GET", "commands")[1], {"commands": []})
+        self.assertEqual(self.send("POST", "commands", {"id": command, "result": "refused", "reason": "no"})[0],
+                         HTTPStatus.CONFLICT)
+        self.assertNotIn("agent", json.loads(self.kube.configmaps[RECORD]["data"]["dc-a6-32-00-00-02.rollout"]))
+        # The same MACs enroll again, and a pending key's MACs don't change either.
+        self.assertEqual(self.send("POST", "enroll", self.device.enrollment(macs=(ONE,)))[1], {"status": "approved"})
+        other = Device()
+        self.send("POST", "enroll", other.enrollment(macs=("b8:27:eb:00:00:02",)), device=other)
+        self.assertEqual(self.send("POST", "enroll", other.enrollment(macs=(TWO,)), device=other), refused)
+
+    def test_a_refused_enroll_leaves_the_proof(self):
+        self.send("POST", "enroll", self.device.enrollment(macs=("b8:27:eb:00:00:01",)))
+        self.install(TWO)
+        self.assertEqual(self.send("POST", "enroll", self.device.enrollment(macs=(TWO,), proof=PROOF))[0],
+                         HTTPStatus.CONFLICT)
+        self.assertIsNone(self.stored()["proof_device"])
+        other = Device()
+        self.assertEqual(self.send("POST", "enroll", other.enrollment(macs=(TWO,), proof=PROOF), device=other)[1],
+                         {"status": "approved"})
+
     def test_the_answer_is_recorded_with_the_rollout(self):
         command = self.armed()
         self.assertEqual(self.send("POST", "commands", {"id": command, "result": "accepted"}),

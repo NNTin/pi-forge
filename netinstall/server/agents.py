@@ -412,6 +412,10 @@ class DeviceApi:
             request.fields["key_status"] = REJECTED
             return HTTPStatus.FORBIDDEN, {"status": REJECTED}
         current = self.agents.agents.get(key)
+        if current is not None and set(macs) != set(current.macs):
+            # The MACs choose the device of a key that the control page
+            # approved: they are what it approved, so they never change.
+            raise Refused(HTTPStatus.CONFLICT, "the MACs of an enrolled key don't change; enroll a new key")
         proof_device = self.installs.use_proof(proof) if proof is not None else None
         if proof is not None:
             request.fields["proof_valid"] = proof_device is not None
@@ -423,7 +427,7 @@ class DeviceApi:
             if not self.enrollments.allow():
                 raise Refused(HTTPStatus.TOO_MANY_REQUESTS, "too many new keys at once; try again later")
         agent = current or Agent(public_key=value["public_key"], macs=(), hostname="", enrolled=utc(self.clock()))
-        agent = replace(agent, macs=tuple(macs), hostname=hostname,
+        agent = replace(agent, macs=agent.macs or tuple(macs), hostname=hostname,
                         proof_device=proof_device or agent.proof_device)
         if agent != current:
             self._store(key, agent)
