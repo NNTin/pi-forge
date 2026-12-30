@@ -25,10 +25,8 @@ runs:
           nix eval --raw ".#images.${image}.drvPath" >/dev/null
           echo "evaluated ${image}"
         done
-        for package in netinstall-stub netinstall-installer; do
-          nix eval --raw ".#packages.aarch64-linux.${package}.drvPath" >/dev/null
-          echo "evaluated ${package}"
-        done
+        nix eval --raw .#packages.aarch64-linux.netinstall-installer.drvPath >/dev/null
+        echo "evaluated netinstall-installer"
 
     - name: Boot a NixOS VM with Raspberry Pi Imager settings
       shell: bash

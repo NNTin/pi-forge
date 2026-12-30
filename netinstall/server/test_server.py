@@ -1,73 +1,85 @@
-"""netinstall/server/pi_forge_netinstall.py: the spike's network install server."""
-from contextlib import redirect_stderr, redirect_stdout
+"""pi_forge_netinstall: the server's settings, start and Secret watcher;
+dnsmasq_config and kube_api."""
+from contextlib import redirect_stdout
 import io
 import ipaddress
 import json
 from pathlib import Path
-import socket
+import sys
 import tempfile
 import threading
 import unittest
-import urllib.error
-import urllib.request
 
-import pi_forge_netinstall as server
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "shared"))
+
+import dnsmasq_config  # noqa: E402
+import fake_services  # noqa: E402
+from image_cache import ImageCache  # noqa: E402
+from install_state import InstallRecord, Installs  # noqa: E402
+from kube_api import Conflict, Kubernetes, KubernetesError  # noqa: E402
+import pi_forge_netinstall as server  # noqa: E402
 
 NETWORK = ipaddress.IPv4Interface("192.168.1.23/24")
+EXAMPLE = (ROOT / "netinstall" / "devices.example.yaml").read_text(encoding="utf-8")
+ENV = {"PI_FORGE_INTERFACE": "enp89s0", "PI_FORGE_INSTALL_RECORD": "netinstall-installed"}
 
 
-def settings(root, **changes):
-    values = {
-        "interface": "enp89s0",
-        "http_port": 8067,
-        "stub_macs": (),
-        "stub_after": "poweroff",
-        "stub_dir": root / "stub",
-        "tftp_root": root / "tftp",
-        "run_dir": root / "run",
-        "devices": root / "devices",
-    }
-    values.update(changes)
-    return server.Settings(**values)
+def quiet(function, *args):
+    """function(*args), and the JSON lines it logged."""
+    out = io.StringIO()
+    with redirect_stdout(out):
+        result = function(*args)
+    return result, [json.loads(line) for line in out.getvalue().splitlines()]
 
 
 class SettingsTest(unittest.TestCase):
     def test_reads_the_environment_of_the_chart(self):
-        got = server.Settings.from_env(
-            {
-                "PI_FORGE_INTERFACE": "enp89s0",
-                "PI_FORGE_HTTP_PORT": "8067",
-                "PI_FORGE_STUB_MACS": "DC:A6:32:00:00:01, dc-a6-32-00-00-02 dc:a6:32:00:00:01",
-                "PI_FORGE_TFTP_ROOT": "/srv/tftp",
-            }
-        )
+        got = server.Settings.from_env({
+            **ENV,
+            "PI_FORGE_SUBNET": "192.168.1.0/24",
+            "PI_FORGE_HTTP_PORT": "8067",
+            "PI_FORGE_CACHE_SIZE": "10Gi",
+            "PI_FORGE_TFTP_ROOT": "/srv/tftp",
+        })
         self.assertEqual(got.interface, "enp89s0")
+        self.assertEqual(got.subnet, ipaddress.IPv4Network("192.168.1.0/24"))
         self.assertEqual(got.http_port, 8067)
-        self.assertEqual(got.stub_macs, ("dc:a6:32:00:00:01", "dc:a6:32:00:00:02"))
+        self.assertEqual(got.install_record, "netinstall-installed")
+        self.assertEqual(got.cache_size, 10 << 30)
         self.assertEqual(got.tftp_root, Path("/srv/tftp"))
-        self.assertEqual(got.stub_after, "poweroff")
-        self.assertEqual(server.Settings.from_env({"PI_FORGE_INTERFACE": "eth0", "PI_FORGE_STUB_AFTER": "reboot"}).stub_after, "reboot")
-
-    def test_nobody_gets_the_stub_by_default(self):
-        self.assertEqual(server.Settings.from_env({"PI_FORGE_INTERFACE": "eth0"}).stub_macs, ())
+        self.assertEqual((got.github_api, got.repository), ("https://api.github.com", "NNTin/pi-forge"))
+        self.assertIsNone(server.Settings.from_env(ENV).subnet)
 
     def test_invalid_values_fail(self):
         for env in (
             {},
-            {"PI_FORGE_INTERFACE": "eth0; reboot"},
-            {"PI_FORGE_INTERFACE": "eth0", "PI_FORGE_HTTP_PORT": "http"},
-            {"PI_FORGE_INTERFACE": "eth0", "PI_FORGE_HTTP_PORT": "70000"},
-            {"PI_FORGE_INTERFACE": "eth0", "PI_FORGE_STUB_MACS": "dc:a6:32:00:00"},
-            {"PI_FORGE_INTERFACE": "eth0", "PI_FORGE_STUB_MACS": "dc:a6:32:00:00:01\ndhcp-range=x"},
-            {"PI_FORGE_INTERFACE": "eth0", "PI_FORGE_STUB_AFTER": "halt"},
+            {**ENV, "PI_FORGE_INTERFACE": "eth0; reboot"},
+            {**ENV, "PI_FORGE_INSTALL_RECORD": ""},
+            {**ENV, "PI_FORGE_INSTALL_RECORD": "Not_A_Name"},
+            {**ENV, "PI_FORGE_SUBNET": "192.168.1.5/24"},
+            {**ENV, "PI_FORGE_SUBNET": "lan"},
+            {**ENV, "PI_FORGE_HTTP_PORT": "http"},
+            {**ENV, "PI_FORGE_HTTP_PORT": "70000"},
+            {**ENV, "PI_FORGE_CACHE_SIZE": "lots"},
+            {**ENV, "PI_FORGE_REPOSITORY": "pi-forge"},
+            {**ENV, "PI_FORGE_GITHUB_API": "http://api.github.com"},
         ):
             with self.subTest(env=env), self.assertRaises(ValueError):
                 server.Settings.from_env(env)
 
+    def test_the_interface_must_be_on_the_subnet(self):
+        self.assertEqual(server.lan(NETWORK, None), ipaddress.IPv4Network("192.168.1.0/24"))
+        self.assertEqual(server.lan(NETWORK, ipaddress.IPv4Network("192.168.1.0/24")), NETWORK.network)
+        with self.assertRaises(RuntimeError):
+            server.lan(NETWORK, ipaddress.IPv4Network("192.168.0.0/24"))
+        with self.assertRaises(RuntimeError):
+            server.lan(NETWORK, ipaddress.IPv4Network("192.168.0.0/16"))
+
 
 class DnsmasqConfigTest(unittest.TestCase):
-    def config(self, **changes):
-        return server.dnsmasq_config(settings(Path("/x"), **changes), NETWORK).splitlines()
+    def config(self):
+        return dnsmasq_config.config(NETWORK, Path("/x/tftp"), Path("/x/run"), Path("/x/run/install-hosts")).splitlines()
 
     def test_proxy_dhcp_and_tftp_on_the_interface_only(self):
         lines = self.config()
@@ -76,13 +88,13 @@ class DnsmasqConfigTest(unittest.TestCase):
             "listen-address=192.168.1.23",
             "bind-interfaces",
             "dhcp-range=192.168.1.0,proxy",
-            'pxe-service=tag:pi-forge-stub,0,"Raspberry Pi Boot"',
+            'pxe-service=tag:pi-forge-install,0,"Raspberry Pi Boot"',
             "enable-tftp",
             "tftp-root=/x/tftp",
             "pid-file=",
             "dhcp-leasefile=/x/run/dnsmasq.leases",
-            "dhcp-hostsfile=/x/run/stub-hosts",
-            "dhcp-ignore=tag:!pi-forge-stub",
+            "dhcp-hostsfile=/x/run/install-hosts",
+            "dhcp-ignore=tag:!pi-forge-install",
         ):
             self.assertIn(line, lines)
         # It never hands out addresses of its own.
@@ -90,42 +102,54 @@ class DnsmasqConfigTest(unittest.TestCase):
 
     def test_only_the_listed_devices_get_the_boot_server(self):
         # The devices are in the hosts file, never in the configuration.
-        self.assertFalse([line for line in self.config() if line.startswith("dhcp-host=")])
-        self.assertEqual(server.hosts_lines(()), "")
+        lines = self.config()
+        self.assertFalse([line for line in lines if line.startswith("dhcp-host=")])
+        self.assertEqual(dnsmasq_config.hosts_lines(()), "")
         self.assertEqual(
-            server.hosts_lines(("dc:a6:32:00:00:01", "dc:a6:32:00:00:02")),
-            "dc:a6:32:00:00:01,set:pi-forge-stub\ndc:a6:32:00:00:02,set:pi-forge-stub\n",
+            dnsmasq_config.hosts_lines(("dc:a6:32:00:00:01", "dc:a6:32:00:00:02")),
+            "dc:a6:32:00:00:01,set:pi-forge-install\ndc:a6:32:00:00:02,set:pi-forge-install\n",
         )
         # Every pxe-service needs the tag, so untagged devices get nothing.
-        lines = self.config()
-        self.assertTrue(all("tag:pi-forge-stub" in line for line in lines if line.startswith("pxe-service=")))
+        self.assertTrue(all("tag:pi-forge-install" in line for line in lines if line.startswith("pxe-service=")))
 
 
-class PendingTest(unittest.TestCase):
-    def test_a_device_gets_the_stub_once(self):
-        with tempfile.TemporaryDirectory() as temp:
-            path = Path(temp) / "stub-hosts"
-            reloads = []
-            pending = server.Pending(path, ("dc:a6:32:00:00:01", "dc:a6:32:00:00:02"), lambda: reloads.append(1))
-            pending.write()
-            self.assertTrue(pending.done("dc:a6:32:00:00:01"))
-            self.assertEqual(path.read_text(), "dc:a6:32:00:00:02,set:pi-forge-stub\n")
-            self.assertEqual(reloads, [1])
-            # A second report, or one from a device that was never listed,
-            # changes nothing.
-            self.assertFalse(pending.done("dc:a6:32:00:00:01"))
-            self.assertFalse(pending.done("dc:a6:32:00:00:09"))
-            self.assertEqual(reloads, [1])
+class HostsTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.logs = []
+        self.hosts = dnsmasq_config.Hosts(Path(temp.name) / "install-hosts", lambda event, **f: self.logs.append(event))
 
-    def test_a_failed_reload_is_logged(self):
-        with tempfile.TemporaryDirectory() as temp:
-            def reload():
+    def test_dnsmasq_rereads_the_file_when_it_changes(self):
+        reloads = []
+        self.hosts.set(())
+        self.hosts.started(lambda: reloads.append(1))
+        self.assertFalse(self.hosts.set(()))
+        self.assertEqual(reloads, [])
+        self.assertTrue(self.hosts.set(("dc:a6:32:00:00:02", "dc:a6:32:00:00:01")))
+        self.assertEqual(self.hosts.path.read_text(),
+                         "dc:a6:32:00:00:01,set:pi-forge-install\ndc:a6:32:00:00:02,set:pi-forge-install\n")
+        self.assertEqual(reloads, [1])
+        self.assertFalse(self.hosts.set(("dc:a6:32:00:00:01", "dc:a6:32:00:00:02")))
+        self.assertEqual(reloads, [1])
+
+    def test_a_failed_reload_is_logged_and_tried_again(self):
+        attempts = []
+
+        def reload():
+            attempts.append(1)
+            if len(attempts) == 1:
                 raise PermissionError("Operation not permitted")
 
-            pending = server.Pending(Path(temp) / "stub-hosts", ("dc:a6:32:00:00:01",), reload)
-            with redirect_stdout(io.StringIO()) as out:
-                self.assertTrue(pending.done("dc:a6:32:00:00:01"))
-            self.assertIn('"event": "reload-failed"', out.getvalue())
+        self.hosts.set(())
+        self.hosts.started(reload)
+        self.hosts.set(("dc:a6:32:00:00:01",))
+        self.assertEqual(self.logs, ["reload-failed"])
+        # The next call signals again, although nothing changed.
+        self.assertFalse(self.hosts.set(("dc:a6:32:00:00:01",)))
+        self.assertEqual(len(attempts), 2)
+        self.hosts.set(("dc:a6:32:00:00:01",))
+        self.assertEqual(len(attempts), 2)
 
 
 class TftpRootTest(unittest.TestCase):
@@ -133,158 +157,242 @@ class TftpRootTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+        self.settings = server.Settings.from_env({
+            **ENV, "PI_FORGE_INSTALLER_DIR": str(self.root / "installer"), "PI_FORGE_TFTP_ROOT": str(self.root / "tftp"),
+        })
 
-    def test_copies_the_stub_and_names_this_server(self):
-        stub = self.root / "stub"
-        (stub / "overlays").mkdir(parents=True)
-        (stub / "start4.elf").write_bytes(b"elf")
-        (stub / "overlays" / "x.dtbo").write_bytes(b"dtbo")
-        (stub / "cmdline.txt").write_text("console=tty1 pi_forge.server=old:1\n", encoding="utf-8")
+    def test_copies_the_installer_and_names_this_server(self):
+        installer = self.root / "installer"
+        (installer / "overlays").mkdir(parents=True)
+        (installer / "start4.elf").write_bytes(b"elf")
+        (installer / "overlays" / "x.dtbo").write_bytes(b"dtbo")
+        (installer / "cmdline.txt").write_text("console=tty1 pi_forge.server=old:1\n")
         tftp = self.root / "tftp"
         tftp.mkdir()
         (tftp / "stale").write_text("left from an earlier start", encoding="utf-8")
-        server.prepare_tftp_root(settings(self.root), "192.168.1.23")
+        server.prepare_tftp_root(self.settings, "192.168.1.23")
         self.assertEqual(
             sorted(str(path.relative_to(tftp)) for path in tftp.rglob("*")),
             ["cmdline.txt", "overlays", "overlays/x.dtbo", "start4.elf"],
         )
-        self.assertEqual(
-            (tftp / "cmdline.txt").read_text(), "console=tty1 pi_forge.server=192.168.1.23:8067 pi_forge.after=poweroff\n"
-        )
+        self.assertEqual((tftp / "cmdline.txt").read_text(), "console=tty1 pi_forge.server=192.168.1.23:8067\n")
         self.assertEqual((tftp / "start4.elf").stat().st_mode & 0o777, 0o644)
 
-    def test_without_a_stub_it_still_starts(self):
-        with redirect_stdout(io.StringIO()) as out:
-            server.prepare_tftp_root(settings(self.root), "10.0.0.2")
-        self.assertIn('"event": "stub-missing"', out.getvalue())
-        self.assertEqual(
-            (self.root / "tftp" / "cmdline.txt").read_text(), "pi_forge.server=10.0.0.2:8067 pi_forge.after=poweroff\n"
-        )
-
-    def test_the_stub_may_reboot(self):
-        server.prepare_tftp_root(settings(self.root, stub_after="reboot"), "10.0.0.2")
-        self.assertIn(" pi_forge.after=reboot\n", (self.root / "tftp" / "cmdline.txt").read_text())
+    def test_without_an_installer_it_still_starts(self):
+        _, lines = quiet(server.prepare_tftp_root, self.settings, "10.0.0.2")
+        self.assertEqual(lines[0]["event"], "installer-missing")
+        self.assertEqual((self.root / "tftp" / "cmdline.txt").read_text(), "pi_forge.server=10.0.0.2:8067\n")
 
 
-class DevicesTest(unittest.TestCase):
-    def test_a_missing_optional_secret_is_not_the_secret(self):
-        with tempfile.TemporaryDirectory() as temp:
-            directory = Path(temp)
-            self.assertFalse(server.has_devices(directory / "absent"))
-            # What the kubelet mounts for an optional Secret that does not exist.
-            (directory / "..2026_12_29_14_07_15.609411023").mkdir()
-            (directory / "..data").symlink_to("..2026_12_29_14_07_15.609411023")
-            self.assertFalse(server.has_devices(directory))
-            (directory / "devices.yaml").write_text("{}\n", encoding="utf-8")
-            self.assertTrue(server.has_devices(directory))
-
-
-class StubReportTest(unittest.TestCase):
-    def test_reads_the_stub_uptime(self):
-        self.assertEqual(
-            server.stub_report("serial=abcdef01&mac=dc:a6:32:00:00:01&uptime=4.21", "10.0.0.5")["uptime"], 4.21
-        )
-
-    def test_reads_serial_and_mac(self):
-        self.assertEqual(
-            server.stub_report("serial=10000000ABCDEF01&mac=DC:A6:32:00:00:01", "192.168.1.50"),
-            {"serial": "10000000abcdef01", "mac": "dc:a6:32:00:00:01", "client": "192.168.1.50"},
-        )
-
-    def test_invalid_reports_are_refused(self):
-        for query in (
-            "",
-            "serial=abcdef01",
-            "mac=dc:a6:32:00:00:01",
-            "serial=xyz&mac=dc:a6:32:00:00:01",
-            "serial=abcdef01&mac=dc:a6:32:00:00:01&uptime=soon",
-        ):
-            with self.subTest(query=query):
-                self.assertIsNone(server.stub_report(query, "192.168.1.50"))
-
-
-class HttpTest(unittest.TestCase):
+class DeviceSettingsTest(unittest.TestCase):
     def setUp(self):
-        self.healthy = True
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.reloads = []
-        self.pending = server.Pending(Path(temp.name) / "stub-hosts", ("dc:a6:32:00:00:01",), lambda: self.reloads.append(1))
-        self.pending.write()
-        handler = type(
-            "TestHandler", (server.Handler,), {"healthy": staticmethod(lambda: self.healthy), "pending": self.pending}
-        )
-        self.httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
-        self.addCleanup(self.httpd.server_close)
-        thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
-        thread.start()
-        self.addCleanup(self.httpd.shutdown)
-        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        self.directory = Path(temp.name)
+        self.settings = server.DeviceSettings(self.directory)
 
-    def get(self, path):
-        out = io.StringIO()
-        with redirect_stdout(out):
-            try:
-                with urllib.request.urlopen(self.base + path, timeout=5) as response:
-                    status = response.status
-            except urllib.error.HTTPError as error:
-                status = error.code
-        return status, [json.loads(line) for line in out.getvalue().splitlines()]
+    def mount(self, text, generation):
+        """What the kubelet does for a Secret update: a new directory, then ..data swapped to it."""
+        version = self.directory / f"..2026_12_30_0{generation}"
+        version.mkdir()
+        (version / "devices.yaml").write_text(text, encoding="utf-8")
+        link = self.directory / "..data_tmp"
+        link.symlink_to(version.name)
+        link.replace(self.directory / "..data")
+        if not (self.directory / "devices.yaml").is_symlink():
+            (self.directory / "devices.yaml").symlink_to("..data/devices.yaml")
 
-    def test_health_follows_dnsmasq(self):
-        self.assertEqual(self.get("/healthz"), (200, []))
-        self.healthy = False
-        self.assertEqual(self.get("/healthz")[0], 503)
+    def test_a_missing_secret_is_no_devices(self):
+        devices, lines = quiet(self.settings.read)
+        self.assertEqual(devices, {})
+        self.assertEqual(lines, [{"time": lines[0]["time"], "event": "settings", "devices": [], "secret": False}])
+        self.assertEqual(quiet(self.settings.read), (None, []))
 
-    def test_stub_up_is_logged(self):
-        status, lines = self.get("/stub-up?serial=10000000abcdef01&mac=dc:a6:32:00:00:01")
-        self.assertEqual(status, 204)
-        report = [line for line in lines if line["event"] == "stub-up"]
-        self.assertEqual(len(report), 1)
-        self.assertEqual(report[0]["serial"], "10000000abcdef01")
-        self.assertEqual(report[0]["mac"], "dc:a6:32:00:00:01")
-        self.assertEqual(report[0]["client"], "127.0.0.1")
+    def test_changes_are_read_without_a_restart(self):
+        self.mount(EXAMPLE, 1)
+        devices, lines = quiet(self.settings.read)
+        self.assertEqual(sorted(devices), ["dc:a6:32:00:00:01", "dc:a6:32:00:00:02"])
+        self.assertEqual(lines[0]["devices"], ["dc:a6:32:00:00:01", "dc:a6:32:00:00:02"])
+        self.assertEqual(quiet(self.settings.read), (None, []))
+        self.mount(EXAMPLE.replace("placeholder-token-000000000001", "a-new-token-for-device-1"), 2)
+        devices, _ = quiet(self.settings.read)
+        self.assertEqual(devices["dc:a6:32:00:00:01"].install_token, "a-new-token-for-device-1")
 
-    def test_the_pod_stops_answering_a_device_after_its_stub_up(self):
-        query = "/stub-up?serial=10000000abcdef01&mac=dc:a6:32:00:00:01&uptime=3.5"
-        status, lines = self.get(query)
-        self.assertEqual(status, 204)
-        events = [line["event"] for line in lines]
-        self.assertEqual(events[:2], ["stub-up", "stub-done"])
-        self.assertEqual(lines[0]["uptime"], 3.5)
-        self.assertEqual(lines[1]["answering"], [])
-        self.assertEqual(self.pending.path.read_text(), "")
-        self.assertEqual(self.reloads, [1])
-        # A second report is logged but changes nothing.
-        status, lines = self.get(query)
-        self.assertEqual(status, 204)
-        self.assertNotIn("stub-done", [line["event"] for line in lines])
-        self.assertEqual(self.reloads, [1])
+    def test_invalid_settings_are_no_devices_and_logged_without_values(self):
+        self.mount(EXAMPLE.replace('password: "example-passphrase"', 'password: "short"'), 1)
+        devices, lines = quiet(self.settings.read)
+        self.assertEqual(devices, {})
+        self.assertEqual(lines[0]["event"], "settings-invalid")
+        self.assertIn("wifi.password", lines[0]["errors"][0])
+        self.assertNotIn("short", json.dumps(lines))
 
-    def test_invalid_and_unknown_requests(self):
-        status, lines = self.get("/stub-up?serial=nope")
-        self.assertEqual(status, 400)
-        self.assertEqual(lines[0]["event"], "stub-up-invalid")
-        self.assertEqual(self.get("/devices")[0], 404)
 
-    def test_a_malformed_request_line_is_logged_as_json(self):
-        # Any LAN client can send one. The server fails such a request before
-        # it has a path, and must log it as JSON, without a traceback.
-        for request, status in ((b"GET / HTTP/9.9\r\n\r\n", b" 505 "), (b"GET /" + b"a" * 70000 + b" HTTP/1.1\r\n\r\n", b" 414 ")):
-            with self.subTest(status=status):
-                out, err = io.StringIO(), io.StringIO()
-                with redirect_stdout(out), redirect_stderr(err):
-                    with socket.create_connection(self.httpd.server_address, timeout=5) as sock:
-                        sock.sendall(request)
-                        reply = sock.recv(4096)
-                self.assertIn(status, reply.split(b"\r\n", 1)[0])
-                self.assertEqual(err.getvalue(), "")
-                lines = [json.loads(line) for line in out.getvalue().splitlines()]
-                self.assertEqual([line["event"] for line in lines], ["http-error", "http"])
-                self.assertIn(status.strip().decode(), lines[0]["error"])
-                self.assertIn(status.strip().decode(), lines[1]["request"])
-        # The server still answers.
-        self.assertEqual(self.get("/healthz"), (200, []))
+class WatchTest(unittest.TestCase):
+    def test_reads_the_record_and_the_settings(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        directory = Path(temp.name)
+        (directory / "devices.yaml").write_text(EXAMPLE, encoding="utf-8")
+        fakes = fake_services.Fakes()
+        fakes.add_configmap("netinstall-installed")
+        fakes.kube_failures = 1
+        fakes_server = fake_services.start(fakes)
+        self.addCleanup(fake_services.stop, fakes_server)
+        (directory / "token").write_text(fake_services.TOKEN)
+        kube = Kubernetes(fakes.base_url, directory / "token", None, fake_services.NAMESPACE)
+        hosts = dnsmasq_config.Hosts(directory / "install-hosts", server.log)
+        # As serve() starts: nobody, until the record is read.
+        hosts.set(())
+        installs = Installs(InstallRecord(kube, "netinstall-installed", server.log), hosts, server.log)
+        cache = ImageCache(directory / "images", 1 << 20, None, server.log)
+        cache.wipe()
+        stopping = threading.Event()
+        stopping.set()
+        settings = server.DeviceSettings(directory)
+        # The first round cannot read the record: nobody gets an answer.
+        _, lines = quiet(server.watch, settings, installs, cache, stopping)
+        self.assertEqual([line["event"] for line in lines], ["record-unavailable", "settings"])
+        self.assertEqual(hosts.path.read_text(), "")
+        _, lines = quiet(server.watch, settings, installs, cache, stopping)
+        self.assertEqual([line["event"] for line in lines], ["answering", "record"])
+        self.assertEqual(lines[0]["devices"], ["dc:a6:32:00:00:01", "dc:a6:32:00:00:02"])
+
+
+class Rounds:
+    """A stopping event for watch(): runs between(round) after each round, and stops after the last."""
+
+    def __init__(self, between):
+        self.between, self.round = between, 0
+
+    def wait(self, _interval):
+        self.round += 1
+        return self.between(self.round)
+
+
+class WatchRecordTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        directory = Path(temp.name)
+        (directory / "devices.yaml").write_text(EXAMPLE, encoding="utf-8")
+        self.fakes = fake_services.Fakes()
+        self.fakes.add_configmap("netinstall-installed")
+        # An entry someone broke by hand.
+        self.fakes.configmaps["netinstall-installed"]["data"] = {"dc-a6-32-00-00-01": "{"}
+        fakes_server = fake_services.start(self.fakes)
+        self.addCleanup(fake_services.stop, fakes_server)
+        (directory / "token").write_text(fake_services.TOKEN)
+        kube = Kubernetes(self.fakes.base_url, directory / "token", None, fake_services.NAMESPACE)
+        self.hosts = dnsmasq_config.Hosts(directory / "install-hosts", server.log)
+        self.hosts.set(())
+        self.installs = Installs(InstallRecord(kube, "netinstall-installed", server.log), self.hosts, server.log)
+        self.cache = ImageCache(directory / "images", 1 << 20, None, server.log)
+        self.cache.wipe()
+        self.settings = server.DeviceSettings(directory)
+        self.now = 0
+
+    def watch(self, between):
+        return quiet(server.watch, self.settings, self.installs, self.cache, Rounds(between), 5, 30,
+                     lambda: self.now)[1]
+
+    def test_an_edit_of_the_record_takes_effect_without_a_restart(self):
+        answered = []
+
+        def between(round):
+            answered.append(self.hosts.path.read_text())
+            if round == 1:
+                # Fixed by removing the entry; the next read is due 30 s on.
+                del self.fakes.configmaps["netinstall-installed"]["data"]["dc-a6-32-00-00-01"]
+                self.now += 5
+            elif round == 2:
+                self.now += 25
+            return round == 3
+
+        lines = self.watch(between)
+        self.assertEqual(answered[0], "dc:a6:32:00:00:02,set:pi-forge-install\n")
+        # Not read again before 30 s.
+        self.assertEqual(answered[1], answered[0])
+        self.assertEqual(answered[2], "dc:a6:32:00:00:01,set:pi-forge-install\ndc:a6:32:00:00:02,set:pi-forge-install\n")
+        records = [line for line in lines if line["event"] == "record"]
+        self.assertEqual([record["invalid"] for record in records], [["dc:a6:32:00:00:01"], []])
+
+    def test_an_unchanged_record_is_logged_once_and_a_failed_read_keeps_it(self):
+        self.fakes.configmaps["netinstall-installed"]["data"] = {}
+
+        def between(round):
+            self.now += 30
+            if round == 2:
+                self.fakes.kube_failures = 1
+            return round == 4
+
+        lines = self.watch(between)
+        self.assertEqual([line["event"] for line in lines if line["event"].startswith("record")],
+                         ["record", "record-unavailable"])
+        self.assertEqual(len(self.hosts.path.read_text().splitlines()), 2)
+
+
+class KubernetesTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.account = Path(temp.name)
+        (self.account / "token").write_text(fake_services.TOKEN + "\n")
+        (self.account / "namespace").write_text("pi-forge")
+        self.fakes = fake_services.Fakes()
+        self.fakes.add_configmap("netinstall-installed")
+        fakes_server = fake_services.start(self.fakes)
+        self.addCleanup(fake_services.stop, fakes_server)
+        self.kube = Kubernetes(self.fakes.base_url, self.account / "token", None, "pi-forge")
+
+    def test_get_and_replace(self):
+        configmap = self.kube.get_configmap("netinstall-installed")
+        configmap["data"] = {"a": "b"}
+        stored = self.kube.replace_configmap(configmap)
+        self.assertEqual(stored["metadata"]["resourceVersion"], "2")
+        self.assertEqual(self.fakes.configmaps["netinstall-installed"]["data"], {"a": "b"})
+        # The old resourceVersion conflicts.
+        with self.assertRaises(Conflict):
+            self.kube.replace_configmap(configmap)
+
+    def test_errors(self):
+        with self.assertRaises(KubernetesError) as error:
+            self.kube.get_configmap("other")
+        self.assertEqual(error.exception.status, 404)
+        self.assertIn("not found", str(error.exception))
+        (self.account / "token").write_text("expired")
+        with self.assertRaises(KubernetesError) as error:
+            self.kube.get_configmap("netinstall-installed")
+        self.assertEqual(error.exception.status, 401)
+        with self.assertRaises(KubernetesError) as error:
+            Kubernetes("http://127.0.0.1:9", self.account / "token", None, "pi-forge").get_configmap("x")
+        self.assertIsNone(error.exception.status)
+
+    def test_in_cluster(self):
+        (self.account / "ca.crt").write_text("")
+        with self.assertRaises(RuntimeError):
+            Kubernetes.in_cluster({}, self.account)
+        with self.assertRaises(RuntimeError):
+            Kubernetes.in_cluster({"KUBERNETES_SERVICE_HOST": "10.43.0.1", "KUBERNETES_SERVICE_PORT": "443"},
+                                  self.account / "absent")
+
+
+class DockerfileTest(unittest.TestCase):
+    def test_the_image_has_every_module_of_the_server(self):
+        server_dir = Path(__file__).resolve().parent
+        copied = {"server": set(), "shared": set()}
+        lines = (server_dir / "Dockerfile").read_text(encoding="utf-8").replace("\\\n", " ").splitlines()
+        for line in lines:
+            if line.startswith("COPY "):
+                words = line.split()
+                source = "shared" if "--from=shared" in words else "server"
+                copied[source] |= {word for word in words if word.endswith(".py")}
+        modules = {path.name for path in server_dir.glob("*.py")
+                   if not path.name.startswith("test_") and path.name != "fake_services.py"}
+        self.assertEqual(copied["server"], modules)
+        # What the server imports from shared/, which must exist there.
+        self.assertEqual(copied["shared"], {"netinstall_devices.py", "imager_cloudinit.py"})
+        for name in copied["shared"]:
+            self.assertTrue((ROOT / "shared" / name).is_file(), name)
 
 
 class InterfaceTest(unittest.TestCase):

@@ -1,28 +1,30 @@
-# Network install server (spike)
+# Network install server
 
-The first step of the Raspberry Pi 4 network install ([#30](https://github.com/NNTin/pi-forge/issues/30)):
-the spike of [#54](https://github.com/NNTin/pi-forge/issues/54). A pod on the cluster node runs dnsmasq as proxyDHCP and
-TFTP server with `hostNetwork`. A Pi 4 that boots from the network loads a stub installer over TFTP, reports to the pod
-over HTTP and powers off or reboots. The stub writes nothing to any disk. Sub-issues #55 to #57 grow this into the real
-installer and server.
+The server of the Raspberry Pi 4 network install ([#30](https://github.com/NNTin/pi-forge/issues/30)): a pod on the
+cluster node runs dnsmasq as proxyDHCP and TFTP server with `hostNetwork`, and an HTTP service. A Pi 4 that boots from
+the network and has a pending install loads [the installer](#the-installer) over TFTP. The installer gets the device's
+settings and its release image from the pod, writes them to the SD card or USB drive and reports back. Every other
+device gets no answer and boots its own disk.
 
-**Tested on one Raspberry Pi 4** (Model B Rev 1.1, bootloader 2025-12-08) on the cluster node's LAN, see
-[Measured on the spare Pi 4](#measured-on-the-spare-pi-4). Only the stub's `reboot` ending ran on the Pi: after
-`poweroff` nobody could have switched it on again.
+**Tested:** the spike of [#54](https://github.com/NNTin/pi-forge/issues/54) on one Raspberry Pi 4, see
+[Measured on the spare Pi 4](#measured-on-the-spare-pi-4); the server of [#57](https://github.com/NNTin/pi-forge/issues/57)
+in unit tests and in CI's container test only, not yet with a Pi or on the cluster. The end-to-end test on the Pi is
+[#58](https://github.com/NNTin/pi-forge/issues/58).
 
 | Path | What it is |
 | --- | --- |
-| `server/` | The container image: Alpine with dnsmasq 2.91 and `pi_forge_netinstall.py` |
+| `server/` | The container image: Alpine with dnsmasq 2.91, Python with PyYAML, the server and the installer |
 | `chart/` | The Helm chart `pi-forge-netinstall`, which [NNTin/lair.nntin.xyz](https://github.com/NNTin/lair.nntin.xyz) deploys |
 | `devices.example.yaml` | The device settings of the Secret, with placeholders only: [The device settings](#the-device-settings) |
-| `../os/nixos/netinstall/` | The stub installer and the installer ([#55](https://github.com/NNTin/pi-forge/issues/55)): `nix build .#packages.aarch64-linux.netinstall-stub` or `.#packages.aarch64-linux.netinstall-installer` in `os/nixos` |
+| `../os/nixos/netinstall/` | The installer ([#55](https://github.com/NNTin/pi-forge/issues/55)): `nix build .#packages.aarch64-linux.netinstall-installer` in `os/nixos` |
 | `../.github/workflows/netinstall.yml` | Builds and tests all of them; publishes the image and the chart from `v*` tags and the nightly only |
 
 ## The server
 
-At start, `pi_forge_netinstall.py serve` reads the IPv4 address of the interface given by the chart's `interface` value,
-copies the stub to the TFTP root, writes its `cmdline.txt` with `pi_forge.server=ADDRESS:PORT`, and starts dnsmasq with
-this configuration (here for an interface with 192.168.1.23/24, with one device):
+`server/pi_forge_netinstall.py serve` runs as root only to start dnsmasq, then as dnsmasq's user (100, group 101). At
+start it reads the IPv4 address of the interface given by the chart's `interface` value (and refuses to start when that
+is not on the chart's `subnet`, if set), copies the installer to the TFTP root, writes its `cmdline.txt` with
+`pi_forge.server=ADDRESS:PORT`, and starts dnsmasq with this configuration (here for an interface with 192.168.1.23/24):
 
 ```ini
 port=0
@@ -34,60 +36,120 @@ log-dhcp
 pid-file=
 dhcp-range=192.168.1.0,proxy
 dhcp-leasefile=/run/pi-forge/dnsmasq.leases
-dhcp-hostsfile=/run/pi-forge/stub-hosts
-dhcp-ignore=tag:!pi-forge-stub
-pxe-service=tag:pi-forge-stub,0,"Raspberry Pi Boot"
+dhcp-hostsfile=/run/pi-forge/install-hosts
+dhcp-ignore=tag:!pi-forge-install
+pxe-service=tag:pi-forge-install,0,"Raspberry Pi Boot"
 enable-tftp
 tftp-root=/srv/tftp
 ```
 
 - **No addresses, no DNS.** `proxy` mode only adds the boot server to the router's DHCP answers; `port=0` turns DNS off.
-- **Only listed devices get an answer.** Until the device Secret exists (#56), the chart's `stub.macs` lists the MACs
-  that get the stub; the server writes them to `stub-hosts` as `MAC,set:pi-forge-stub`. Its default is empty: nobody
-  gets an answer, and every device boots from its own disk. `dhcp-ignore` is needed for that: without it, proxy mode
-  answers every PXE client with an offer without a boot service.
-- **Once per pod start.** After a device's stub-up the server removes it from `stub-hosts` and sends dnsmasq SIGHUP, so
-  its next boot gets no answer and falls back to its own disk (`"event": "stub-done"`).
-- **HTTP.** On the interface's address and `httpPort` (8067): `GET /healthz`, and `GET /stub-up?serial=…&mac=…&uptime=…`,
-  which the stub sends and the pod logs as one JSON line (`"event": "stub-up"`).
+- **Only devices with a pending install get an answer.** `install-hosts` lists them as `MAC,set:pi-forge-install`;
+  `dhcp-ignore` keeps proxy mode from answering every other PXE client with an offer without a boot service. The server
+  rewrites the file whenever that set changes and sends dnsmasq SIGHUP. It starts empty, and stays empty until the server
+  has read the install record: without the record it can't tell an installed device from a new one.
 - **Users.** dnsmasq drops to its user `dnsmasq` after binding. The server follows once dnsmasq started, with no
-  capability left, so that it may signal dnsmasq: the pod may not add `KILL`.
+  capability left, so that it may signal dnsmasq: the pod may not add `KILL`. The chart's `fsGroup` is that user's group,
+  so the server can still read the device Secret and the service account token (measured on the cluster: the kubelet
+  makes them `0440` and `0640`, group 101).
+
+The modules of `server/`: `dnsmasq_config.py` (the configuration and `install-hosts`), `install_state.py` (tokens,
+record, attempts), `kube_api.py` (the ConfigMap through the Kubernetes API), `releases.py` (channels), `image_cache.py`
+(the cache) and `http_service.py`. `fake_services.py` fakes GitHub and the Kubernetes API for the tests and is not in the
+image. The device settings' schema and the cloud-init rendering are `shared/netinstall_devices.py` and
+`shared/imager_cloudinit.py`, which the image build copies from `shared/`:
+`docker build --build-context shared=shared netinstall/server`.
+
+### Who gets an install
+
+A device has a **pending install** when its `install_token` in the [device settings](#the-device-settings) differs from
+the token its install record holds as done. Changing the token installs the device again.
+
+- **The install record** is the ConfigMap `<release>-installed`. Each device has one entry under its MAC, with `-` for
+  `:` as ConfigMap keys need: `{"token_sha256": "…", "attempts": 1, "done": true}`. It holds the token's SHA-256, never
+  the token: the ConfigMap is no Secret. The server reads it at start and writes it through the API, so a pod restart
+  never installs a device again. An entry the server can't read blocks its device until someone fixes or removes it; the
+  server reads the record again every 30 s, so an edit takes effect without a restart.
+- **Attempts.** An attempt is an install the server handed out (`GET /install`). It ends with "done", or it failed: the
+  installer reported the failure, or it never reported and the device asked again. After **three** attempts with the
+  same token that didn't end in "done", the device gets no answer until its token changes. The record holds the attempts
+  too, so a restart gives a failing device no new ones. An attempt that the record can't store is not handed out.
+- **Reports need the token.** "done" and "failed" change nothing, and get `403`, unless they carry the device's current
+  `install_token`: a LAN peer that knows only the MAC can't mark a device installed
+  ([#57](https://github.com/NNTin/pi-forge/issues/57#issuecomment-8201537714)). A report with an old token, from an
+  install that started before the token changed, is refused the same way.
+- **Settings changes.** The server reads the Secret's `devices.yaml` again every 5 s when it changed, as the kubelet
+  updates the mounted Secret within about a minute; no restart is needed. A missing or invalid Secret means no devices:
+  nobody gets an answer until it is valid. The log names each problem's device and field, never a value.
+
+### The HTTP service
+
+On the interface's address and `httpPort` (8067), for clients of the LAN only: any other address gets `403`, besides
+the host firewall's own rule (NNTin/lair.nntin.xyz#31). There is no Service, Ingress or route.
+
+| Request | Answer |
+| --- | --- |
+| `GET /healthz` | `200` while dnsmasq runs; not logged |
+| `GET /install?mac=…&serial=…` | The device's install, see [the pod's HTTP interface](#the-pods-http-interface) |
+| `GET /images/SHA256/NAME.img.xz?mac=…` | The image of an install, from the cache |
+| `POST /install/done`, `POST /install/failed` | The installer's reports |
+
+**Channels.** `channel` is a `v*` tag, `nightly`, or `latest`: the newest published `v*` release by `published_at`,
+as the website chooses its release. The pi-forge releases are prereleases, so GitHub's own latest release doesn't apply.
+The server reads a channel's release from the GitHub API without credentials and keeps it for 5 minutes. From the
+release it takes the image's `.img.xz` asset, its SHA-256 from `SHA256SUMS`, and `extract_sha256` and `extract_size`
+from the Imager manifest that lists it; the manifests are checked against `SHA256SUMS` too. A release without the image
+(such as v0.2.0 and older for the current image names) is no install: `404` with the reason. GitHub unreachable is `503`,
+which the installer tries again, and costs no attempt.
+
+**The image cache** is an `emptyDir` (`cache.sizeLimit`):
+
+- The first request for an image, `GET /install`, starts its download from the release. Every later request shares
+  that one download, while it runs and after.
+- The download is checked against `SHA256SUMS` while it arrives, and becomes the cached file only when size and hash
+  match. Readers get the bytes as they arrive, except the last one, which comes only after the check: the installer
+  gives up after a minute without data, which a whole download would exceed, and a download that doesn't match ends
+  every transfer short, so no installer gets a complete image that wasn't checked. It also checks `extract_sha256` of
+  what it wrote.
+- An image stays cached while a device that was handed it has not finished: its install is pending, or its last
+  attempt still runs. The others are dropped once nobody reads them: an install done, a last attempt that reported its
+  failure, a new token, a new nightly, a channel that moved on.
+- The cache never holds more than `cache.sizeLimit`, past which the kubelet would evict the pod: an install whose image
+  doesn't fit gets `507`. A new pod, or a restarted container, starts with an empty cache.
+
+**Logs.** One JSON line per request (`"event": "request"`) with the method, path, client, status and the device key,
+and what the request did: the release and attempt of an install, the bytes of an image, whether "done" was recorded, the
+reason of a failure. The server never logs a token, a password hash, a Wi-Fi network or passphrase, or a key, and
+neither do its errors; the cloud-init files go to the installer only.
 
 ## The chart
 
-Values: `image`, `imagePullSecrets`, `interface` (required), `httpPort` (8067), `devicesSecret` (optional: the pod starts
-without it), `cache.sizeLimit` (an `emptyDir`), `stub.macs`, `stub.after` (`poweroff`, the default, or `reboot`). The pod:
+Values: `image` (`repository`, `tag`, `digest`), `imagePullSecrets`, `nodeSelector`, `interface` (required), `subnet`
+(optional), `httpPort` (8067), `devicesSecret` (optional: the pod starts without it), `cache.sizeLimit` (the `emptyDir`
+and the server's limit). The pod:
 
 - runs with `hostNetwork`, one replica and `strategy: Recreate`;
 - drops every capability and adds `NET_BIND_SERVICE`, `NET_RAW`, `NET_ADMIN`, `SETUID` and `SETGID`, with a read-only
   root file system and no privilege escalation. Each of the five is needed: without any one of them dnsmasq does not
   start (measured);
+- has `fsGroup: 101` and mounts the Secret with mode `0440`, so that the server reads it as dnsmasq's user;
 - uses `emptyDir`, Secret and projected volumes only.
 
 The install record, ConfigMap `<release>-installed`, has no `data` in the chart and the annotation
-`helm.sh/resource-policy: keep`. The server's service account may get and update that ConfigMap and nothing else.
+`helm.sh/resource-policy: keep`: an upgrade never changes what the server recorded, and Helm keeps it on uninstall. The
+server's service account may get and update that ConfigMap and nothing else.
 
 Deploy it from a working tree as `docs/pi-forge/deployment.md` in NNTin/lair.nntin.xyz describes: suspend the
 HelmRelease first, use the release name `netinstall` and the namespace `pi-forge`. The deploy role cannot scale; to stop
-the pod, uninstall the release.
-
-## The stub installer
-
-Built from the rpi4 image configuration of the flake, so it has the images' vendor kernel and firmware:
-`start4.elf`, `fixup4.dat`, the `bcm2711-*.dtb` device trees, `config.txt`, `kernel8.img` (gzip), `initrd.img` and
-`cmdline.txt`. The initramfs runs `stub-init.sh`: it waits for `eth0` (its driver is built into the kernel), gets an
-address with `udhcpc`, sends `/stub-up` with the serial number from the device tree, the MAC of `eth0` and its uptime,
-and then does what `pi_forge.after` on its command line says: `poweroff` or `reboot`. It restarts on a kernel panic
-(`panic=10`).
+the pod, uninstall the release. Every upgrade empties the image cache.
 
 ## The installer
 
 The installer ([#55](https://github.com/NNTin/pi-forge/issues/55)) writes a pi-forge release image and its cloud-init
-files to a Pi 4's SD card or USB drive. It has the stub's boot files (`boot-files.nix`) with its own initramfs
+files to a Pi 4's SD card or USB drive. It has the Pi 4 boot files of `boot-files.nix` with its own initramfs
 (`installer-initrd.nix`): `installer-init.sh` as `/init`, static busybox, the static Go program `pi-forge-install`
 (`pi-forge-install/`, standard library only) and the kernel modules the kernel doesn't have built in (`mmc_block`,
-`nls_cp437`, `nls_iso8859-1` for the rpi4 kernel). It is no release asset: the server image ships the stub until the
-server serves installs ([#57](https://github.com/NNTin/pi-forge/issues/57)), which then ships the installer instead.
+`nls_cp437`, `nls_iso8859-1` for the rpi4 kernel). It is no release asset: the server image serves it over TFTP.
 
 It holds no secrets and no device identity. It gets the device's settings from the pod over the LAN at install time,
 keeps them in RAM only, and prints none of their values: the cloud-init files hold the password hash and the Wi-Fi
@@ -95,7 +157,7 @@ passphrase.
 
 What it does:
 
-1. **Address.** `/init` loads the modules, waits for `eth0` and gets an address with `udhcpc`, as the stub does.
+1. **Address.** `/init` loads the modules, waits for `eth0` and gets an address with `udhcpc`.
 2. **Settings.** It asks the pod for this device's install, by the MAC of `eth0`: the device key of #54.
 3. **Disk.** It waits until the disks have stayed the same for 5 s (30 s at most) and takes the one disk of the kind the
    settings name: `sd` is an `mmcblk` disk whose card type is `SD`, `usb` is an `sd*` disk on a USB bus. A disk of size
@@ -125,17 +187,18 @@ can't record "done", the installer treats that as a failure too: rebooting would
 ### The pod's HTTP interface
 
 The installer talks only to the server on its kernel command line (`pi_forge.server=ADDRESS:PORT`) and fetches nothing
-from anywhere else. It follows a redirect only to that same server, and fails on any other. The server ([#57](https://github.com/NNTin/pi-forge/issues/57)) serves:
+from anywhere else. It follows a redirect only to that same server, and fails on any other. The server serves:
 
 - `GET /install?mac=dc:a6:32:04:aa:0e&serial=10000000ad0e968c`: the device's install, as JSON. `serial` is for the log;
-  the MAC is the key. A device without a pending install gets `404` and a line of text, which becomes the reason. A `5xx`
-  answer is tried again, 5 times, 3 s apart.
+  the MAC is the key. A device without a pending install gets `404` and a line of text, which becomes the reason: not in
+  the settings, installed with its token, or three failed attempts. A `5xx` answer is tried again, 5 times, 3 s apart:
+  `503` while the server can't reach GitHub or the install record, `507` when the image doesn't fit the cache.
 
   ```json
   {
     "token": "Xq3dV0yJmB7nT2sKpLw9aA",
     "image": {
-      "url": "/images/pi-forge-nixos-ao-rpi4.img.xz",
+      "url": "/images/<SHA-256 of the .img.xz>/pi-forge-nixos-ao-rpi4.img.xz?mac=dc:a6:32:04:aa:0e",
       "extract_sha256": "<64 lower-case hex digits, from the Imager manifest>",
       "extract_size": 4294967296
     },
@@ -155,15 +218,23 @@ from anywhere else. It follows a redirect only to that same server, and fails on
     `user-data`, `network-config` and `meta-data`, each at most 1 MiB.
   - Unknown fields are refused: the installer and the server ship in one image.
 - `POST /install/done` with `{"mac": "...", "serial": "...", "token": "..."}`: the install is on the disk. Any `2xx`
-  answer counts.
+  answer counts. `403` when the token is not the device's current `install_token`.
 - `POST /install/failed` with `{"mac": "...", "serial": "...", "token": "...", "reason": "..."}`: the install failed.
-  `token` is empty when the installer failed before it had settings. The reason is one readable line, such as
+  `token` is empty when the installer failed before it had settings; a non-empty one must be the device's current
+  `install_token`. The reason is one readable line, such as
   `refused: there are 2 USB drives (sda, sdb); leave only the target USB drive connected`.
 
 Both reports are JSON (`Content-Type: application/json`) and are tried again like `GET /install`.
 
 ### Tests
 
+- The server's unit tests (`server/test_*.py`, run by `shared/run-tests.py`): the token logic and its record, a pod
+  restart, the failure limit, the Secret's changes, channel resolution and the cache against a fake GitHub, the
+  Kubernetes client against a fake API, the dnsmasq configuration, and the HTTP service end to end, with a check that no
+  secret value reaches the log. The chart's (`chart/test_chart.py`) render it with `helm template`.
+- `netinstall.yml`'s container test starts the image on the runner as the chart starts it, against
+  `fake_services.py` over TLS: the ports, the installer over TFTP, `GET /install`, the image against `SHA256SUMS`, a
+  refused and an accepted "done", the record, and a restart that answers the installed device no more.
 - `pi-forge-install`'s unit tests run in its Nix build: the settings' checks, the pod client against a fake pod, the disk
   scan on a fake `/sys/block`, the refusals, the write and read-back check, the stall watchdog and `run`'s failure
   reports.
@@ -193,7 +264,7 @@ python3 shared/netinstall_devices.py check ~/.config/pi-forge/devices.yaml
 
 It lists the devices, or names the device and the field of each problem. It never prints a password hash, a Wi-Fi
 network or passphrase, an install token or a key. `shared/netinstall_devices.py` holds the schema; the server reads the
-Secret with it from [#57](https://github.com/NNTin/pi-forge/issues/57) on.
+Secret with it.
 
 `defaults` holds what devices share, `devices` each device by its key, the MAC of its Ethernet port in lower case and
 quoted ([#54](https://github.com/NNTin/pi-forge/issues/54)). A device's own value replaces the default as a whole, all of
@@ -230,6 +301,9 @@ NixOS images apply the hostname, the user, its keys and sudo choice, and the Wi-
 `timezone`, `keyboard`, `packages` or `runcmd` (`os/nixos/modules/base.nix`), the same as with Imager.
 
 ## Measured on the spare Pi 4
+
+With the spike's stub installer, since replaced by the installer: it reported to the pod over HTTP and rebooted, and
+wrote to no disk.
 
 Raspberry Pi 4 Model B Rev 1.1 (`c03111`), bootloader 2025-12-08 (`2226a853`), Raspberry Pi OS on its SD card, wired
 to the router's LAN with the cluster node (192.168.0.0/24). Times are from `systemctl reboot` until SSH answers again,
@@ -278,7 +352,7 @@ boot.
 
 ## Publishing
 
-`netinstall.yml` builds the stub, the image and the chart on every pull request and pushes nothing. Only these runs
+`netinstall.yml` builds the installer, the image and the chart on every pull request and pushes nothing. Only these runs
 publish, after every job passed:
 
 - a `vX.Y.Z` tag push, as version `X.Y.Z`;

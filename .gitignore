@@ -4,5 +4,5 @@ site/generated/
 node_modules/
 __pycache__/
 *.py[cod]
-netinstall/server/stub/*
-!netinstall/server/stub/.keep
+netinstall/server/installer/*
+!netinstall/server/installer/.keep
