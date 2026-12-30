@@ -113,6 +113,35 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # The installer (pi-forge#55): the same boot files with the installer's
+  # initramfs. The build runs pi-forge-install's unit tests on ARM. The
+  # server image ships the stub until the server serves installs (#57), so
+  # this only builds it; nixos check boots it in VMs.
+  installer:
+    name: Build the installer
+    needs: source
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: cachix/install-nix-action@v32
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            accept-flake-config = true
+
+      - name: Build the installer from the flake
+        working-directory: os/nixos
+        run: |
+          set -euo pipefail
+          nix build --print-build-logs --out-link installer .#packages.aarch64-linux.netinstall-installer
+          for file in start4.elf fixup4.dat bcm2711-rpi-4-b.dtb config.txt kernel8.img initrd.img cmdline.txt; do
+            test -s "installer/$file"
+          done
+          ls -lL installer/
+          du -shL installer/
+
   chart:
     name: Check the Helm chart
     needs: source
@@ -251,7 +280,7 @@ jobs:
   # left as it is, and so is `deploy`.
   publish:
     name: Publish the server image and chart
-    needs: [source, stub, chart, image]
+    needs: [source, stub, installer, chart, image]
     if: needs.source.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20

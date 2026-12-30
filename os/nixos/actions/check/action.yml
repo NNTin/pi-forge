@@ -25,8 +25,10 @@ runs:
           nix eval --raw ".#images.${image}.drvPath" >/dev/null
           echo "evaluated ${image}"
         done
-        nix eval --raw .#packages.aarch64-linux.netinstall-stub.drvPath >/dev/null
-        echo "evaluated netinstall-stub"
+        for package in netinstall-stub netinstall-installer; do
+          nix eval --raw ".#packages.aarch64-linux.${package}.drvPath" >/dev/null
+          echo "evaluated ${package}"
+        done
 
     - name: Boot a NixOS VM with Raspberry Pi Imager settings
       shell: bash
@@ -75,3 +77,8 @@ runs:
       shell: bash
       working-directory: os/nixos
       run: nix build --print-build-logs --no-link .#checks.x86_64-linux.ao-service-vm
+
+    - name: Install a test image in VMs with the network installer, and refuse unsafe disks
+      shell: bash
+      working-directory: os/nixos
+      run: nix build --print-build-logs --no-link .#checks.x86_64-linux.netinstall-installer-vm

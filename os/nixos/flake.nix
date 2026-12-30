@@ -95,12 +95,21 @@
         ) names
       );
 
-      # The stub installer of the network install spike (pi-forge#54), from
-      # the kernel and firmware of the rpi4 images. CI builds it on ARM and
-      # puts it into the server image (netinstall/).
-      packages.aarch64-linux.netinstall-stub = import ./netinstall/stub.nix {
-        inherit lib;
-        inherit (self.nixosConfigurations.rpi4-base) pkgs config;
+      # The network install's boot files for the Pi 4, from the kernel and
+      # firmware of the rpi4 images; CI builds both on ARM (netinstall/).
+      packages.aarch64-linux = {
+        # The stub installer of the spike (pi-forge#54), which the server
+        # image ships until the server serves installs (pi-forge#57).
+        netinstall-stub = import ./netinstall/stub.nix {
+          inherit lib;
+          inherit (self.nixosConfigurations.rpi4-base) pkgs config;
+        };
+        # The installer (pi-forge#55): writes a release image and its
+        # cloud-init files to the SD card or USB drive.
+        netinstall-installer = import ./netinstall/installer.nix {
+          inherit lib;
+          inherit (self.nixosConfigurations.rpi4-base) pkgs config;
+        };
       };
 
       checks.x86_64-linux =
@@ -130,6 +139,25 @@
             );
           };
           ao-service-vm = pkgs.testers.runNixOSTest (import ./tests/ao-service-vm.nix { });
+          # The installer's initramfs, built for QEMU's x86_64 kernel and its
+          # virtual network and disk drivers, against a fake pod.
+          netinstall-installer-vm =
+            let
+              kernel = pkgs.linuxPackages.kernel;
+            in
+            pkgs.testers.runNixOSTest (
+              import ./tests/netinstall-installer-vm.nix {
+                inherit kernel;
+                initrd = import ./netinstall/installer-initrd.nix {
+                  inherit lib pkgs kernel;
+                  extraModules = [
+                    "virtio_pci"
+                    "virtio_net"
+                    "sdhci_pci"
+                  ];
+                };
+              }
+            );
           emeet-onvif-bridge = import ./tests/emeet-onvif-bridge.nix {
             inherit lib pkgs;
             configurations = lib.genAttrs [ "rpi3-emeet" "rpi4-emeet" ] (
