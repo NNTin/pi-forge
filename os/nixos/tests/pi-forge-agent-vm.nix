@@ -107,8 +107,18 @@ in
             machine.wait_for_unit("multi-user.target")
             assert machine.succeed("systemctl is-enabled pi-forge-agent.path").strip() == "enabled"
             machine.succeed("systemctl is-active pi-forge-agent.path")
-            # No [Install] of its own: only the path unit starts it.
-            assert machine.succeed("systemctl is-enabled pi-forge-agent.service || true").strip() == "static"
+            # Nothing wants the service: only the path unit starts it. (NixOS
+            # links its units from the store, so is-enabled doesn't say
+            # "static" as on Raspberry Pi OS.)
+            unit = dict(
+                line.split("=", 1)
+                for line in machine.succeed(
+                    "systemctl show pi-forge-agent.service -p WantedBy -p RequiredBy -p UpheldBy -p TriggeredBy"
+                ).splitlines()
+            )
+            assert unit == {
+                "WantedBy": "", "RequiredBy": "", "UpheldBy": "", "TriggeredBy": "pi-forge-agent.path"
+            }, unit
             machine.fail("systemctl is-active pi-forge-agent.service")
             # Never part of the boot: nothing the boot waits for needs it.
             assert "pi-forge-agent.service" not in machine.succeed(
