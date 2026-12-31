@@ -297,8 +297,8 @@ class Device:
 def install_reasons(settings_state, view, report):
     """Why a device can't be network installed; empty when it can. It can
     when the device view lists it with valid settings, and the agent's last
-    report shows a Pi 4 with its wired link up and its boot order network
-    first."""
+    report shows a Pi 4 by its model, with its wired link up and its boot
+    order network first. A report without a model can't show a Pi 4."""
     reasons = []
     if view is None:
         reasons.append("not in the device settings")
@@ -309,7 +309,10 @@ def install_reasons(settings_state, view, report):
         return tuple(reasons)
     if report.pi3:
         reasons.append("a Raspberry Pi 3: network install is for the Pi 4 only")
-    elif report.model and not report.model.startswith(PI4_MODEL):
+    elif not report.model:
+        # Fail closed: only the board's own model says that it is a Pi 4.
+        reasons.append("board model unknown")
+    elif not report.model.startswith(PI4_MODEL):
         reasons.append("not a Raspberry Pi 4")
     if not report.wired:
         reasons.append("Wi-Fi only" if report.wifi else "no wired link up")
@@ -428,7 +431,14 @@ class OnceLog:
 class ReleaseList:
     """The v* tags of the published releases, newest first, from GitHub
     without credentials, kept for ttl seconds: {tag: image asset names}.
-    None when GitHub can't be reached and nothing was read before."""
+    None when GitHub can't be reached and nothing was read before.
+
+    As Releases does for a release's commit (releases.py), one request
+    refreshes the list and the others meanwhile get the list read before:
+    nobody waits for GitHub while holding the lock."""
+
+    # After a failed read, try again this many seconds later at most.
+    RETRY = 60
 
     def __init__(self, github, ttl=300, clock=time.monotonic, log=None):
         self.github, self.ttl, self.clock, self.log = github, ttl, clock, log
@@ -440,27 +450,34 @@ class ReleaseList:
             now = self.clock()
             if self.expires is not None and now < self.expires:
                 return self.tags
-            try:
-                releases = list_releases(self.github)
-            except ReleaseError as error:
-                if self.log:
-                    self.log("releases-unavailable", error=str(error))
-                # Try again in a minute; the last list read stays in use.
-                self.expires = now + min(self.ttl, 60)
-                return self.tags
-            published = [release for release in releases
-                         if not release.get("draft") and release.get("published_at")
-                         and netinstall_devices.CHANNEL.fullmatch(str(release.get("tag_name", "")))
-                         and str(release["tag_name"]).startswith("v")]
-            published.sort(key=lambda release: (release["published_at"], release.get("id", 0)), reverse=True)
-            self.tags = {
-                release["tag_name"]: frozenset(
-                    asset["name"] for asset in release.get("assets") or []
-                    if isinstance(asset, dict) and isinstance(asset.get("name"), str))
-                for release in published
-            }
-            self.expires = now + self.ttl
-            return self.tags
+            # This request refreshes; the others get the last list until it is done.
+            self.expires = now + min(self.ttl, self.RETRY)
+            cached = self.tags
+        try:
+            releases = list_releases(self.github)
+        except ReleaseError as error:
+            if self.log:
+                self.log("releases-unavailable", error=str(error))
+            return cached
+        tags = published_tags(releases)
+        with self.lock:
+            self.tags, self.expires = tags, self.clock() + self.ttl
+        return tags
+
+
+def published_tags(releases):
+    """{tag: image asset names} of the published v* releases of GitHub's list, newest first."""
+    published = [release for release in releases
+                 if not release.get("draft") and release.get("published_at")
+                 and netinstall_devices.CHANNEL.fullmatch(str(release.get("tag_name", "")))
+                 and str(release["tag_name"]).startswith("v")]
+    published.sort(key=lambda release: (release["published_at"], release.get("id", 0)), reverse=True)
+    return {
+        release["tag_name"]: frozenset(
+            asset["name"] for asset in release.get("assets") or []
+            if isinstance(asset, dict) and isinstance(asset.get("name"), str))
+        for release in published
+    }
 
 
 class Control:

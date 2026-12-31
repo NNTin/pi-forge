@@ -606,6 +606,8 @@ answers are JSON and unsigned. Nothing secret goes either way but the proof, whi
   `model`, the board as `/proc/device-tree/model` names it, such as `Raspberry Pi 4 Model B Rev 1.1`; `links`, each with
   `kind` (`wired` or `wifi`) and `up` (`true` or `false`), and no network name; `boot_order`, the EEPROM's
   `BOOT_ORDER` such as `0xf412`. Network first is a lowest digit of 2. The page ignores everything else in a report.
+  Only a `model` of `Raspberry Pi 4 …` makes a device a Pi 4: without `model` the board is unknown, and the page
+  offers the device no rollout.
 - **Logs.** One line per request, with the key's fingerprint and status, the MACs and host name of an enrollment,
   whether it carried a valid proof, and the device and result of a command; never the proof.
 
