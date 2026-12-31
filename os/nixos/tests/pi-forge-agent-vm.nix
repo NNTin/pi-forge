@@ -133,7 +133,7 @@ in
         )
         pi.wait_for_unit("pi-forge-agent.service")
         server.wait_until_succeeds(
-            f"curl -sf http://127.0.0.1:${toString port}/fake/state | jq -e '.agents | length == 1'", timeout=60
+            "curl -sf http://127.0.0.1:${toString port}/fake/state | jq -e '.agents | length == 1'", timeout=60
         )
         (fingerprint,) = state()["agents"]
         agent = reported(fingerprint)
@@ -164,7 +164,7 @@ in
         boot = pi.succeed("cat /proc/sys/kernel/random/boot_id")
         command = control("/fake/rollout", {"mac": mac, "token": "pi-forge-agent-vm-rollout"})["id"]
         server.wait_until_succeeds(
-            f"curl -sf http://127.0.0.1:${toString port}/fake/state | jq -e '.answers | length == 1'", timeout=120
+            "curl -sf http://127.0.0.1:${toString port}/fake/state | jq -e '.answers | length == 1'", timeout=120
         )
         (answer,) = state()["answers"]
         assert answer == {
