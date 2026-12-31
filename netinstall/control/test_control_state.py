@@ -7,6 +7,7 @@ import hashlib
 import json
 from pathlib import Path
 import sys
+import threading
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -315,8 +316,12 @@ class InstallReasonsTest(unittest.TestCase):
 
     def test_installable(self):
         self.assertEqual(self.reasons(), ())
-        # Without a model, the device settings' Pi 4 image stands.
-        self.assertEqual(self.reasons(model=""), ())
+
+    def test_without_a_model_the_board_is_unknown(self):
+        # Fail closed: the device settings' Pi 4 image doesn't make the board a Pi 4.
+        self.assertEqual(self.reasons(model=""), ("board model unknown",))
+        without = {name: value for name, value in report().items() if name != "model"}
+        self.assertEqual(install_reasons("valid", self.view[ONE], Report.of(without, "t")), ("board model unknown",))
 
     def test_not_in_the_device_settings(self):
         self.assertEqual(self.reasons(view=IMAGER), ("not in the device settings",))
@@ -696,6 +701,54 @@ class ReleaseListTest(unittest.TestCase):
         self.github.failing = True
         self.now = 400
         self.assertIn("v0.3.1", self.list.get())
+
+
+class SlowReleaseListTest(unittest.TestCase):
+    """A slow GitHub holds up one request only: the one that refreshes."""
+
+    def setUp(self):
+        self.now = 0.0
+        self.github = FakeGitHub()
+        self.list = ReleaseList(self.github, ttl=300, clock=lambda: self.now)
+        self.entered, self.release = threading.Event(), threading.Event()
+        answer = self.github.api_json
+
+        def slow(path, missing=(404,)):
+            self.entered.set()
+            self.assertTrue(self.release.wait(10))
+            return answer(path, missing)
+
+        self.github.api_json = slow
+
+    def refresh_in_background(self):
+        results = []
+        thread = threading.Thread(target=lambda: results.append(self.list.get()))
+        thread.start()
+        self.assertTrue(self.entered.wait(10))
+        return thread, results
+
+    def test_others_get_the_list_read_before(self):
+        self.release.set()
+        before = self.list.get()
+        self.release.clear()
+        self.entered.clear()
+        self.now = 300
+        thread, results = self.refresh_in_background()
+        # The refresh waits for GitHub; this request doesn't, and gets the last list.
+        self.assertIs(self.list.get(), before)
+        self.release.set()
+        thread.join(10)
+        self.assertEqual(list(results[0]), ["v0.3.1", "v0.3.0"])
+        self.assertEqual(self.github.requests, 2)
+
+    def test_before_the_first_read_others_get_none(self):
+        thread, results = self.refresh_in_background()
+        self.assertIsNone(self.list.get())
+        self.release.set()
+        thread.join(10)
+        self.assertIn("v0.3.1", results[0])
+        self.assertIn("v0.3.1", self.list.get())
+        self.assertEqual(self.github.requests, 1)
 
 
 class OnceLogTest(unittest.TestCase):
