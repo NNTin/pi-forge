@@ -43,3 +43,21 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- define "netinstall.approvals" -}}
 {{ .Release.Name }}-approvals
 {{- end }}
+
+{{/* The control page's objects: its Deployment, Service, service account and Role. */}}
+{{- define "netinstall.control" -}}
+{{ .Release.Name }}-control
+{{- end }}
+
+{{- define "netinstall.controlSelector" -}}
+app.kubernetes.io/name: pi-forge-control
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}
+
+{{- define "netinstall.controlImage" -}}
+{{- if .Values.control.image.digest -}}
+{{ .Values.control.image.repository }}@{{ .Values.control.image.digest }}
+{{- else -}}
+{{ .Values.control.image.repository }}:{{ .Values.control.image.tag | default .Chart.AppVersion }}
+{{- end -}}
+{{- end }}
