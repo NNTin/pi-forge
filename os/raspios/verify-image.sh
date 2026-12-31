@@ -1,18 +1,22 @@
 #!/bin/bash
 # Check a built Raspberry Pi OS image before it is published. Run as root.
 #
-#   verify-image.sh IMAGE.img.xz ao|emeet
+#   verify-image.sh IMAGE.img.xz ao|emeet NAME RELEASE COMMIT
 #
-# The checks that the NixOS images pass too are in shared/image-checks.sh.
+# NAME, RELEASE and COMMIT are what the image identity must say: the image's
+# name, the release it was built for and the pi-forge commit. The checks that the NixOS images pass too are in shared/image-checks.sh.
 set -euo pipefail
 
-if [[ $# != 2 || ( "$2" != ao && "$2" != emeet ) ]]; then
-	echo "Usage: $0 IMAGE.img.xz ao|emeet" >&2
+if [[ $# != 5 || ( "$2" != ao && "$2" != emeet ) ]]; then
+	echo "Usage: $0 IMAGE.img.xz ao|emeet NAME RELEASE COMMIT" >&2
 	exit 2
 fi
 
 image="$(realpath "$1")"
 variant="$2"
+name="$3"
+release="$4"
+commit="$5"
 script_dir="$(dirname "$(realpath "$0")")"
 # shellcheck source-path=SCRIPTDIR source=../../shared/image-checks.sh
 . "$script_dir/../../shared/image-checks.sh"
@@ -24,6 +28,10 @@ mount_at "$root" -o ro,noload "${loop}p2"
 
 [[ -f "$root/etc/os-release" ]] || fail "no /etc/os-release: this is not a Raspberry Pi OS root"
 check_no_device_identity "$root"
+check_image_identity "$root" /etc/pi-forge/image.json "$name" "$release" "$commit"
+# The agent reads a Pi 4's boot order with it (pi-forge#89).
+[[ -f "$root/usr/bin/vcgencmd" && -x "$root/usr/bin/vcgencmd" ]] || fail "vcgencmd is missing"
+echo "ok: vcgencmd is in /usr/bin"
 
 # require_no_account NAME: the image has no account of that name.
 require_no_account() {

@@ -3,9 +3,11 @@ name: Build the images of one OS
 # Called by images.yml, once per OS, with the same four jobs for both:
 #   check    the unit tests and the checks of the OS; it also reads the build
 #            matrix, os/<os>/matrix.json;
-#   build    one job per matrix entry: builds IMAGE.img.xz and uploads it once,
-#            with its checksum line, as the artifact image-<os>-IMAGE;
-#   verify   one job per matrix entry: downloads the image and checks it;
+#   build    one job per matrix entry: builds IMAGE.img.xz with its image
+#            identity, and uploads it once, with its checksum line, as the
+#            artifact image-<os>-IMAGE;
+#   verify   one job per matrix entry: downloads the image and checks it,
+#            its identity included;
 #   package  writes the Imager manifest of the OS and its part of SHA256SUMS,
 #            and uploads both as the artifact package-<os>.
 # With `build` false, only check runs.
@@ -22,7 +24,7 @@ on:
         type: string
         required: true
       tag:
-        description: The release tag in the manifest's names and download URLs.
+        description: The release tag in the manifest's names and download URLs, and in the image identity.
         type: string
         required: true
       build:
@@ -102,6 +104,19 @@ jobs:
           name: ${{ inputs.emeet-pixyd-artifact }}
           path: emeet-pixyd-artifact
 
+      # /etc/pi-forge/image.json of the image (pi-forge#89): its name, the
+      # release it is built for, the commit and the time the build started.
+      # The same for every device: nothing of a device is in it.
+      - name: Write the image identity
+        env:
+          IMAGE: ${{ matrix.image }}
+          TAG: ${{ inputs.tag }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          python3 shared/image_identity.py write "$RUNNER_TEMP/image.json" --name "$IMAGE" --release "$TAG" \
+            --commit "$COMMIT" --built "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
       - uses: ./os/raspios/actions/build
         if: inputs.os == 'raspios'
         with:
@@ -109,6 +124,7 @@ jobs:
           board: ${{ matrix.board }}
           ao-artifact: ao-artifact
           emeet-pixyd: emeet-pixyd-artifact
+          identity: ${{ runner.temp }}/image.json
           output: release/${{ matrix.image }}.img.xz
       - uses: ./os/nixos/actions/build
         if: inputs.os == 'nixos'
@@ -117,6 +133,7 @@ jobs:
           board: ${{ matrix.board }}
           ao-artifact: ao-artifact
           emeet-pixyd: emeet-pixyd-artifact
+          identity: ${{ runner.temp }}/image.json
           output: release/${{ matrix.image }}.img.xz
 
       - name: Write the checksum line
@@ -167,12 +184,18 @@ jobs:
           image: release/${{ matrix.image }}.img.xz
           variant: ${{ matrix.variant }}
           board: ${{ matrix.board }}
+          name: ${{ matrix.image }}
+          release: ${{ inputs.tag }}
+          commit: ${{ github.sha }}
       - uses: ./os/nixos/actions/verify
         if: inputs.os == 'nixos'
         with:
           image: release/${{ matrix.image }}.img.xz
           variant: ${{ matrix.variant }}
           board: ${{ matrix.board }}
+          name: ${{ matrix.image }}
+          release: ${{ inputs.tag }}
+          commit: ${{ github.sha }}
 
   package:
     name: Package
