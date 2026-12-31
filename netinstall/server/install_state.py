@@ -126,6 +126,19 @@ class Install:
         return cls(**{name: value[name] or "" for name in cls.FIELDS})
 
 
+class _Changed(Exception):
+    """The entry is not the one use_proof left any more."""
+
+
+@dataclass(frozen=True)
+class UsedProof:
+    """An enrollment proof that use_proof used: the device, and its entry as
+    use_proof wrote it, without the proof's hash."""
+
+    mac: str
+    entry: object
+
+
 @dataclass(frozen=True)
 class Entry:
     """A device's install record."""
@@ -589,8 +602,9 @@ class Installs:
             return entry.attempts
 
     def use_proof(self, proof):
-        """The device whose install handed out the enrollment proof, which is
-        then used up; None for a proof no install handed out, or one used."""
+        """The UsedProof of the install that handed out the enrollment proof,
+        which is then used up; None for a proof no install handed out, or one
+        used."""
         with self.lock:
             self._ready()
             digest = token_sha256(proof)
@@ -599,20 +613,28 @@ class Installs:
             if not matches:
                 return None
             mac = matches[0]
-            self._update(mac, lambda entry: replace(entry, proof_sha256=""))
-            return mac
+            entry = self._update(mac, lambda entry: replace(entry, proof_sha256=""))
+            return UsedProof(mac, entry)
 
-    def restore_proof(self, mac, proof):
-        """Give the device's entry the enrollment proof back, after use_proof,
-        unless an install handed out a newer one since; Unavailable when the
-        record can't be written."""
+    def restore_proof(self, used, proof):
+        """Give the entry the enrollment proof back that use_proof used, while
+        it is still the entry use_proof left: the same attempt, and nothing
+        newer, such as another attempt with or without a proof, a new token
+        or a report. Unavailable when the record can't be written."""
+        digest = token_sha256(proof)
+
+        def restore(entry):
+            if entry != used.entry:
+                raise _Changed()
+            return replace(entry, proof_sha256=digest)
+
         with self.lock:
-            entry = self.record.entries.get(mac)
-            if entry is None or entry.proof_sha256:
+            if self.record.entries.get(used.mac) != used.entry:
                 return
-            digest = token_sha256(proof)
-            self._update(mac, lambda entry: entry if entry is None or entry.proof_sha256
-                         else replace(entry, proof_sha256=digest))
+            try:
+                self._update(used.mac, restore)
+            except _Changed:
+                pass
 
     def rollout_command(self, mac):
         """The id of the command "reboot for install" for the device: the

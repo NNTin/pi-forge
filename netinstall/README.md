@@ -593,7 +593,8 @@ answers are JSON and unsigned. Nothing secret goes either way but the proof, whi
   The proof is new for every install, 256 random bits, and the record keeps its SHA-256 only, with the device's entry.
   An enroll with it approves the key for that device, once: the record forgets the hash then, and a new install hands
   out a new proof. When the server can't store the key after that, it puts the hash back, so the agent's next try is
-  approved by it. With the agent off, the user-data is exactly Imager's.
+  approved by it, but only while the device's entry is still that of the same attempt: after a newer attempt, with or
+  without the agent, a new token or a report, the proof stays used. With the agent off, the user-data is exactly Imager's.
 - **The agents**, ConfigMap `<release>-agents`, which only the server writes: one key per fingerprint,
   `{"public_key": "…", "macs": […], "hostname": "…", "enrolled": "…", "proof_device": "dc:a6:32:…" or null, "report":
   {…} or null, "reported": "…" or null}`, with the server's times. A key's device is that of its proof, or else the one

@@ -416,7 +416,8 @@ class DeviceApi:
             # The MACs choose the device of a key that the control page
             # approved: they are what it approved, so they never change.
             raise Refused(HTTPStatus.CONFLICT, "the MACs of an enrolled key don't change; enroll a new key")
-        proof_device = self.installs.use_proof(proof) if proof is not None else None
+        used = self.installs.use_proof(proof) if proof is not None else None
+        proof_device = used.mac if used else None
         if proof is not None:
             request.fields["proof_valid"] = proof_device is not None
         agent = current or Agent(public_key=value["public_key"], macs=(), hostname="", enrolled=utc(self.clock()))
@@ -438,10 +439,10 @@ class DeviceApi:
         try:
             self._store(key, agent)
         except Unavailable:
-            if proof_device is not None:
+            if used is not None:
                 # The proof was used for a key that isn't stored: give it
                 # back, so that the agent's next try is approved by it.
-                self._restore_proof(proof_device, proof)
+                self._restore_proof(used, proof)
             raise
         return self._enrolled(request, key)
 
@@ -501,12 +502,12 @@ class DeviceApi:
             raise Refused(HTTPStatus.FORBIDDEN, "the key is not approved; enroll it")
         return key
 
-    def _restore_proof(self, device, proof):
+    def _restore_proof(self, used, proof):
         try:
-            self.installs.restore_proof(device, proof)
+            self.installs.restore_proof(used, proof)
         except Unavailable:
             # Spent then: the key needs the control page's approval.
-            self.log("proof-restore-failed", device=device)
+            self.log("proof-restore-failed", device=used.mac)
 
     def _store(self, key, agent):
         try:

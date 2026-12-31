@@ -369,14 +369,58 @@ class DeviceApiTest(InstallsFixture):
                          [{"event": "proof-restore-failed", "device": ONE}])
         self.assertEqual(self.send("POST", "enroll", self.device.enrollment(proof=PROOF))[1], {"status": "pending"})
 
-    def test_a_newer_proof_is_not_replaced_by_the_old_one(self):
-        self.install()
-        self.assertEqual(self.installs.use_proof(PROOF), ONE)
+    def recorded_proof(self, mac=ONE):
+        return json.loads(self.kube.configmaps[RECORD]["data"][mac.replace(":", "-")]).get("proof_sha256")
+
+    def test_the_proof_goes_back_to_the_same_attempt_only(self):
         newer = "proof-newer-" + "n" * 30
-        entry = self.installs.record.entries[ONE]
-        self.installs.record.update(ONE, lambda _: agents.replace(entry, proof_sha256=token_sha256(newer)))
-        self.installs.restore_proof(ONE, PROOF)
-        self.assertEqual(self.installs.record.entries[ONE].proof_sha256, token_sha256(newer))
+        plain = devices()
+        cases = {
+            # A newer attempt with the agent off: its entry has no proof
+            # either, and must keep none.
+            "a newer attempt without the agent": lambda: self.installs.start(
+                ONE, plain[ONE], release_image(ONE, plain[ONE])),
+            "a newer attempt with its own proof": lambda: self.installs.start(
+                ONE, self.installs.begin(ONE), release_image(ONE, self.installs.begin(ONE)),
+                proof_sha256=token_sha256(newer)),
+            "the attempt's report": lambda: self.installs.done(ONE, plain[ONE].install_token),
+        }
+        for what, change in cases.items():
+            with self.subTest(what):
+                self.kube.configmaps[RECORD]["data"] = {}
+                self.installs.load_record()
+                self.install()
+                used = self.installs.use_proof(PROOF)
+                self.assertEqual(used.mac, ONE)
+                if what == "a newer attempt without the agent":
+                    self.installs.set_devices(plain)
+                change()
+                expected = self.recorded_proof()
+                self.installs.restore_proof(used, PROOF)
+                self.assertEqual(self.recorded_proof(), expected)
+                self.assertNotEqual(self.recorded_proof(), token_sha256(PROOF))
+        # Nothing newer: the same attempt gets it back.
+        self.kube.configmaps[RECORD]["data"] = {}
+        self.installs.load_record()
+        self.install()
+        used = self.installs.use_proof(PROOF)
+        self.installs.restore_proof(used, PROOF)
+        self.assertEqual(self.recorded_proof(), token_sha256(PROOF))
+
+    def test_a_proof_is_not_given_back_onto_an_entry_that_changed_meanwhile(self):
+        # The record changed in the ConfigMap after the server read it: the
+        # write conflicts, the server reads it again, and sees the change.
+        self.install()
+        used = self.installs.use_proof(PROOF)
+        configmap = self.kube.configmaps[RECORD]
+        changed = json.loads(configmap["data"]["dc-a6-32-00-00-01"])
+        changed["attempts"] += 1
+        configmap["data"]["dc-a6-32-00-00-01"] = json.dumps(changed)
+        configmap["metadata"]["resourceVersion"] = str(int(configmap["metadata"]["resourceVersion"]) + 1)
+        self.installs.restore_proof(used, PROOF)
+        self.assertIsNone(self.recorded_proof())
+        self.assertEqual(json.loads(self.kube.configmaps[RECORD]["data"]["dc-a6-32-00-00-01"])["attempts"],
+                         changed["attempts"])
 
     def test_proof_requests_skip_the_rate_limit(self):
         self.api.enrollments = RateLimit(0, 1000, clock=self.monotonic)
