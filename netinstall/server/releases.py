@@ -15,7 +15,8 @@ The commit of a release, for the install record, is its target_commitish
 when that is a commit, as images.yml sets it for nightly, and otherwise the
 commit its tag points to. When GitHub can't tell, the commit is unknown
 (empty): it never stops an install. A lookup that failed is not kept with
-the release: the next request of the channel tries it again.
+the release: a request of the channel tries it again, at most every
+COMMIT_RETRY seconds, and without holding up the other requests.
 """
 from dataclasses import dataclass, replace
 import hashlib
@@ -146,6 +147,17 @@ def parse_sums(text):
     return sums
 
 
+COMMIT_RETRY = 60
+
+
+@dataclass(frozen=True)
+class _Cached:
+    expires: float
+    release: Release
+    # When to look up the commit again, after a lookup failed; else None.
+    retry_at: float = None
+
+
 class Releases:
     """Resolves channels to releases, and keeps each for ttl seconds."""
 
@@ -169,18 +181,26 @@ class Releases:
         with self.lock:
             now = self.clock()
             cached = self.cached.get(channel)
-            if cached and cached[0] > now:
-                expires, release, commit_failed = cached
-                if commit_failed:
-                    commit = self._tag_commit(release.tag)
-                    if commit is not None:
-                        release = replace(release, commit=commit, images={
-                            name: replace(image, commit=commit) for name, image in release.images.items()})
-                        self.cached[channel] = (expires, release, False)
+            if not cached or cached.expires <= now:
+                release, commit_failed = self._resolve(channel)
+                self.cached[channel] = _Cached(now + self.ttl, release, now + COMMIT_RETRY if commit_failed else None)
                 return release
-            release, commit_failed = self._resolve(channel)
-            self.cached[channel] = (now + self.ttl, release, commit_failed)
+            if cached.retry_at is None or now < cached.retry_at:
+                return cached.release
+            # This request tries the commit again; the others meanwhile get
+            # the release without it, rather than wait for GitHub.
+            self.cached[channel] = replace(cached, retry_at=now + COMMIT_RETRY)
+            release = cached.release
+        commit = self._tag_commit(release.tag)
+        if commit is None:
             return release
+        found = replace(release, commit=commit, images={
+            name: replace(image, commit=commit) for name, image in release.images.items()})
+        with self.lock:
+            current = self.cached.get(channel)
+            if current is not None and current.release is release:
+                self.cached[channel] = replace(current, release=found, retry_at=None)
+        return found
 
     def _resolve(self, channel):
         if channel == "latest":

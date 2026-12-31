@@ -432,7 +432,8 @@ the token its install record holds as done. Changing the token installs the devi
 
   `channel` is the one the settings asked for and `release` the tag it resolved to, `nightly` for the nightly.
   `commit` is the release's commit: the nightly's target, or the commit of a `v*` tag; it is `null` when GitHub
-  doesn't tell. A lookup that failed is tried again by the next install of that release, not kept for 5 minutes. `image_sha256` is the `.img.xz`'s SHA-256 from `SHA256SUMS`, `finished` the server's time (UTC) of
+  doesn't tell. A lookup that failed is not kept for 5 minutes: an install of that release tries it again, at most
+  once a minute, while other installs carry on without waiting for GitHub. `image_sha256` is the `.img.xz`'s SHA-256 from `SHA256SUMS`, `finished` the server's time (UTC) of
   the "done" report, `null` until then. Entries without `install`, from older servers, keep working; "done" for such an
   attempt stores only `finished`.
 - **Attempts.** An attempt is an install the server handed out (`GET /install`). It ends with "done", or it failed: the
