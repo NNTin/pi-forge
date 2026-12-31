@@ -201,6 +201,34 @@ func TestItNeverRebootsWithoutTheServersAcceptance(t *testing.T) {
 	}
 }
 
+func TestAFailedAcceptanceOnALaterBootIsPostedAgain(t *testing.T) {
+	f := armed(t)
+	f.step()
+	// Up again on the same system, still armed: "accepted" for this boot's
+	// reboot doesn't reach the server the first time.
+	f.reboot("boot-2")
+	f.api.answerErr = errors.New("HTTP 503: not ready")
+	f.step()
+	if f.system.reboots != 1 {
+		t.Fatalf("%d reboots without the server's acceptance", f.system.reboots)
+	}
+	if rollout, _ := f.state.Rollout(); rollout == nil || rollout.Accepted || rollout.Reboots != 2 {
+		t.Errorf("rollout.json %+v", rollout)
+	}
+	f.api.answerErr = nil
+	f.run(commandInterval + time.Second)
+	if f.system.reboots != 2 {
+		t.Errorf("%d reboots once the answer got through, want 2", f.system.reboots)
+	}
+	want := []answer{{rolloutID, resultAccepted, ""}, {rolloutID, resultAccepted, ""}}
+	if !reflect.DeepEqual(f.api.answers, want) {
+		t.Errorf("answers %v, want %v", f.api.answers, want)
+	}
+	if rollout, _ := f.state.Rollout(); rollout == nil || !rollout.Accepted || rollout.Reboots != 2 || rollout.BootID != "boot-2" {
+		t.Errorf("rollout.json %+v", rollout)
+	}
+}
+
 func TestARebootItCannotRecordIsRefusedAndNotDone(t *testing.T) {
 	f := armed(t)
 	// rollout.json can't be written: a directory with a file in it is where

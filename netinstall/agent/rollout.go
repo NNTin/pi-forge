@@ -108,6 +108,9 @@ func (a *Agent) rebootForInstall(ctx context.Context, api API, id string, rollou
 		// reboot would not know it came up again.
 		rollout.Reboots++
 		rollout.BootID = boot
+		// This boot's reboot: the server hasn't accepted it, whatever it
+		// accepted for the boot before.
+		rollout.Accepted = false
 		if err := a.State.SaveRollout(*rollout); err != nil {
 			a.refuse(ctx, api, id, fmt.Sprintf("the agent can't record the reboot in rollout.json: %v", err))
 			return
