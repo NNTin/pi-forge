@@ -36,6 +36,11 @@ buildGoModule {
     "-s"
     "-w"
   ];
+  # Go names the program after its directory, agent: install it under the
+  # name the images, the units and the docs use.
+  postInstall = ''
+    mv $out/bin/agent $out/bin/pi-forge-agent
+  '';
   meta = {
     description = "The pi-forge agent: reports the Pi to the network install server on the LAN and carries out its rollouts";
     mainProgram = "pi-forge-agent";
