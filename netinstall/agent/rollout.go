@@ -54,6 +54,8 @@ func (a *Agent) handleCommands(ctx context.Context, api API, commands []Command)
 	}
 	if reboot == nil {
 		// No rollout is armed any more: it is installing, done or cancelled.
+		// One armed again later waits the whole settleTime before a refusal.
+		a.clearUnready()
 		if rollout != nil {
 			if err := a.State.RemoveRollout(); err != nil {
 				a.say("rollout", "can't delete rollout.json: %v", err)
@@ -94,7 +96,7 @@ func (a *Agent) rebootForInstall(ctx context.Context, api API, id string, rollou
 		return
 	}
 	if reason := a.notInstallable(ctx); reason != "" {
-		if a.settled(reason) && a.refuse(ctx, api, id, reason) && recorded {
+		if a.settled(id, reason) && a.refuse(ctx, api, id, reason) && recorded {
 			// The reboot this boot recorded won't happen.
 			rollout.Reboots--
 			rollout.BootID = ""
@@ -102,7 +104,7 @@ func (a *Agent) rebootForInstall(ctx context.Context, api API, id string, rollou
 		}
 		return
 	}
-	a.unready = ""
+	a.clearUnready()
 	if !recorded {
 		// Recorded before the server hears of it: without the record a
 		// reboot would not know it came up again.
@@ -137,17 +139,23 @@ func (a *Agent) rebootForInstall(ctx context.Context, api API, id string, rollou
 }
 
 // settled is whether the reason against an install has held for settleTime
-// in this run; until then the agent waits, and the command stays armed.
-func (a *Agent) settled(reason string) bool {
+// in this run, for this command; until then the agent waits, and the
+// command stays armed. Another command, such as one of a new rollout, waits
+// the whole time again.
+func (a *Agent) settled(id, reason string) bool {
 	now := a.Now()
-	if reason != a.unready {
-		a.unready, a.unreadySince = reason, now
+	if reason != a.unready || id != a.unreadyFor {
+		a.unready, a.unreadyFor, a.unreadySince = reason, id, now
 	}
 	if now.Sub(a.unreadySince) < settleTime {
 		a.say("refusal", "not ready for the reboot for install yet, waiting: %s", reason)
 		return false
 	}
 	return true
+}
+
+func (a *Agent) clearUnready() {
+	a.unready, a.unreadyFor, a.unreadySince = "", "", time.Time{}
 }
 
 // notInstallable is why the device can't network boot now; "" when it can.

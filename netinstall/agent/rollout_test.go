@@ -312,6 +312,38 @@ func TestOnlyAReasonThatHoldsIsSent(t *testing.T) {
 	}
 }
 
+func TestARolloutArmedAgainWaitsTheWholeTimeAgain(t *testing.T) {
+	wifiOnly := []Link{{Name: "wlan0", Kind: linkWiFi, MAC: "dc:a6:32:00:00:02", Up: true, Address: "192.168.1.41"}}
+	for name, rearm := range map[string]func(f *fixture){
+		// The page cancelled the rollout, then armed it again with the same command.
+		"disarmed and armed again": func(f *fixture) {
+			f.api.commands = nil
+			f.run(commandInterval + time.Second)
+			f.api.commands = []Command{{ID: rolloutID, Command: commandRebootForInstall}}
+		},
+		// A new rollout replaced it: another command.
+		"another command": func(f *fixture) {
+			f.api.commands = []Command{{ID: strings.Repeat("cd", 32), Command: commandRebootForInstall}}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := armed(t)
+			f.system.links = wifiOnly
+			// Almost long enough for a refusal, then the rollout is armed anew.
+			f.run(settleTime - commandInterval)
+			rearm(f)
+			f.run(settleTime - commandInterval)
+			if len(f.api.answers) != 0 {
+				t.Fatalf("answers %v before the reason held for the rollout armed anew", f.api.answers)
+			}
+			f.run(2 * commandInterval)
+			if len(f.api.answers) != 1 || f.api.answers[0].Result != resultRefused {
+				t.Errorf("answers %v", f.api.answers)
+			}
+		})
+	}
+}
+
 func TestARebootThatFailsIsReported(t *testing.T) {
 	f := armed(t)
 	f.system.rebootErr = errors.New("systemctl reboot: exit status 1")
