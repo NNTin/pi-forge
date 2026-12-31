@@ -78,6 +78,7 @@
             ./modules/base.nix
             ./modules/image-identity.nix
             ./modules/vcgencmd.nix
+            ./modules/pi-forge-agent.nix
           ]
           ++ lib.optional (board == "rpi3") ./modules/rpi3-hdmi.nix
           ++ lib.optional (variant == "ao") ./modules/ao.nix
@@ -185,6 +186,14 @@
             inherit lib pkgs;
             configurations = lib.mapAttrs (_: system: system.config) self.nixosConfigurations;
           };
+          # Every image has the agent, disabled until configured (pi-forge#89).
+          pi-forge-agent = import ./tests/pi-forge-agent.nix {
+            inherit lib pkgs;
+            configurations = lib.mapAttrs (_: system: system.config) self.nixosConfigurations;
+          };
+          # The agent starts in a VM, stays quiet until it is enrolled, and
+          # reports to the server's device API with fakes behind it.
+          pi-forge-agent-vm = pkgs.testers.runNixOSTest (import ./tests/pi-forge-agent-vm.nix { });
           # The identity is checked when it is built: a valid one for the
           # image passes, one of another image or the placeholder fails.
           image-identity-package =

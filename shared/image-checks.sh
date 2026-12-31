@@ -12,6 +12,9 @@
 #   check_image_identity ROOT FILE NAME RELEASE COMMIT
 #                                   the image identity FILE names the image,
 #                                   its release and its commit
+#   check_agent ROOT PROGRAM        pi-forge-agent is the static ARM64
+#                                   PROGRAM of netinstall/agent, it is off,
+#                                   and the image holds no state of it
 #
 # Where a component is in an image depends on the operating system, so each
 # script defines check_ao, check_no_ao, check_emeet and check_no_emeet for
@@ -166,4 +169,27 @@ check_image_identity() {
 	output="$(python3 "$shared_dir/image_identity.py" check "$2" --root "$1" \
 		--name "$3" --release "$4" --commit "$5" 2>&1)" || fail "the image identity: $output"
 	echo "$output"
+}
+
+# check_agent ROOT PROGRAM: PROGRAM, a path in the image at ROOT, is
+# pi-forge-agent (pi-forge#89): a static ARM64 program that starts in the
+# image (the runner is ARM64 too), reports the version of netinstall/agent and
+# says that it is off. The image holds no state of it, so no key,
+# configuration or enrollment proof: each device makes its own key. Whether
+# its service is disabled is up to each OS's script, which knows where the
+# units are.
+check_agent() {
+	local root=$1 program=$2 description version reported status
+	[[ -f "$root$program" && -x "$root$program" ]] || fail "pi-forge-agent is missing or not executable: $program"
+	description="$(file -b "$root$program")"
+	[[ "$description" == *"ARM aarch64"* && "$description" == *static* ]] ||
+		fail "pi-forge-agent is not a static ARM64 program: $description"
+	version="$(sed -n 's/^const version = "\(.*\)"$/\1/p' "$shared_dir/../netinstall/agent/main.go")"
+	[[ -n "$version" ]] || fail "cannot read the agent's version from netinstall/agent/main.go"
+	reported="$(chroot "$root" "$program" version)" || fail "pi-forge-agent does not start in the image"
+	[[ "$reported" == "pi-forge-agent $version" ]] || fail "expected pi-forge-agent $version, got: $reported"
+	status="$(chroot "$root" "$program" status)" || fail "pi-forge-agent status fails in the image: $status"
+	grep -qF 'Configuration: none; the agent is off.' <<<"$status" || fail "pi-forge-agent is not off: $status"
+	require_absent "agent state in the image" "$root" var/lib/pi-forge-agent
+	echo "ok: $program is a static ARM64 program, reports $reported, is off and has no state in the image"
 }

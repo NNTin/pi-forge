@@ -36,6 +36,14 @@ build time, for example
 
 It is the same on every device that runs the image.
 
+Every image also has `pi-forge-agent`, which reports the Pi to the [network
+install](#network-install) server on the LAN and reboots it for an install
+when the control page asks. It is **off** until you enable it, with a network
+install that sets `agent: {enabled: true}` or with
+`sudo pi-forge-agent enroll http://<server>:8067`: until then nothing of it
+runs, and the image holds no key or setting of it. Each device makes its own
+key. See [The agent](netinstall/README.md#the-agent).
+
 The images contain no device credentials, Wi-Fi configuration, SSH private
 keys or tunnel credentials. Configure a unique username, Wi-Fi and SSH public
 key using Raspberry Pi Imager when flashing. Do not use shared passwords or
@@ -142,9 +150,9 @@ Raspberry Pi OS (`raspios`) and NixOS (`nixos`):
 
 | Job | What it does |
 | --- | --- |
-| `check` | Runs the unit tests and the checks of the OS, and reads the build matrix. Raspberry Pi OS: shellcheck on the scripts and workflow steps. NixOS: the pins against the flake, the evaluation of every image and the VM tests. |
-| `build` | One job per image: writes its [identity](#shared-code), builds the image with it and uploads it once, with its checksum line, as the artifact `image-<os>-<image>`. |
-| `verify` | One job per image: downloads it and runs `os/<os>/verify-image.sh`, which also checks that the identity names the image, the run's tag and its commit. Raspberry Pi OS: also boots the image in QEMU (see [Boot test](#boot-test)). |
+| `check` | Runs the unit tests and the checks of the OS, and reads the build matrix. Raspberry Pi OS: shellcheck on the scripts and workflow steps, and the tests of `pi-forge-agent`, also against the server's device API. NixOS: the pins against the flake, the evaluation of every image and the VM tests. |
+| `build` | One job per image: writes its [identity](#shared-code), builds the image with it and with `pi-forge-agent` (Raspberry Pi OS: built with Go in the job; NixOS: by the flake), and uploads it once, with its checksum line, as the artifact `image-<os>-<image>`. |
+| `verify` | One job per image: downloads it and runs `os/<os>/verify-image.sh`, which also checks that the identity names the image, the run's tag and its commit, and that `pi-forge-agent` is a static ARM64 program that is off, with no state in the image. Raspberry Pi OS: also boots the image in QEMU (see [Boot test](#boot-test)). |
 | `package` | Writes the Imager manifest of the OS and its part of `SHA256SUMS`, as the artifact `package-<os>`. |
 
 The images of an OS are the entries of `os/<os>/matrix.json`: for Raspberry Pi
@@ -235,7 +243,14 @@ checks, as the login user:
   of the pinned NNTin/ao commit, the one in `AO_REVISION`;
 - pi-forge EMEET: one emeet-pixyd runs, as `emeet-pixyd.service` of the `pixy`
   account's user manager, and answers on `127.0.0.1:8090`. No camera is
-  attached, so this shows that the service started, not that a camera works.
+  attached, so this shows that the service started, not that a camera works;
+- with passwordless sudo, `pi-forge-agent`: after the first boot it is off,
+  has no state and has sent nothing. The script serves the network install
+  server's device API with fakes behind it
+  (`netinstall/server/fake_device_api.py`) on the runner, which the guest
+  reaches at `10.0.2.2`; `sudo pi-forge-agent enroll` enrolls with it, the
+  script approves the key, and the agent's report must have the guest's
+  `/proc/device-tree/model`, its image identity and its wired link.
 
 Every step has a time limit, and so has each boot test as a whole (40
 minutes): a boot that hangs fails the job
@@ -538,7 +553,14 @@ bridge logs in over HTTPS to a stand-in for authentik and Frigate.
 test (snapshots, RTSP and privacy mode with its fake emeet-pixyd) with the
 images' nixpkgs and go2rtc, which the bridge is built with.
 `checks.x86_64-linux.image-identity` evaluates every image configuration: each
-has its identity and `vcgencmd`. `checks.x86_64-linux.image-identity-package`
+has its identity and `vcgencmd`. `checks.x86_64-linux.pi-forge-agent` checks
+that each has `pi-forge-agent` with the settings of `shared/services.json`,
+its service wanted by nothing and its path unit enabled, and
+`checks.x86_64-linux.pi-forge-agent-vm` boots VMs with it next to the network
+install server's device API with fakes behind it: the agent is off and quiet
+until it is enrolled, with a proof as cloud-init writes it and by hand, then
+reports, refuses a rollout without network boot first, and logs a stopped
+server once. `checks.x86_64-linux.image-identity-package`
 builds the identity: a valid one of the image passes, one of another image and
 the placeholder fail.
 `checks.x86_64-linux.ao-service` evaluates the AO service and firewall of the

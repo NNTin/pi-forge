@@ -1,0 +1,18 @@
+[Unit]
+Description=pi-forge agent: reports to the network install server on the LAN
+Documentation=https://github.com/NNTin/pi-forge/blob/main/netinstall/README.md#the-agent
+After=network.target
+
+# No [Install]: pi-forge-agent.path starts it once the agent is configured.
+[Service]
+Type=simple
+ExecStart=/usr/bin/pi-forge-agent run
+Restart=on-failure
+RestartSec=30
+StateDirectory=pi-forge-agent
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes

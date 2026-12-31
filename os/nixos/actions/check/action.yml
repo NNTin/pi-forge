@@ -36,6 +36,16 @@ runs:
         .#checks.x86_64-linux.image-identity
         .#checks.x86_64-linux.image-identity-package
 
+    - name: Check that every image has pi-forge-agent, disabled until configured
+      shell: bash
+      working-directory: os/nixos
+      run: nix build --print-build-logs --no-link .#checks.x86_64-linux.pi-forge-agent
+
+    - name: Check in NixOS VMs that pi-forge-agent stays quiet until enrolled and then reports
+      shell: bash
+      working-directory: os/nixos
+      run: nix build --print-build-logs --no-link .#checks.x86_64-linux.pi-forge-agent-vm
+
     - name: Boot a NixOS VM with Raspberry Pi Imager settings
       shell: bash
       working-directory: os/nixos

@@ -32,6 +32,16 @@ check_image_identity "$root" /etc/pi-forge/image.json "$name" "$release" "$commi
 # The agent reads a Pi 4's boot order with it (pi-forge#89).
 [[ -f "$root/usr/bin/vcgencmd" && -x "$root/usr/bin/vcgencmd" ]] || fail "vcgencmd is missing"
 echo "ok: vcgencmd is in /usr/bin"
+check_agent "$root" /usr/bin/pi-forge-agent
+# Disabled until configured: nothing wants the service; the path unit, which
+# is enabled, starts it once agent.json or enrollment.json is there.
+for unit in pi-forge-agent.service pi-forge-agent.path; do
+	[[ -f "$root/etc/systemd/system/$unit" ]] || fail "$unit is missing"
+done
+require_absent "pi-forge-agent.service is enabled" "$root" 'etc/systemd/system/*.wants/pi-forge-agent.service' \
+	'usr/lib/systemd/system/*.wants/pi-forge-agent.service'
+[[ -L "$root/etc/systemd/system/paths.target.wants/pi-forge-agent.path" ]] || fail "pi-forge-agent.path is not enabled"
+echo "ok: pi-forge-agent.service is not enabled, pi-forge-agent.path is"
 
 # require_no_account NAME: the image has no account of that name.
 require_no_account() {

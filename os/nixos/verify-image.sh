@@ -63,6 +63,28 @@ check_image_identity "$root" "$system/etc/pi-forge/image.json" "$name" "$release
 chroot "$root" "$system/sw/bin/test" -x "$system/sw/bin/vcgencmd" || fail "vcgencmd is not in the system's programs"
 echo "ok: vcgencmd is in the system's programs"
 
+# The agent (pi-forge#89): the one program of the image's store, which the
+# system's programs link to.
+shopt -s nullglob
+agents=("$root"/nix/store/*-pi-forge-agent-*/bin/pi-forge-agent)
+shopt -u nullglob
+[[ ${#agents[@]} == 1 ]] || fail "expected one pi-forge-agent program in the store, found ${#agents[@]}"
+check_agent "$root" "${agents[0]#"$root"}"
+[[ "$(chroot "$root" "$system/sw/bin/readlink" -f "$system/sw/bin/pi-forge-agent")" == "${agents[0]#"$root"}" ]] ||
+	fail "the system's programs do not hold pi-forge-agent"
+# Disabled until configured: nothing wants the service; the path unit, which
+# is enabled, starts it once agent.json or enrollment.json is there.
+in_system() { chroot "$root" "$system/sw/bin/$1" "${@:2}"; }
+for unit in pi-forge-agent.service pi-forge-agent.path; do
+	in_system test -f "$system/etc/systemd/system/$unit" || fail "the system has no $unit"
+done
+wants="$(in_system find -L "$system/etc/systemd/system" -path '*.wants/pi-forge-agent.service')" ||
+	fail "cannot read the system's units"
+[[ -z "$wants" ]] || fail "pi-forge-agent.service is enabled: $wants"
+in_system test -e "$system/etc/systemd/system/paths.target.wants/pi-forge-agent.path" ||
+	fail "pi-forge-agent.path is not enabled"
+echo "ok: pi-forge-agent.service is not enabled, pi-forge-agent.path is"
+
 check_emeet() {
 	local binaries reported
 	compgen -G "$root/nix/store/*-emeet-pixyd-*" >/dev/null || fail "emeet-pixyd is missing from the emeet image"

@@ -6,6 +6,7 @@ mounted root file system.
 """
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -232,6 +233,84 @@ class EmeetPixydVersionTest(ImageChecksTest):
                 self.assertNotIn("pin emeet-pixyd.version", text)
 
 
+class AgentTest(ImageChecksTest):
+    """check_agent: pi-forge-agent of netinstall/agent, off, with no state."""
+
+    STATIC = "ELF 64-bit LSB executable, ARM aarch64, version 1 (SYSV), statically linked, stripped"
+    OFF = ("pi-forge-agent {version}\n"
+           "Configuration: none; the agent is off. Enable it with: sudo pi-forge-agent enroll http://<server>:8067\n")
+    PROGRAM = "/nix/store/0000-pi-forge-agent-0.1.0/bin/pi-forge-agent"
+
+    def setUp(self):
+        super().setUp()
+        main = (HERE.parent / "netinstall/agent/main.go").read_text(encoding="utf-8")
+        (self.version,) = re.findall(r'^const version = "(.+)"$', main, re.MULTILINE)
+        self.agent(f"pi-forge-agent {self.version}", self.OFF.format(version=self.version))
+
+    def agent(self, version, status, code=0):
+        """A program in the image that prints version and status as the agent does."""
+        self.write(self.PROGRAM.lstrip("/"), (
+            "#!/bin/sh\n"
+            f"case $1 in version) printf '%s\\n' '{version}' ;; status) printf '%s' '{status}'; exit {code} ;; esac\n"
+        ), mode=0o755)
+
+    def check(self, description=STATIC):
+        # Without root: chroot runs the program from the root, and `file`
+        # describes it as the description says.
+        stubs = 'chroot() { local root=$1; shift; "$root$1" "${@:2}"; }\nfile() { echo "$DESCRIPTION"; }\n'
+        return subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", f'. "$0"\n{stubs}check_agent "$1" "$2"', str(LIBRARY),
+             str(self.root), self.PROGRAM],
+            capture_output=True, text=True, env={**os.environ, "DESCRIPTION": description},
+        )
+
+    def test_the_static_arm64_agent_that_is_off_passes(self):
+        self.assert_ok(
+            self.check(),
+            f"ok: {self.PROGRAM} is a static ARM64 program, reports pi-forge-agent {self.version}, is off "
+            "and has no state in the image",
+        )
+        # A static PIE, as some Go toolchains link it, is static too.
+        self.assert_ok(self.check(self.STATIC.replace("statically linked", "static-pie linked")), "ok: ")
+
+    def test_a_missing_or_non_executable_agent_fails(self):
+        (self.root / self.PROGRAM.lstrip("/")).chmod(0o644)
+        self.assert_fails(self.check(), f"pi-forge-agent is missing or not executable: {self.PROGRAM}")
+        (self.root / self.PROGRAM.lstrip("/")).unlink()
+        self.assert_fails(self.check(), f"pi-forge-agent is missing or not executable: {self.PROGRAM}")
+
+    def test_an_agent_that_is_not_static_or_not_arm64_fails(self):
+        for description in (
+            self.STATIC.replace("statically linked", "dynamically linked, interpreter /lib/ld-linux-aarch64.so.1"),
+            self.STATIC.replace("ARM aarch64", "x86-64"),
+            "POSIX shell script, ASCII text executable",
+        ):
+            with self.subTest(description=description):
+                self.assert_fails(self.check(description), f"pi-forge-agent is not a static ARM64 program: {description}")
+
+    def test_an_agent_of_another_version_or_that_does_not_start_fails(self):
+        self.agent("pi-forge-agent 0.0.1", self.OFF.format(version="0.0.1"))
+        self.assert_fails(self.check(), f"expected pi-forge-agent {self.version}, got: pi-forge-agent 0.0.1")
+        self.write(self.PROGRAM.lstrip("/"), "#!/bin/sh\nexit 1\n", mode=0o755)
+        self.assert_fails(self.check(), "pi-forge-agent does not start in the image")
+
+    def test_an_agent_that_is_not_off_fails(self):
+        configured = f"pi-forge-agent {self.version}\nServer: 192.168.1.2:8067\nMACs: [b8:27:eb:00:00:01]\n"
+        self.agent(f"pi-forge-agent {self.version}", configured)
+        self.assert_fails(self.check(), "pi-forge-agent is not off: ")
+        self.agent(f"pi-forge-agent {self.version}", "pi-forge-agent status: run it as root\n", code=1)
+        self.assert_fails(self.check(), "pi-forge-agent status fails in the image")
+
+    def test_agent_state_in_the_image_fails(self):
+        for name in ("key.pem", "agent.json", "enrollment.json"):
+            with self.subTest(name=name):
+                self.write(f"var/lib/pi-forge-agent/{name}", "{}", mode=0o600)
+                self.assert_fails(self.check(), "agent state in the image: /var/lib/pi-forge-agent")
+                (self.root / "var/lib/pi-forge-agent" / name).unlink()
+        # The directory alone is state too: systemd makes it at the first start.
+        self.assert_fails(self.check(), "agent state in the image: /var/lib/pi-forge-agent")
+
+
 class VerifyScriptsTest(unittest.TestCase):
     """Both verify-image.sh scripts run every shared check."""
 
@@ -256,6 +335,11 @@ class VerifyScriptsTest(unittest.TestCase):
                 calls = [line for line in lines if line.startswith("check_image_identity ")]
                 self.assertEqual(len(calls), 1)
                 self.assertTrue(calls[0].endswith(' "$name" "$release" "$commit"'), calls[0])
+                # The agent, and its units: the service not enabled, the path unit enabled.
+                self.assertEqual(sum(line.startswith('check_agent "$root" ') for line in lines), 1)
+                text = "\n".join(lines)
+                self.assertIn('fail "pi-forge-agent.path is not enabled"', text)
+                self.assertIn("pi-forge-agent.service is enabled", text)
 
     def test_the_workflow_verifies_every_image_with_its_script(self):
         self.assertEqual([script.parent.name for script in VERIFY_SCRIPTS], sorted(OSES))

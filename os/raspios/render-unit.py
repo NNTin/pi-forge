@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Render a Raspberry Pi OS systemd unit from shared/services.json.
 
-    render-unit.py SERVICE OUTPUT
+    render-unit.py UNIT OUTPUT
 
-SERVICE is a service of shared/services.json: ao or emeet-pixyd. The settings
-there are the ones the NixOS modules read too (os/nixos/modules). The template
-SERVICE.service.in, beside this script, holds what only Raspberry Pi OS sets;
+UNIT is a service of shared/services.json, such as ao, emeet-pixyd or
+pi-forge-agent, for its .service unit, or SERVICE.path for the path unit of a
+service that has one (pi-forge-agent.path). The settings there are the ones
+the NixOS modules read too (os/nixos/modules). The template UNIT.service.in or
+SERVICE.path.in, beside this script, holds what only Raspberry Pi OS sets;
 each @setting@ in it is replaced by that setting of the service:
 
     text and numbers   as they are
@@ -52,25 +54,29 @@ def render(template, settings):
     return PLACEHOLDER.sub(setting, template)
 
 
-def render_service(service):
+def render_service(unit):
+    """The unit SERVICE (its .service) or SERVICE.path, rendered."""
     services = json.loads(SERVICES.read_text(encoding="utf-8"))
-    template = HERE / f"{service}.service.in"
-    if service not in services or not template.is_file():
+    service, kind = (unit[: -len(".path")], "path") if unit.endswith(".path") else (unit, "service")
+    template = HERE / f"{service}.{kind}.in"
+    if service not in services:
         raise RenderError(f"no service {service!r}; the services are: {', '.join(services)}")
+    if not template.is_file():
+        raise RenderError(f"the service {service!r} has no {kind} unit")
     return render(template.read_text(encoding="utf-8"), services[service])
 
 
 def main(argv):
     if len(argv) != 2:
-        print(f"usage: {Path(__file__).name} SERVICE OUTPUT", file=sys.stderr)
+        print(f"usage: {Path(__file__).name} UNIT OUTPUT", file=sys.stderr)
         return 2
-    service, output = argv
+    unit, output = argv
     try:
-        unit = render_service(service)
+        text = render_service(unit)
     except RenderError as error:
         print(f"render-unit: {error}", file=sys.stderr)
         return 1
-    Path(output).write_text(unit, encoding="utf-8")
+    Path(output).write_text(text, encoding="utf-8")
     return 0
 
 

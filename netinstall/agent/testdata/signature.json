@@ -1,0 +1,24 @@
+{
+  "comment": "made with netinstall/server/agents.py's signed_message and cryptography's ed25519; test_signature.py checks it against the server, protocol_test.go against the agent",
+  "seed": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "public_key": "A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=",
+  "fingerprint": "56475aa75463474c0285df5dbf2bcab73da651358839e9b77481b2eab107708c",
+  "cases": [
+    {
+      "method": "POST",
+      "path": "/agent/report",
+      "body": "{\"agent_version\":\"0.1.0\",\"uptime\":42}",
+      "challenge": "AAAAAAAAAAAAAAAAAAAAA-bbbbbbbbbbbbbbbbbbbb_",
+      "message": "pi-forge-agent-v1\nPOST\n/agent/report\n21c0962f561a4ab596dca3532ec2704e99aee2552f0e2150a3731bfec9e67e54\nAAAAAAAAAAAAAAAAAAAAA-bbbbbbbbbbbbbbbbbbbb_",
+      "signature": "Ai3dGvGy2BexQtJpnrCEqcQAVwJ/vd0V0OWYh60ILBP4wzEQXS9RJ6FB2YGWLutAGLgikjHyXMxSba5X1sLrCQ=="
+    },
+    {
+      "method": "GET",
+      "path": "/agent/commands",
+      "body": "",
+      "challenge": "0123456789abcdefghijklmnopqrstuvwxyzABCDEFG",
+      "message": "pi-forge-agent-v1\nGET\n/agent/commands\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n0123456789abcdefghijklmnopqrstuvwxyzABCDEFG",
+      "signature": "+mTzjYt8R60G5e+Vt7zGGk5S6l0B14Fi/vKPOgV8Q9imT1Oqn8DyiV2HFyJCGCkL2e8r1ssQQcShSgMuBRFXCQ=="
+    }
+  ]
+}
