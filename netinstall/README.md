@@ -219,8 +219,9 @@ The pod:
 The install record, ConfigMap `<release>-installed`, has no `data` in the chart and the annotation
 `helm.sh/resource-policy: keep`: an upgrade never changes what the server recorded, and Helm keeps it on uninstall. The
 [device view](#the-device-view), ConfigMap `<release>-devices-view`, has no `data` in the chart either, but no `keep`:
-the server writes it again from the settings. The server's service account may get and update these two ConfigMaps, by
-name, and nothing else.
+the server writes it again from the settings. The server's service account may get and update these two ConfigMaps, and
+get the Secret `<release>-rollouts` that the control page writes ([rollouts](#rollouts)), each by name, and nothing
+else. The chart creates no rollouts Secret: without it there are no rollouts.
 
 **NNTin's cluster.** [NNTin/lair.nntin.xyz](https://github.com/NNTin/lair.nntin.xyz) deploys the chart with Flux
 ([lair#31](https://github.com/NNTin/lair.nntin.xyz/issues/31)): the HelmRelease `netinstall` in namespace `pi-forge`
@@ -468,6 +469,43 @@ dc-a6-32-00-00-01  {"agent": false, "channel": "latest", "disk": "sd", "hostname
 `valid` tells whether its own settings are: a device with a broken field, a broken default, or a host name or token
 that another device has too is not. A field that is missing or not valid is `null`. The view holds nothing else: no
 install token or its hash, no password hash, no user, no SSH key and no Wi-Fi setting.
+
+### Rollouts
+
+The control page rolls out an image by writing the Secret `<release>-rollouts`, never the device Secret. It has one key
+per device, its MAC with `-` for `:`, holding JSON:
+
+```json
+{"image": "pi-forge-emeet", "channel": "nightly", "install_token": "…"}
+```
+
+The server reads it through the Kubernetes API every 5 s, as it reads the record, so a rollout arms within seconds; a
+missing Secret is no rollouts. Until it has read the record and the rollouts once, the server answers nobody: without
+the rollouts, a device that a rollout installed would look pending with its older settings. When a read fails, the
+rollouts read last stay in use.
+
+- **Merge.** For a device of the device settings, the rollout's `image`, `channel` and `install_token` replace the
+  settings' values. Every other field, the hostname, user, keys, Wi-Fi and `disk` included, comes from the device
+  settings only. A rollout for any other MAC is ignored and logged. The merged settings must pass the
+  [device settings' checks](#the-device-settings): exactly these three fields, a Pi 4 image, a channel, and a token
+  that no other device's settings or rollout has, nor the device's own settings: their install would count as the
+  rollout's. A rollout that fails them is `invalid`, with its errors in the record, and the device gets no answer until
+  the rollout is fixed or removed: neither its rollout's nor its older settings. The errors say what is wrong without
+  the value, and name no unknown field, so a token put into the wrong field never reaches the record or the log.
+- **Superseded.** When the server first applies a rollout, it records the SHA-256 of the device settings'
+  `install_token`. Once the settings have another token, they win: the rollout is ignored and marked `superseded`, and
+  stays so until the page replaces or removes it.
+- **After "done"** the rollout stays applied. Removing it would make the settings' older token pending again and install
+  the device with its old settings: removing a rollout always returns the device to its settings, so the page removes
+  only rollouts that haven't started installing.
+- **One rollout from the next** is told apart by its token, as in the device settings: a new `image` or `channel` with
+  the same token applies only from the device's next install.
+- **State**, in the record under `<mac>.rollout`, next to the device's entry:
+  `{"token_sha256": "…", "secret_token_sha256": "…", "state": "armed", "errors": []}`. `state` is `armed` (the server
+  answers the device's network boot), `installing` (`GET /install` handed out its install), `done`, `failed` (every
+  attempt failed, or the last one never reported: within 2 hours, or before the server restarted), `superseded` or
+  `invalid`. A failure report with attempts left arms it again; a late "done" makes a failed rollout done. `token_sha256` is the
+  SHA-256 of the rollout's token; the record never holds a token. Older servers skip these keys.
 
 ### The HTTP service
 

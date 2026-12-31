@@ -15,7 +15,9 @@ every other device gets no answer and boots its own disk. The server reads
 the device settings from the mounted Secret, and again whenever the kubelet
 updates it, and keeps the install record in a ConfigMap through the
 Kubernetes API. It publishes the device view, the settings without their
-secrets, in another ConfigMap whenever they change (devices_view). The HTTP
+secrets, in another ConfigMap whenever they change (devices_view), and reads
+the control page's rollouts from a Secret every few seconds (rollouts). The
+HTTP
 service (http_service) hands each device its install and the release image
 (releases, image_cache).
 
@@ -30,6 +32,8 @@ Settings come from the environment (the Helm chart sets them):
                              (required)
     PI_FORGE_DEVICES_VIEW    the name of the device view's ConfigMap
                              (required)
+    PI_FORGE_ROLLOUTS        the name of the rollouts' Secret (required); it
+                             may be missing
     PI_FORGE_DEVICES         the mounted device Secret; it may be missing
     PI_FORGE_CACHE           the image cache, an emptyDir
     PI_FORGE_CACHE_SIZE      its sizeLimit, such as 10Gi
@@ -70,6 +74,7 @@ from install_state import InstallRecord, Installs
 from kube_api import Kubernetes, KubernetesError
 import netinstall_devices
 from releases import GitHub, Releases
+from rollouts import RolloutsSecret
 
 SIOCGIFADDR = 0x8915
 SIOCGIFNETMASK = 0x891B
@@ -97,6 +102,7 @@ class Settings:
     http_port: int
     install_record: str
     devices_view: str
+    rollouts: str
     devices: Path
     cache: Path
     cache_size: int
@@ -127,6 +133,9 @@ class Settings:
         view = env.get("PI_FORGE_DEVICES_VIEW", "")
         if not CONFIGMAP_NAME.fullmatch(view):
             raise ValueError(f"PI_FORGE_DEVICES_VIEW must name the device view's ConfigMap, not {view!r}")
+        rollouts = env.get("PI_FORGE_ROLLOUTS", "")
+        if not CONFIGMAP_NAME.fullmatch(rollouts):
+            raise ValueError(f"PI_FORGE_ROLLOUTS must name the rollouts' Secret, not {rollouts!r}")
         cache_size = parse_quantity(env.get("PI_FORGE_CACHE_SIZE", "10Gi"))
         repository = env.get("PI_FORGE_REPOSITORY", "NNTin/pi-forge")
         if not REPOSITORY.fullmatch(repository):
@@ -140,6 +149,7 @@ class Settings:
             http_port=int(port_text),
             install_record=record,
             devices_view=view,
+            rollouts=rollouts,
             devices=Path(env.get("PI_FORGE_DEVICES", "/etc/pi-forge/devices")),
             cache=Path(env.get("PI_FORGE_CACHE", "/var/cache/pi-forge")),
             cache_size=cache_size,
@@ -257,18 +267,21 @@ class DeviceSettings:
         return Snapshot(devices_view.VALID, evaluation.devices, evaluation.summaries)
 
 
-def watch(device_settings, installs, view, cache, stopping, interval=WATCH_INTERVAL,
+def watch(device_settings, rollouts, installs, view, cache, stopping, interval=WATCH_INTERVAL,
           record_interval=RECORD_INTERVAL, clock=time.monotonic):
-    """Read the install record every record_interval seconds, and the device
-    settings whenever they change, and publish their view; drop the images
-    nobody needs.
+    """Read the install record every record_interval seconds, the rollouts
+    every round, and the device settings whenever they change, and publish
+    their view; drop the images nobody needs.
 
     The record is read again so that an edit of the ConfigMap, such as a
     fixed or removed entry, takes effect without a restart; the view is
     compared with its ConfigMap then too, and written again when someone
-    else changed it. A view that cannot be written is tried again every
-    round. Only a change is logged."""
+    else changed it. The rollouts are read every round, so that a rollout
+    arms within seconds; when they can't be, the last ones read stay in
+    use. A view that cannot be written is tried again every round. Only a
+    change is logged."""
     record_error = None
+    rollouts_error = None
     view_error = None
     record_seen = None
     record_read = None
@@ -296,14 +309,22 @@ def watch(device_settings, installs, view, cache, stopping, interval=WATCH_INTER
                 installs.set_devices(snapshot.devices)
                 view.set(snapshot.view())
             try:
+                installs.set_rollouts(rollouts.read())
+                rollouts_error = None
+            except KubernetesError as error:
+                if str(error) != rollouts_error:
+                    log("rollouts-unavailable", error=str(error))
+                rollouts_error = str(error)
+            try:
                 view.flush()
                 view_error = None
             except KubernetesError as error:
                 if str(error) != view_error:
                     log("devices-view-unavailable", error=str(error))
                 view_error = str(error)
-            # Also signals dnsmasq again when the last signal failed.
-            installs.refresh()
+            # Also writes rollout states that failed before, and signals
+            # dnsmasq again when the last signal failed.
+            installs.sync()
             cache.keep(installs.wanted_images())
         except Exception as error:  # noqa: BLE001 - the watcher must keep running
             log("watch-failed", error=error.__class__.__name__)
@@ -339,6 +360,7 @@ def serve(env=os.environ):
         http_port=settings.http_port,
         install_record=settings.install_record,
         devices_view=settings.devices_view,
+        rollouts=settings.rollouts,
         cache_size=settings.cache_size,
         repository=settings.repository,
     )
@@ -372,7 +394,8 @@ def serve(env=os.environ):
 
     stopping = threading.Event()
     view = DevicesView(kube, settings.devices_view, log)
-    threading.Thread(target=watch, args=(DeviceSettings(settings.devices), installs, view, cache, stopping),
+    rollouts = RolloutsSecret(kube, settings.rollouts, log)
+    threading.Thread(target=watch, args=(DeviceSettings(settings.devices), rollouts, installs, view, cache, stopping),
                      daemon=True).start()
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     log("listening", http=f"{address}:{settings.http_port}")

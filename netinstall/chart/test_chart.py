@@ -133,13 +133,17 @@ class ChartTest(unittest.TestCase):
         self.assertNotIn("annotations", view["metadata"])
         self.assertEqual(self.env()["PI_FORGE_DEVICES_VIEW"], "netinstall-devices-view")
 
-    def test_the_server_may_change_its_install_record_and_device_view_only(self):
+    def test_the_server_may_change_its_record_and_view_and_read_the_rollouts_only(self):
         role = self.objects["Role", "netinstall-server"]
         self.assertEqual(
             role["rules"],
             [{"apiGroups": [""], "resources": ["configmaps"],
-              "resourceNames": ["netinstall-installed", "netinstall-devices-view"], "verbs": ["get", "update"]}],
+              "resourceNames": ["netinstall-installed", "netinstall-devices-view"], "verbs": ["get", "update"]},
+             {"apiGroups": [""], "resources": ["secrets"], "resourceNames": ["netinstall-rollouts"], "verbs": ["get"]}],
         )
+        self.assertEqual(self.env()["PI_FORGE_ROLLOUTS"], "netinstall-rollouts")
+        # The control page writes the Secret; the chart has none.
+        self.assertNotIn(("Secret", "netinstall-rollouts"), self.objects)
         binding = self.objects["RoleBinding", "netinstall-server"]
         self.assertEqual(binding["subjects"], [{"kind": "ServiceAccount", "name": "netinstall", "namespace": "pi-forge"}])
         self.assertEqual(self.pod["serviceAccountName"], "netinstall")

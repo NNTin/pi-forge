@@ -243,7 +243,7 @@ jobs:
             --volume "$fake/account:/var/run/secrets/kubernetes.io/serviceaccount:ro" \
             --volume "$fake/devices:/etc/pi-forge/devices:ro" \
             --env "PI_FORGE_INTERFACE=$IFACE" --env PI_FORGE_INSTALL_RECORD=netinstall-installed \
-            --env PI_FORGE_DEVICES_VIEW=netinstall-devices-view \
+            --env PI_FORGE_DEVICES_VIEW=netinstall-devices-view --env PI_FORGE_ROLLOUTS=netinstall-rollouts \
             --env PI_FORGE_CACHE=/var/cache/pi-forge --env PI_FORGE_CACHE_SIZE=1Gi \
             --env "KUBERNETES_SERVICE_HOST=$ADDRESS" --env KUBERNETES_SERVICE_PORT=8443 \
             --env "PI_FORGE_GITHUB_API=https://$ADDRESS:8443" \
@@ -343,6 +343,50 @@ jobs:
           code=$(curl -sS -o /dev/null -w '%{http_code}' "$server/install?mac=$one")
           test "$code" = 404
 
+          # A rollout, as the control page writes it: device 1 gets
+          # pi-forge-emeet from nightly with the rollout's token, within
+          # seconds, and every other setting from the device Secret.
+          rollout_token=rollout-token-test-0000000001
+          rollout() { kube netinstall-installed | jq -r '.data["dc-a6-32-00-00-01.rollout"] | fromjson | .state'; }
+          value=$(jq -cn --arg token "$rollout_token" \
+            '{image: "pi-forge-emeet", channel: "nightly", install_token: $token}' | base64 -w0)
+          jq -n --arg value "$value" '{apiVersion: "v1", kind: "Secret", type: "Opaque",
+              metadata: {name: "netinstall-rollouts", namespace: "pi-forge"}, data: {"dc-a6-32-00-00-01": $value}}' |
+            curl -fsS --cacert "$fake/account/ca.crt" -X PUT -H 'Authorization: Bearer fake-token' \
+              -H 'Content-Type: application/json' --data @- \
+              "https://$ADDRESS:8443/api/v1/namespaces/pi-forge/secrets/netinstall-rollouts" >/dev/null
+          for _ in $(seq 30); do
+            [[ $(hosts | wc -l) == 2 ]] && break
+            sleep 1
+          done
+          diff <(hosts) - <<<"$one,set:pi-forge-install
+          $two,set:pi-forge-install"
+          test "$(rollout)" = armed
+          curl -fsS "$server/install?mac=$one" -o rollout.json
+          jq -e --arg token "$rollout_token" '.token == $token and .disk == "sd" and
+            (.image.url | test("/pi-forge-emeet[.]img[.]xz[?]")) and
+            (.cloud_init["user-data"] | contains("pi-forge-example-1"))' rollout.json
+          test "$(rollout)" = installing
+          code=$(curl -sS -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' \
+            --data "{\"mac\": \"$one\", \"token\": \"$token\"}" "$server/install/done")
+          test "$code" = 403
+          code=$(curl -sS -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' \
+            --data "{\"mac\": \"$one\", \"token\": \"$rollout_token\"}" "$server/install/done")
+          test "$code" = 204
+          test "$(rollout)" = "done"
+          kube netinstall-installed | tee -a record.json | jq -e '.data["dc-a6-32-00-00-01"] | fromjson |
+            .done and .install.image == "pi-forge-emeet" and .install.channel == "nightly" and
+            .install.release == "nightly"'
+          # The rollout stays applied after done, across a restart: the
+          # Secret's older token is not pending again.
+          test "$(hosts)" = "$two,set:pi-forge-install"
+          docker restart netinstall
+          for _ in $(seq 30); do
+            docker exec netinstall /usr/local/bin/pi-forge-netinstall health && [[ -n $(hosts) ]] && break
+            sleep 1
+          done
+          test "$(hosts)" = "$two,set:pi-forge-install"
+
           # The server runs as dnsmasq's user, which may signal dnsmasq.
           docker exec netinstall grep -E '^Uid:\s+100\s' /proc/1/status
           docker logs netinstall >server.log 2>&1
@@ -354,7 +398,7 @@ jobs:
           if grep -F '"event": "reload-failed"' server.log; then exit 1; fi
           # No secret value of the device settings is in the log, and none
           # of them, nor a token's hash, in the record or the view.
-          for secret in placeholder-token- example-passphrase "Example network" AAAAC3NzaC1lZDI1NTE5; do
+          for secret in placeholder-token- rollout-token- example-passphrase "Example network" AAAAC3NzaC1lZDI1NTE5; do
             if grep -F "$secret" server.log record.json view.json; then
               echo "the log, the record or the view holds a secret value" >&2
               exit 1

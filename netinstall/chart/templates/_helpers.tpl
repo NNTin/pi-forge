@@ -28,3 +28,8 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- define "netinstall.devicesView" -}}
 {{ .Release.Name }}-devices-view
 {{- end }}
+
+{{/* The rollouts: the control page writes this Secret, the server only reads it. */}}
+{{- define "netinstall.rollouts" -}}
+{{ .Release.Name }}-rollouts
+{{- end }}
