@@ -602,6 +602,18 @@ class Installs:
             self._update(mac, lambda entry: replace(entry, proof_sha256=""))
             return mac
 
+    def restore_proof(self, mac, proof):
+        """Give the device's entry the enrollment proof back, after use_proof,
+        unless an install handed out a newer one since; Unavailable when the
+        record can't be written."""
+        with self.lock:
+            entry = self.record.entries.get(mac)
+            if entry is None or entry.proof_sha256:
+                return
+            digest = token_sha256(proof)
+            self._update(mac, lambda entry: entry if entry is None or entry.proof_sha256
+                         else replace(entry, proof_sha256=digest))
+
     def rollout_command(self, mac):
         """The id of the command "reboot for install" for the device: the
         SHA-256 of its rollout's token, while the rollout is armed; else None."""

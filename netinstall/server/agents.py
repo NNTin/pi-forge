@@ -419,18 +419,33 @@ class DeviceApi:
         proof_device = self.installs.use_proof(proof) if proof is not None else None
         if proof is not None:
             request.fields["proof_valid"] = proof_device is not None
-        if current is None and proof_device is None:
-            pending = sum(1 for other in self.agents.agents if self.status(other) == PENDING)
-            if pending >= MAX_PENDING:
-                raise Refused(HTTPStatus.TOO_MANY_REQUESTS, f"{MAX_PENDING} keys are pending already; "
-                                                            "approve or reject them first")
-            if not self.enrollments.allow():
-                raise Refused(HTTPStatus.TOO_MANY_REQUESTS, "too many new keys at once; try again later")
         agent = current or Agent(public_key=value["public_key"], macs=(), hostname="", enrolled=utc(self.clock()))
         agent = replace(agent, macs=agent.macs or tuple(macs), hostname=hostname,
                         proof_device=proof_device or agent.proof_device)
-        if agent != current:
+        if agent == current:
+            # Nothing to write.
+            return self._enrolled(request, key)
+        if proof_device is None and (current is None or self.status(key) == PENDING):
+            # A new key, or a pending key's change, without a proof: each is
+            # a write of the agents, so they are capped and rate-limited.
+            if current is None:
+                pending = sum(1 for other in self.agents.agents if self.status(other) == PENDING)
+                if pending >= MAX_PENDING:
+                    raise Refused(HTTPStatus.TOO_MANY_REQUESTS, f"{MAX_PENDING} keys are pending already; "
+                                                                "approve or reject them first")
+            if not self.enrollments.allow():
+                raise Refused(HTTPStatus.TOO_MANY_REQUESTS, "too many enrollments at once; try again later")
+        try:
             self._store(key, agent)
+        except Unavailable:
+            if proof_device is not None:
+                # The proof was used for a key that isn't stored: give it
+                # back, so that the agent's next try is approved by it.
+                self._restore_proof(proof_device, proof)
+            raise
+        return self._enrolled(request, key)
+
+    def _enrolled(self, request, key):
         status = self.status(key)
         request.fields["key_status"] = status
         return HTTPStatus.OK, {"status": status}
@@ -485,6 +500,13 @@ class DeviceApi:
         if status != APPROVED or key not in self.agents.agents:
             raise Refused(HTTPStatus.FORBIDDEN, "the key is not approved; enroll it")
         return key
+
+    def _restore_proof(self, device, proof):
+        try:
+            self.installs.restore_proof(device, proof)
+        except Unavailable:
+            # Spent then: the key needs the control page's approval.
+            self.log("proof-restore-failed", device=device)
 
     def _store(self, key, agent):
         try:

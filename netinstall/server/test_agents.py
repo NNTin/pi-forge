@@ -5,6 +5,7 @@ import copy
 from http import HTTPStatus
 import json
 import unittest
+from unittest import mock
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
@@ -235,11 +236,34 @@ class DeviceApiTest(InstallsFixture):
     def test_new_keys_are_rate_limited(self):
         for _ in range(agents.ENROLL_BURST):
             self.assertEqual(self.send_new()[0], HTTPStatus.OK)
-        self.assertEqual(self.send_new(), (HTTPStatus.TOO_MANY_REQUESTS, "too many new keys at once; try again later"))
+        self.assertEqual(self.send_new(), (HTTPStatus.TOO_MANY_REQUESTS, "too many enrollments at once; try again later"))
         self.monotonic.now += agents.ENROLL_INTERVAL
         self.assertEqual(self.send_new()[0], HTTPStatus.OK)
         # A key that is known already is not limited.
         self.assertEqual(self.send_new()[0], HTTPStatus.TOO_MANY_REQUESTS)
+
+    def test_re_enrolls_of_pending_keys_are_rate_limited(self):
+        # Each changed re-enroll of a pending key writes the agents: limited
+        # like new keys. One that changes nothing writes nothing, and isn't.
+        self.send("POST", "enroll", self.device.enrollment())
+        writes = self.kube.configmaps[AGENTS]["metadata"]["resourceVersion"]
+        for _ in range(3 * agents.ENROLL_BURST):
+            self.assertEqual(self.send("POST", "enroll", self.device.enrollment())[1], {"status": "pending"})
+        self.assertEqual(self.kube.configmaps[AGENTS]["metadata"]["resourceVersion"], writes)
+        answers = [self.send("POST", "enroll", self.device.enrollment(hostname=f"pi-forge-{n}"))
+                   for n in range(agents.ENROLL_BURST)]
+        self.assertEqual([status for status, _ in answers], [HTTPStatus.OK] * (agents.ENROLL_BURST - 1)
+                         + [HTTPStatus.TOO_MANY_REQUESTS])
+        self.assertEqual(answers[-1][1], "too many enrollments at once; try again later")
+        self.assertEqual(self.stored()["hostname"], f"pi-forge-{agents.ENROLL_BURST - 2}")
+        self.monotonic.now += agents.ENROLL_INTERVAL
+        self.assertEqual(self.send("POST", "enroll", self.device.enrollment(hostname="pi-forge-later"))[0],
+                         HTTPStatus.OK)
+        # An approved key is not limited.
+        self.approve(self.device)
+        for n in range(2 * agents.ENROLL_BURST):
+            self.assertEqual(self.send("POST", "enroll", self.device.enrollment(hostname=f"pi-forge-a{n}"))[1],
+                             {"status": "approved"})
 
     def test_enroll_checks_its_body(self):
         cases = {
@@ -318,6 +342,41 @@ class DeviceApiTest(InstallsFixture):
         self.assertEqual(self.send("POST", "enroll", self.device.enrollment(proof=PROOF))[0],
                          HTTPStatus.SERVICE_UNAVAILABLE)
         self.assertEqual(self.send("POST", "enroll", self.device.enrollment(proof=PROOF))[1], {"status": "approved"})
+
+    def test_a_proof_whose_agent_cannot_be_stored_is_given_back(self):
+        self.install()
+        failure = KubernetesError("HTTP 500: etcdserver: timeout", 500)
+        with mock.patch.object(self.api.agents, "update", side_effect=failure):
+            self.assertEqual(self.send("POST", "enroll", self.device.enrollment(proof=PROOF))[0],
+                             HTTPStatus.SERVICE_UNAVAILABLE)
+        self.assertIsNone(self.stored())
+        entry = json.loads(self.kube.configmaps[RECORD]["data"]["dc-a6-32-00-00-01"])
+        self.assertEqual(entry["proof_sha256"], token_sha256(PROOF))
+        # The agent's next try is approved by it, once.
+        self.assertEqual(self.send("POST", "enroll", self.device.enrollment(proof=PROOF))[1], {"status": "approved"})
+        other = Device()
+        self.assertEqual(self.send("POST", "enroll", other.enrollment(proof=PROOF), device=other)[1],
+                         {"status": "pending"})
+
+    def test_a_proof_that_cannot_be_given_back_stays_used(self):
+        self.install()
+        failure = KubernetesError("HTTP 500: etcdserver: timeout", 500)
+        with mock.patch.object(self.api.agents, "update", side_effect=failure), \
+                mock.patch.object(self.installs, "restore_proof", side_effect=Unavailable("no record")):
+            self.assertEqual(self.send("POST", "enroll", self.device.enrollment(proof=PROOF))[0],
+                             HTTPStatus.SERVICE_UNAVAILABLE)
+        self.assertEqual([line for line in self.logs if line["event"] == "proof-restore-failed"],
+                         [{"event": "proof-restore-failed", "device": ONE}])
+        self.assertEqual(self.send("POST", "enroll", self.device.enrollment(proof=PROOF))[1], {"status": "pending"})
+
+    def test_a_newer_proof_is_not_replaced_by_the_old_one(self):
+        self.install()
+        self.assertEqual(self.installs.use_proof(PROOF), ONE)
+        newer = "proof-newer-" + "n" * 30
+        entry = self.installs.record.entries[ONE]
+        self.installs.record.update(ONE, lambda _: agents.replace(entry, proof_sha256=token_sha256(newer)))
+        self.installs.restore_proof(ONE, PROOF)
+        self.assertEqual(self.installs.record.entries[ONE].proof_sha256, token_sha256(newer))
 
     def test_proof_requests_skip_the_rate_limit(self):
         self.api.enrollments = RateLimit(0, 1000, clock=self.monotonic)

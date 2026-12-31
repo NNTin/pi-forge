@@ -572,7 +572,7 @@ request but the challenge is signed with the device's ed25519 key:
 | Request | Body | Answer |
 | --- | --- | --- |
 | `GET /agent/challenge` | none | `200`, a challenge |
-| `POST /agent/enroll` | `{"public_key": "…", "macs": ["dc:a6:32:…"], "hostname": "…", "proof": "…"}`, `proof` optional, at most 4 KiB | `200` `{"status": "approved"}` or `{"status": "pending"}`; `403` `{"status": "rejected"}`; `409` when an enrolled key names other MACs; `429` when 20 keys are pending, or too many new keys come at once |
+| `POST /agent/enroll` | `{"public_key": "…", "macs": ["dc:a6:32:…"], "hostname": "…", "proof": "…"}`, `proof` optional, at most 4 KiB | `200` `{"status": "approved"}` or `{"status": "pending"}`; `403` `{"status": "rejected"}`; `409` when an enrolled key names other MACs; `429` when 20 keys are pending, or too many enrollments without a proof come at once: new keys, and changes of pending keys (a burst of 5, then one per 10 s) |
 | `POST /agent/report` | Any of `image` and each of `links` (objects of up to 16 short values), `boot_order`, `uptime` (seconds) and `agent_version`, at most 8 KiB | `204`; `429` for more than one report per 10 s |
 | `GET /agent/commands` | none | `200` `{"commands": [{"id": "…", "command": "reboot-for-install"}]}`, or no commands |
 | `POST /agent/commands` | `{"id": "…", "result": "accepted"}`, or `"refused"` with a `reason`, at most 1 KiB | `204`; `409` when the id is not the command of the device's rollout |
@@ -591,7 +591,8 @@ answers are JSON and unsigned. Nothing secret goes either way but the proof, whi
   `/var/lib/pi-forge-agent/enrollment.json`, mode `0600`, with `{"enrollment_proof": "…", "server": "ADDRESS:PORT"}`.
   The proof is new for every install, 256 random bits, and the record keeps its SHA-256 only, with the device's entry.
   An enroll with it approves the key for that device, once: the record forgets the hash then, and a new install hands
-  out a new proof. With the agent off, the user-data is exactly Imager's.
+  out a new proof. When the server can't store the key after that, it puts the hash back, so the agent's next try is
+  approved by it. With the agent off, the user-data is exactly Imager's.
 - **The agents**, ConfigMap `<release>-agents`, which only the server writes: one key per fingerprint,
   `{"public_key": "…", "macs": […], "hostname": "…", "enrolled": "…", "proof_device": "dc:a6:32:…" or null, "report":
   {…} or null, "reported": "…" or null}`, with the server's times. A key's device is that of its proof, or else the one
