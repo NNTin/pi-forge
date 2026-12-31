@@ -2,6 +2,7 @@
 cloud-init files it renders (golden files)."""
 import base64
 import contextlib
+import dataclasses
 import importlib.util
 import io
 import json
@@ -285,6 +286,40 @@ class Rendering(unittest.TestCase):
                 if device.wifi:
                     wlan = yaml.safe_load(files["network-config"])["network"]["wifis"]["wlan0"]
                     self.assertEqual(list(wlan["access-points"]), [device.wifi.ssid])
+
+    def test_the_agents_configuration_on_both_families(self):
+        # The golden files' devices, with the agent on: user-data gets one
+        # write_files entry after Imager's own lines, which stay as they are.
+        enrollment = nd.AgentEnrollment(server="192.168.1.23:8067", proof="proof-SECRET-" + "p" * 30)
+        for device in self.devices.values():
+            with self.subTest(device=device.hostname, init_format=device.image.init_format):
+                imager = device.cloud_init()
+                on = dataclasses.replace(device, agent_enabled=True).cloud_init(enrollment)
+                self.assertEqual(on.keys(), imager.keys())
+                self.assertEqual(on.get("network-config"), imager.get("network-config"))
+                self.assertTrue(on["user-data"].startswith(imager["user-data"]))
+                config = yaml.safe_load(on["user-data"])
+                self.assertEqual({key: value for key, value in config.items() if key != "write_files"},
+                                 yaml.safe_load(imager["user-data"]))
+                (entry,) = config["write_files"]
+                self.assertEqual(entry, {"path": "/var/lib/pi-forge-agent/enrollment.json", "owner": "root:root",
+                                         "permissions": "0600", "content": entry["content"]})
+                self.assertEqual(json.loads(entry["content"]),
+                                 {"server": "192.168.1.23:8067", "enrollment_proof": "proof-SECRET-" + "p" * 30})
+        self.assertNotIn("proof-SECRET", repr(enrollment))
+
+    def test_with_the_agent_off_user_data_is_imagers(self):
+        enrollment = nd.AgentEnrollment(server="192.168.1.23:8067", proof="proof-SECRET-" + "p" * 30)
+        for device in self.devices.values():
+            with self.subTest(device=device.hostname):
+                self.assertFalse(device.agent_enabled)
+                self.assertEqual(device.cloud_init(enrollment), device.cloud_init())
+
+    def test_nixos_runs_cloud_inits_write_files(self):
+        # What the agent's entry needs of the NixOS images.
+        base = (ROOT / "os/nixos/modules/base.nix").read_text(encoding="utf-8")
+        modules = base[base.index("cloud_init_modules"):base.index("cloud_config_modules")]
+        self.assertIn('"write-files"', modules)
 
     def test_nixos_reads_the_wifi_of_network_config(self):
         spec = importlib.util.spec_from_file_location("pi_forge_network", ROOT / "os/nixos/files/pi_forge_network.py")

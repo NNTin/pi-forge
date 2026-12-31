@@ -167,9 +167,43 @@ class Device:
             wifi_ssid=wifi.ssid, wifi_password=wifi.password, wifi_country=wifi.country,
         )
 
-    def cloud_init(self):
-        """{file name: contents}: what Imager writes to the boot partition."""
-        return imager_cloudinit.files(self.imager_settings(), self.image.init_format)
+    def cloud_init(self, agent=None):
+        """{file name: contents}: what Imager writes to the boot partition.
+
+        agent, an AgentEnrollment, adds the agent's configuration to
+        user-data when the device enables the agent; otherwise user-data is
+        exactly Imager's."""
+        files = imager_cloudinit.files(self.imager_settings(), self.image.init_format)
+        if agent is not None and self.agent_enabled:
+            files["user-data"] = agent.add_to(files["user-data"])
+        return files
+
+
+# Where the install leaves the agent's configuration (pi-forge#87), for the
+# agent of pi-forge#89: root's only, as it holds the enrollment proof.
+AGENT_CONFIG = "/var/lib/pi-forge-agent/enrollment.json"
+
+
+@dataclass(frozen=True)
+class AgentEnrollment:
+    """What an install tells the device's agent: the network install
+    server's LAN address and port, and a one-time enrollment proof."""
+
+    server: str
+    proof: str = field(repr=False)
+
+    def add_to(self, user_data):
+        """user-data with a write_files entry of the agent's configuration.
+
+        Imager's user-data has no write_files of its own, so the entry is a
+        top-level key after the others: cloud-init's write-files module
+        writes it on both families (os/nixos/modules/base.nix runs it)."""
+        # One line, so that YAML keeps it on one line too.
+        content = json.dumps({"enrollment_proof": self.proof, "server": self.server}, sort_keys=True)
+        entry = {"write_files": [{"path": AGENT_CONFIG, "owner": "root:root", "permissions": "0600",
+                                  "content": content}]}
+        base = user_data.rstrip("\n") if user_data else "#cloud-config"
+        return base + "\n" + yaml.safe_dump(entry, sort_keys=False, width=1 << 16)
 
 
 class SchemaError(Exception):

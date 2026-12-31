@@ -8,8 +8,8 @@ Each directory that holds test_*.py files runs in a Python of its own, with
 that directory as the import path, as `python3 -m unittest discover -s
 DIRECTORY` would run it: the tests of a directory import each other by name.
 The tests of shared/, os/nixos
-and netinstall/chart need PyYAML; those of the chart also need helm, and skip
-without it. The website's tests are in site/ and run
+and netinstall/ need PyYAML, those of netinstall/server also cryptography;
+those of the chart also need helm, and skip without it. The website's tests are in site/ and run
 with the website (see README.md).
 """
 from pathlib import Path

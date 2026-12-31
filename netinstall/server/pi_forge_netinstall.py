@@ -17,7 +17,8 @@ updates it, and keeps the install record in a ConfigMap through the
 Kubernetes API. It publishes the device view, the settings without their
 secrets, in another ConfigMap whenever they change (devices_view), and reads
 the control page's rollouts from a Secret every few seconds (rollouts). The
-HTTP
+agents' device API (agents) keeps the keys and reports in a ConfigMap of its
+own and reads the control page's approvals from another. The HTTP
 service (http_service) hands each device its install and the release image
 (releases, image_cache).
 
@@ -34,6 +35,9 @@ Settings come from the environment (the Helm chart sets them):
                              (required)
     PI_FORGE_ROLLOUTS        the name of the rollouts' Secret (required); it
                              may be missing
+    PI_FORGE_AGENTS          the name of the agents' ConfigMap (required)
+    PI_FORGE_APPROVALS       the name of the approvals' ConfigMap (required);
+                             it may be missing
     PI_FORGE_DEVICES         the mounted device Secret; it may be missing
     PI_FORGE_CACHE           the image cache, an emptyDir
     PI_FORGE_CACHE_SIZE      its sizeLimit, such as 10Gi
@@ -65,6 +69,7 @@ import threading
 import time
 import urllib.request
 
+from agents import AgentRecord, Approvals, DeviceApi
 import devices_view
 from devices_view import DevicesView
 import dnsmasq_config
@@ -103,6 +108,8 @@ class Settings:
     install_record: str
     devices_view: str
     rollouts: str
+    agents: str
+    approvals: str
     devices: Path
     cache: Path
     cache_size: int
@@ -133,9 +140,12 @@ class Settings:
         view = env.get("PI_FORGE_DEVICES_VIEW", "")
         if not CONFIGMAP_NAME.fullmatch(view):
             raise ValueError(f"PI_FORGE_DEVICES_VIEW must name the device view's ConfigMap, not {view!r}")
-        rollouts = env.get("PI_FORGE_ROLLOUTS", "")
-        if not CONFIGMAP_NAME.fullmatch(rollouts):
-            raise ValueError(f"PI_FORGE_ROLLOUTS must name the rollouts' Secret, not {rollouts!r}")
+        names = {}
+        for name, what in (("PI_FORGE_ROLLOUTS", "the rollouts' Secret"), ("PI_FORGE_AGENTS", "the agents' ConfigMap"),
+                           ("PI_FORGE_APPROVALS", "the approvals' ConfigMap")):
+            names[name] = env.get(name, "")
+            if not CONFIGMAP_NAME.fullmatch(names[name]):
+                raise ValueError(f"{name} must name {what}, not {names[name]!r}")
         cache_size = parse_quantity(env.get("PI_FORGE_CACHE_SIZE", "10Gi"))
         repository = env.get("PI_FORGE_REPOSITORY", "NNTin/pi-forge")
         if not REPOSITORY.fullmatch(repository):
@@ -149,7 +159,9 @@ class Settings:
             http_port=int(port_text),
             install_record=record,
             devices_view=view,
-            rollouts=rollouts,
+            rollouts=names["PI_FORGE_ROLLOUTS"],
+            agents=names["PI_FORGE_AGENTS"],
+            approvals=names["PI_FORGE_APPROVALS"],
             devices=Path(env.get("PI_FORGE_DEVICES", "/etc/pi-forge/devices")),
             cache=Path(env.get("PI_FORGE_CACHE", "/var/cache/pi-forge")),
             cache_size=cache_size,
@@ -267,61 +279,57 @@ class DeviceSettings:
         return Snapshot(devices_view.VALID, evaluation.devices, evaluation.summaries)
 
 
-def watch(device_settings, rollouts, installs, view, cache, stopping, interval=WATCH_INTERVAL,
+def watch(device_settings, rollouts, installs, view, device_api, cache, stopping, interval=WATCH_INTERVAL,
           record_interval=RECORD_INTERVAL, clock=time.monotonic):
     """Read the install record every record_interval seconds, the rollouts
-    every round, and the device settings whenever they change, and publish
-    their view; drop the images nobody needs.
+    and the approvals every round, and the device settings whenever they
+    change, and publish their view; drop the images nobody needs.
 
     The record is read again so that an edit of the ConfigMap, such as a
     fixed or removed entry, takes effect without a restart; the view is
     compared with its ConfigMap then too, and written again when someone
-    else changed it. The rollouts are read every round, so that a rollout
-    arms within seconds; when they can't be, the last ones read stay in
-    use. A view that cannot be written is tried again every round. Only a
-    change is logged."""
-    record_error = None
-    rollouts_error = None
-    view_error = None
+    else changed it. The rollouts and approvals are read every round, so
+    that a rollout arms within seconds; when they can't be, the last ones
+    read stay in use. A view that cannot be written, and the agents'
+    ConfigMap until it is read, are tried again every round. Only a change
+    is logged."""
+    errors = {}
+
+    def attempt(what, action):
+        """Run action; a KubernetesError is logged once, until it changes or action works."""
+        try:
+            action()
+        except KubernetesError as error:
+            if errors.get(what) != str(error):
+                log(f"{what}-unavailable", error=str(error))
+            errors[what] = str(error)
+            return False
+        errors.pop(what, None)
+        return True
+
     record_seen = None
     record_read = None
     while True:
         try:
             now = clock()
             if not installs.record.loaded or record_read is None or now - record_read >= record_interval:
-                try:
-                    installs.load_record()
+                # On failure the last record read stays in use.
+                if attempt("record", installs.load_record):
                     record_read = now
                     view.recheck()
-                    record_error = None
                     seen = (installs.record.entries, installs.record.invalid)
                     if seen != record_seen:
                         log("record", devices=sorted(installs.record.entries), invalid=sorted(installs.record.invalid),
                             name=installs.record.name)
                     record_seen = seen
-                except KubernetesError as error:
-                    # The last record read stays in use.
-                    if str(error) != record_error:
-                        log("record-unavailable", error=str(error))
-                    record_error = str(error)
             snapshot = device_settings.read()
             if snapshot is not None:
                 installs.set_devices(snapshot.devices)
                 view.set(snapshot.view())
-            try:
-                installs.set_rollouts(rollouts.read())
-                rollouts_error = None
-            except KubernetesError as error:
-                if str(error) != rollouts_error:
-                    log("rollouts-unavailable", error=str(error))
-                rollouts_error = str(error)
-            try:
-                view.flush()
-                view_error = None
-            except KubernetesError as error:
-                if str(error) != view_error:
-                    log("devices-view-unavailable", error=str(error))
-                view_error = str(error)
+            attempt("rollouts", lambda: installs.set_rollouts(rollouts.read()))
+            attempt("devices-view", view.flush)
+            attempt("agents", device_api.load)
+            attempt("approvals", lambda: device_api.set_approvals(device_api.approvals_reader.read()))
             # Also writes rollout states that failed before, and signals
             # dnsmasq again when the last signal failed.
             installs.sync()
@@ -361,6 +369,8 @@ def serve(env=os.environ):
         install_record=settings.install_record,
         devices_view=settings.devices_view,
         rollouts=settings.rollouts,
+        agents=settings.agents,
+        approvals=settings.approvals,
         cache_size=settings.cache_size,
         repository=settings.repository,
     )
@@ -386,7 +396,10 @@ def serve(env=os.environ):
     installs = Installs(InstallRecord(kube, settings.install_record, log), hosts, log)
     github = GitHub(settings.github_api, settings.repository)
     cache = ImageCache(settings.cache, settings.cache_size, github.open, log)
-    app = App(installs, Releases(github), cache, subnet, lambda: dnsmasq.poll() is None, log)
+    device_api = DeviceApi(AgentRecord(kube, settings.agents, log), Approvals(kube, settings.approvals, log), installs,
+                           log)
+    app = App(installs, Releases(github), cache, device_api, f"{address}:{settings.http_port}", subnet,
+              lambda: dnsmasq.poll() is None, log)
     httpd = Server((address, settings.http_port), app)
     (settings.run_dir / "http-address").write_text(f"{address}:{settings.http_port}\n", encoding="utf-8")
     drop_privileges()
@@ -395,8 +408,8 @@ def serve(env=os.environ):
     stopping = threading.Event()
     view = DevicesView(kube, settings.devices_view, log)
     rollouts = RolloutsSecret(kube, settings.rollouts, log)
-    threading.Thread(target=watch, args=(DeviceSettings(settings.devices), rollouts, installs, view, cache, stopping),
-                     daemon=True).start()
+    threading.Thread(target=watch, args=(DeviceSettings(settings.devices), rollouts, installs, view, device_api, cache,
+                                         stopping), daemon=True).start()
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     log("listening", http=f"{address}:{settings.http_port}")
 

@@ -65,7 +65,7 @@ jobs:
           # they fail instead of skipping.
           PI_FORGE_REQUIRE_HELM: '1'
         run: |
-          pip install pyyaml
+          pip install pyyaml cryptography
           python3 shared/run-tests.py
 
       - uses: ./os/raspios/actions/check

@@ -22,8 +22,8 @@ spec:
         {{- include "netinstall.selector" . | nindent 8 }}
     spec:
       serviceAccountName: {{ .Release.Name }}
-      # The server reads and updates its install record and device view, and
-      # reads the rollouts, with this token.
+      # The server reads and updates its install record, device view and
+      # agents, and reads the rollouts and approvals, with this token.
       automountServiceAccountToken: true
       # proxyDHCP and TFTP answer broadcasts on the LAN segment itself.
       hostNetwork: true
@@ -73,6 +73,10 @@ spec:
               value: {{ include "netinstall.devicesView" . | quote }}
             - name: PI_FORGE_ROLLOUTS
               value: {{ include "netinstall.rollouts" . | quote }}
+            - name: PI_FORGE_AGENTS
+              value: {{ include "netinstall.agents" . | quote }}
+            - name: PI_FORGE_APPROVALS
+              value: {{ include "netinstall.approvals" . | quote }}
           ports:
             - {name: dhcp, containerPort: 67, protocol: UDP}
             - {name: tftp, containerPort: 69, protocol: UDP}

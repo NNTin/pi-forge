@@ -1,7 +1,7 @@
-# The server may read and update its install record and its device view,
-# and read the rollouts Secret that the control page writes, each by name,
-# and nothing else. The chart creates no rollouts Secret: without it there
-# are no rollouts.
+# The server may read and update its install record, its device view and
+# the agents, and read the rollouts Secret and the approvals that the
+# control page writes, each by name, and nothing else. The chart creates no
+# rollouts Secret: without it there are no rollouts.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -21,7 +21,12 @@ rules:
     resourceNames:
       - {{ include "netinstall.record" . | quote }}
       - {{ include "netinstall.devicesView" . | quote }}
+      - {{ include "netinstall.agents" . | quote }}
     verbs: [get, update]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [{{ include "netinstall.approvals" . | quote }}]
+    verbs: [get]
   - apiGroups: [""]
     resources: [secrets]
     resourceNames: [{{ include "netinstall.rollouts" . | quote }}]

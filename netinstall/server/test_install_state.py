@@ -64,6 +64,8 @@ class FakeKube:
 
     def get_configmap(self, name):
         self._fail()
+        if name not in self.configmaps:
+            raise KubernetesError(f"HTTP 404: configmaps {name!r} not found", 404)
         return copy.deepcopy(self.configmaps[name])
 
     def replace_configmap(self, configmap):

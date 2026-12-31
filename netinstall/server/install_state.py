@@ -29,6 +29,11 @@ report. Entries without install, from older servers, are still valid; so
 is a done report for an attempt the record has no install of, which stores
 only finished.
 
+proof_sha256 is the SHA-256 of the enrollment proof that the last attempt
+handed the device's agent, when its settings enable the agent; it is gone
+once the agent used it, or with the next attempt. The proof itself is in
+no record and no log.
+
 An attempt is an install the server handed out (GET /install). It ends
 with done, or it failed: the installer reported the failure, or it never
 reported and the device asked again. After MAX_ATTEMPTS attempts with one
@@ -121,6 +126,19 @@ class Install:
         return cls(**{name: value[name] or "" for name in cls.FIELDS})
 
 
+class _Changed(Exception):
+    """The entry is not the one use_proof left any more."""
+
+
+@dataclass(frozen=True)
+class UsedProof:
+    """An enrollment proof that use_proof used: the device, and its entry as
+    use_proof wrote it, without the proof's hash."""
+
+    mac: str
+    entry: object
+
+
 @dataclass(frozen=True)
 class Entry:
     """A device's install record."""
@@ -129,14 +147,18 @@ class Entry:
     attempts: int = 0
     done: bool = False
     install: Install = None
+    # Empty: no enrollment proof is waiting.
+    proof_sha256: str = ""
 
     REQUIRED = ("token_sha256", "attempts", "done")
-    OPTIONAL = ("install",)
+    OPTIONAL = ("install", "proof_sha256")
 
     def to_text(self):
         value = {"token_sha256": self.token_sha256, "attempts": self.attempts, "done": self.done}
         if self.install is not None:
             value["install"] = self.install.to_json()
+        if self.proof_sha256:
+            value["proof_sha256"] = self.proof_sha256
         return json.dumps(value, sort_keys=True)
 
     @classmethod
@@ -154,7 +176,10 @@ class Entry:
         if not isinstance(done, bool):
             raise ValueError("done is not true or false")
         install = Install.from_json(value["install"]) if "install" in value else None
-        return cls(digest, attempts, done, install)
+        proof = value.get("proof_sha256", "")
+        if not isinstance(proof, str) or (proof and not _SHA256.fullmatch(proof)):
+            raise ValueError("proof_sha256 is not a SHA-256")
+        return cls(digest, attempts, done, install, proof)
 
 
 class InstallRecord:
@@ -339,8 +364,7 @@ class Installs:
             return
         if same and recorded.secret_token_sha256 != secret_digest:
             # The device settings won.
-            self._set_rollout(mac, RolloutState(recorded.token_sha256, recorded.secret_token_sha256,
-                                                rollouts.SUPERSEDED))
+            self._set_rollout(mac, replace(recorded, state=rollouts.SUPERSEDED, errors=()))
             return
         errors = tuple(self._rollout_errors(mac, device, rollout))
         if not same:
@@ -500,9 +524,10 @@ class Installs:
                                                     "install_token; change the token to try again")
             return self.devices[mac]
 
-    def start(self, mac, device, image):
-        """Record an attempt with the settings begin returned and the
-        ReleaseImage it installs; its number."""
+    def start(self, mac, device, image, proof_sha256=""):
+        """Record an attempt with the settings begin returned, the
+        ReleaseImage it installs and the SHA-256 of the enrollment proof it
+        hands out, if any; its number."""
         with self.lock:
             current = self.begin(mac)
             if current.install_token != device.install_token:
@@ -512,8 +537,8 @@ class Installs:
 
             def attempt(entry):
                 if entry is None or entry.token_sha256 != digest:
-                    return Entry(digest, attempts=1, install=install)
-                return replace(entry, attempts=entry.attempts + 1, install=install)
+                    return Entry(digest, attempts=1, install=install, proof_sha256=proof_sha256)
+                return replace(entry, attempts=entry.attempts + 1, install=install, proof_sha256=proof_sha256)
 
             entry = self._update(mac, attempt, self._rollout_progress(mac, rollouts.INSTALLING))
             self.handed[mac] = (digest, image.sha256, self.clock())
@@ -575,6 +600,60 @@ class Installs:
             if entry is None or entry.token_sha256 != token_sha256(token):
                 return 0
             return entry.attempts
+
+    def use_proof(self, proof):
+        """The UsedProof of the install that handed out the enrollment proof,
+        which is then used up; None for a proof no install handed out, or one
+        used."""
+        with self.lock:
+            self._ready()
+            digest = token_sha256(proof)
+            matches = [mac for mac, entry in sorted(self.record.entries.items())
+                       if entry.proof_sha256 and hmac.compare_digest(entry.proof_sha256, digest)]
+            if not matches:
+                return None
+            mac = matches[0]
+            entry = self._update(mac, lambda entry: replace(entry, proof_sha256=""))
+            return UsedProof(mac, entry)
+
+    def restore_proof(self, used, proof):
+        """Give the entry the enrollment proof back that use_proof used, while
+        it is still the entry use_proof left: the same attempt, and nothing
+        newer, such as another attempt with or without a proof, a new token
+        or a report. Unavailable when the record can't be written."""
+        digest = token_sha256(proof)
+
+        def restore(entry):
+            if entry != used.entry:
+                raise _Changed()
+            return replace(entry, proof_sha256=digest)
+
+        with self.lock:
+            if self.record.entries.get(used.mac) != used.entry:
+                return
+            try:
+                self._update(used.mac, restore)
+            except _Changed:
+                pass
+
+    def rollout_command(self, mac):
+        """The id of the command "reboot for install" for the device: the
+        SHA-256 of its rollout's token, while the rollout is armed; else None."""
+        with self.lock:
+            if self.rollout_state(mac) != rollouts.ARMED:
+                return None
+            return self.record.rollouts[mac].token_sha256
+
+    def acknowledge(self, mac, command, result, reason, time_text):
+        """Record the agent's answer to the command with the rollout; False
+        when the command is not that of the device's rollout."""
+        with self.lock:
+            self._ready()
+            if not self._applies(mac) or not hmac.compare_digest(self.record.rollouts[mac].token_sha256, command):
+                return False
+            answer = rollouts.AgentAnswer(result=result, reason=reason, time=time_text)
+            self._update(mac, rollout_change=lambda recorded: replace(recorded, agent=answer))
+            return True
 
     def _update(self, mac, change=None, rollout_change=None):
         try:

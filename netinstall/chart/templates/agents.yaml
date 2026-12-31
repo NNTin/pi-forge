@@ -1,0 +1,22 @@
+# The device API's state (pi-forge#87): the agents' keys, pending
+# enrollments and last reports, which the server writes, and the approvals
+# of their keys, which the control page writes. The chart ships both without
+# data, so an upgrade never changes them, and Helm keeps them on uninstall:
+# without them every device would have to enroll and be approved again.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "netinstall.agents" . }}
+  labels:
+    {{- include "netinstall.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "netinstall.approvals" . }}
+  labels:
+    {{- include "netinstall.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep

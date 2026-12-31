@@ -216,14 +216,16 @@ jobs:
             -CAcreateserial -days 1 -extfile <(echo "subjectAltName=IP:$address") -out "$fake/cert.pem"
           echo fake-token >"$fake/account/token"
           echo pi-forge >"$fake/account/namespace"
-          # The example's devices: 1 installs latest, 2 nightly. The files
-          # are 0644 here; in the pod the chart's fsGroup makes them
-          # readable for the server.
-          cp netinstall/devices.example.yaml "$fake/devices/devices.yaml"
+          # The example's devices: 1 installs latest, 2 nightly with the
+          # agent. The files are 0644 here; in the pod the chart's fsGroup
+          # makes them readable for the server.
+          sed '/^    wifi: null$/a\    agent: {enabled: true}' netinstall/devices.example.yaml >"$fake/devices/devices.yaml"
+          grep -Fx '    agent: {enabled: true}' "$fake/devices/devices.yaml"
           chmod 0644 "$fake"/account/* "$fake/devices/devices.yaml"
           python3 netinstall/server/fake_services.py "$address" 8443 "$fake/cert.pem" "$fake/key.pem" \
             --release v0.9.0 --release nightly --configmap netinstall-installed \
-            --configmap netinstall-devices-view >"$fake/fake.log" 2>&1 &
+            --configmap netinstall-devices-view --configmap netinstall-agents --configmap netinstall-approvals \
+            >"$fake/fake.log" 2>&1 &
           for _ in $(seq 30); do
             curl -fsS --cacert "$fake/account/ca.crt" "https://$address:8443/repos/NNTin/pi-forge/releases" >/dev/null && break
             sleep 1
@@ -244,6 +246,7 @@ jobs:
             --volume "$fake/devices:/etc/pi-forge/devices:ro" \
             --env "PI_FORGE_INTERFACE=$IFACE" --env PI_FORGE_INSTALL_RECORD=netinstall-installed \
             --env PI_FORGE_DEVICES_VIEW=netinstall-devices-view --env PI_FORGE_ROLLOUTS=netinstall-rollouts \
+            --env PI_FORGE_AGENTS=netinstall-agents --env PI_FORGE_APPROVALS=netinstall-approvals \
             --env PI_FORGE_CACHE=/var/cache/pi-forge --env PI_FORGE_CACHE_SIZE=1Gi \
             --env "KUBERNETES_SERVICE_HOST=$ADDRESS" --env KUBERNETES_SERVICE_PORT=8443 \
             --env "PI_FORGE_GITHUB_API=https://$ADDRESS:8443" \
@@ -291,8 +294,10 @@ jobs:
 
           # The settings, then the image, which matches SHA256SUMS.
           curl -fsS "$server/install?mac=$one&serial=10000000ad0e968c" -o install.json
+          # Device 1's agent is off: its user-data is Imager's, without write_files.
           jq -e --arg token "$token" '.token == $token and .disk == "sd" and
-            (.cloud_init | keys) == ["network-config", "user-data"]' install.json
+            (.cloud_init | keys) == ["network-config", "user-data"] and
+            (.cloud_init["user-data"] | contains("write_files") | not)' install.json
           url=$(jq -r .image.url install.json)
           [[ $url == /images/*/pi-forge-nixos-ao-rpi4.img.xz?mac=$one ]]
           curl -fsS "$server$url" -o pi-forge-nixos-ao-rpi4.img.xz
@@ -331,7 +336,7 @@ jobs:
             "dc-a6-32-00-00-01": {"hostname": "pi-forge-example-1", "image": "pi-forge-nixos-ao-rpi4",
               "channel": "latest", "disk": "sd", "agent": false, "valid": true},
             "dc-a6-32-00-00-02": {"hostname": "pi-forge-example-2", "image": "pi-forge-emeet",
-              "channel": "nightly", "disk": "usb", "agent": false, "valid": true}}'
+              "channel": "nightly", "disk": "usb", "agent": true, "valid": true}}'
 
           # A restart never installs device 1 again.
           docker restart netinstall
@@ -387,6 +392,114 @@ jobs:
           done
           test "$(hosts)" = "$two,set:pi-forge-install"
 
+          # The device API (pi-forge#87), with openssl's ed25519. Device 2's
+          # install hands its agent the server's address and a one-time
+          # enrollment proof in write_files; the record keeps the proof's
+          # SHA-256 only.
+          sha256() { printf '%s' "$1" | openssl dgst -sha256 -r | cut -d' ' -f1; }
+          curl -fsS "$server/install?mac=$two" -o install-two.json
+          jq -r '.cloud_init["user-data"]' install-two.json >user-data-two.yaml
+          grep -Fx -- '- path: /var/lib/pi-forge-agent/enrollment.json' user-data-two.yaml
+          grep -F "\"server\": \"$ADDRESS:8067\"" user-data-two.yaml
+          proof=$(grep -oE '"enrollment_proof": "[A-Za-z0-9_-]{43}"' user-data-two.yaml | cut -d'"' -f4)
+          test -n "$proof"
+          kube netinstall-installed | tee -a record.json | jq -e --arg proof "$(sha256 "$proof")" \
+            '.data["dc-a6-32-00-00-02"] | fromjson | .proof_sha256 == $proof'
+          openssl genpkey -algorithm ed25519 -out "$RUNNER_TEMP/agent-a.pem"
+          openssl genpkey -algorithm ed25519 -out "$RUNNER_TEMP/agent-b.pem"
+          public() { openssl pkey -in "$RUNNER_TEMP/agent-$1.pem" -pubout -outform DER | tail -c 32 | base64 -w0; }
+          fingerprint() { openssl pkey -in "$RUNNER_TEMP/agent-$1.pem" -pubout -outform DER | tail -c 32 | openssl dgst -sha256 -r | cut -d' ' -f1; }
+          challenge() { curl -fsS "$server/agent/challenge" | jq -er .challenge; }
+          # signed KEY CHALLENGE METHOD PATH [BODY]: the HTTP status; the
+          # answer in agent.json. SIGNER signs instead of KEY, when set.
+          signed() {
+            local key=$1 challenge=$2 method=$3 path=$4 body=${5-} signer=${SIGNER:-$1} signature
+            printf 'pi-forge-agent-v1\n%s\n%s\n%s\n%s' "$method" "$path" "$(sha256 "$body")" "$challenge" >"$RUNNER_TEMP/message"
+            signature=$(openssl pkeyutl -sign -rawin -inkey "$RUNNER_TEMP/agent-$signer.pem" -in "$RUNNER_TEMP/message" | base64 -w0)
+            local arguments=(-sS -o agent.json -w '%{http_code}' -X "$method" -H "X-Pi-Forge-Key: $(public "$key")"
+              -H "X-Pi-Forge-Challenge: $challenge" -H "X-Pi-Forge-Signature: $signature")
+            if [[ $method == POST ]]; then arguments+=(-H 'Content-Type: application/json' --data-binary "$body"); fi
+            curl "${arguments[@]}" "$server$path"
+          }
+          agent() { signed "$1" "$(challenge)" "${@:2}"; }
+          enrollment() {
+            jq -cn --arg key "$(public "$1")" --arg mac "$two" '{public_key: $key, macs: [$mac], hostname: "pi-forge-example-2"}
+              + if $ARGS.positional[0] != "" then {proof: $ARGS.positional[0]} else {} end' --args "${2-}"
+          }
+          key_a=$(fingerprint a) key_b=$(fingerprint b)
+
+          # An unsigned request and a wrong signature are refused.
+          code=$(curl -sS -o /dev/null -w '%{http_code}' "$server/agent/commands")
+          test "$code" = 401
+          challenge_a=$(challenge)
+          code=$(SIGNER=b signed a "$challenge_a" POST /agent/enroll "$(enrollment a "$proof")")
+          test "$code" = 401
+          # The proof approves key a; the challenge is used then, so its replay is refused.
+          body=$(enrollment a "$proof")
+          challenge_a=$(challenge)
+          test "$(signed a "$challenge_a" POST /agent/enroll "$body")" = 200
+          jq -e '. == {"status": "approved"}' agent.json
+          test "$(signed a "$challenge_a" POST /agent/enroll "$body")" = 401
+          # The proof works once: key b stays pending, and may only enroll.
+          test "$(agent b POST /agent/enroll "$(enrollment b "$proof")")" = 200
+          jq -e '. == {"status": "pending"}' agent.json
+          test "$(agent b POST /agent/report '{"uptime": 1}')" = 403
+          test "$(agent b GET /agent/commands)" = 403
+
+          # Key a reports; the agents ConfigMap keeps the report and its time.
+          report='{"agent_version": "0.1.0", "boot_order": "0xf41", "uptime": 42,
+            "image": {"name": "pi-forge-emeet", "release": "nightly"}, "links": [{"name": "eth0", "up": true}]}'
+          test "$(agent a POST /agent/report "$report")" = 204
+          kube netinstall-agents | tee agents.json | jq -e --arg a "$key_a" --arg b "$key_b" --arg two "$two" \
+            --argjson report "$report" '.data | map_values(fromjson) |
+              (keys == ([$a, $b] | sort)) and .[$a].report == $report and .[$a].proof_device == $two and
+              (.[$a].reported | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")) and
+              .[$b].proof_device == null and .[$b].report == null'
+
+          # No rollout for device 2: no command. With one armed, "reboot for
+          # install", whose acknowledgement the rollout records.
+          test "$(agent a GET /agent/commands)" = 200
+          jq -e '. == {"commands": []}' agent.json
+          rollout_two=rollout-token-test-0000000002
+          jq -n --arg one "$(jq -cn --arg token "$rollout_token" \
+                '{image: "pi-forge-emeet", channel: "nightly", install_token: $token}' | base64 -w0)" \
+              --arg two "$(jq -cn --arg token "$rollout_two" \
+                '{image: "pi-forge-emeet", channel: "nightly", install_token: $token}' | base64 -w0)" \
+              '{apiVersion: "v1", kind: "Secret", type: "Opaque", metadata: {name: "netinstall-rollouts", namespace: "pi-forge"},
+                data: {"dc-a6-32-00-00-01": $one, "dc-a6-32-00-00-02": $two}}' |
+            curl -fsS --cacert "$fake/account/ca.crt" -X PUT -H 'Authorization: Bearer fake-token' \
+              -H 'Content-Type: application/json' --data @- \
+              "https://$ADDRESS:8443/api/v1/namespaces/pi-forge/secrets/netinstall-rollouts" >/dev/null
+          rollout_two_state() { kube netinstall-installed | jq -r '.data["dc-a6-32-00-00-02.rollout"] // "{}" | fromjson | .state'; }
+          for _ in $(seq 30); do
+            [[ $(rollout_two_state) == armed ]] && break
+            sleep 1
+          done
+          test "$(rollout_two_state)" = armed
+          test "$(rollout)" = "done"
+          test "$(agent a GET /agent/commands)" = 200
+          jq -e --arg id "$(sha256 "$rollout_two")" '. == {"commands": [{"id": $id, "command": "reboot-for-install"}]}' agent.json
+          command=$(jq -r '.commands[0].id' agent.json)
+          test "$(agent a POST /agent/commands "{\"id\": \"$command\", \"result\": \"accepted\"}")" = 204
+          kube netinstall-installed | tee -a record.json | jq -e '.data["dc-a6-32-00-00-02.rollout"] | fromjson |
+            .state == "armed" and .agent.result == "accepted" and .agent.reason == null and
+            (.agent.time | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))'
+
+          # The control page rejects key a: the server drops it, within
+          # seconds, and refuses it from then on.
+          kube netinstall-approvals | jq --arg a "$key_a" '.data = {($a): "rejected"}' |
+            curl -fsS --cacert "$fake/account/ca.crt" -X PUT -H 'Authorization: Bearer fake-token' \
+              -H 'Content-Type: application/json' --data @- \
+              "https://$ADDRESS:8443/api/v1/namespaces/pi-forge/configmaps/netinstall-approvals" >/dev/null
+          for _ in $(seq 30); do
+            kube netinstall-agents | jq -e --arg a "$key_a" '.data | has($a) | not' >/dev/null && break
+            sleep 1
+          done
+          kube netinstall-agents | tee -a agents.json | jq -e --arg a "$key_a" --arg b "$key_b" '.data | keys == [$b]'
+          test "$(agent a GET /agent/commands)" = 403
+          test "$(agent a POST /agent/enroll "$(enrollment a)")" = 403
+          jq -e '. == {"status": "rejected"}' agent.json
+
           # The server runs as dnsmasq's user, which may signal dnsmasq.
           docker exec netinstall grep -E '^Uid:\s+100\s' /proc/1/status
           docker logs netinstall >server.log 2>&1
@@ -396,11 +509,16 @@ jobs:
           grep -F '"event": "download-done", "image": "pi-forge-nixos-ao-rpi4.img.xz", "release": "v0.9.0"' server.log
           grep -F '"event": "request", "status": 204, "method": "POST", "path": "/install/done"' server.log
           if grep -F '"event": "reload-failed"' server.log; then exit 1; fi
-          # No secret value of the device settings is in the log, and none
-          # of them, nor a token's hash, in the record or the view.
-          for secret in placeholder-token- rollout-token- example-passphrase "Example network" AAAAC3NzaC1lZDI1NTE5; do
-            if grep -F "$secret" server.log record.json view.json; then
-              echo "the log, the record or the view holds a secret value" >&2
+          grep -F '"path": "/agent/enroll"' server.log | grep -F '"key_status": "approved"' | grep -F '"proof_valid": true'
+          grep -F '"path": "/agent/enroll"' server.log | grep -F '"key_status": "pending"' | grep -F '"proof_valid": false'
+          grep -F '"path": "/agent/commands"' server.log | grep -F '"result": "accepted"'
+          grep -F '"event": "agent-removed"' server.log | grep -F "\"key\": \"$key_a\""
+          # No secret value of the device settings, and no enrollment proof,
+          # is in the log, and none of them, nor a token's hash, in the
+          # record, the view or the agents.
+          for secret in placeholder-token- rollout-token- example-passphrase "Example network" AAAAC3NzaC1lZDI1NTE5 "$proof"; do
+            if grep -F -- "$secret" server.log record.json view.json agents.json; then
+              echo "the log, the record, the view or the agents hold a secret value" >&2
               exit 1
             fi
           done
