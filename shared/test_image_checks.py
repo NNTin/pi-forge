@@ -253,6 +253,9 @@ class VerifyScriptsTest(unittest.TestCase):
                 for function in ("check_ao", "check_no_ao", "check_emeet", "check_no_emeet"):
                     self.assertEqual(lines.count(f"{function}() {{"), 1, function)
                 self.assertEqual(sum(line.strip().startswith("check_ao_bundle ") for line in lines), 1)
+                calls = [line for line in lines if line.startswith("check_image_identity ")]
+                self.assertEqual(len(calls), 1)
+                self.assertTrue(calls[0].endswith(' "$name" "$release" "$commit"'), calls[0])
 
     def test_the_workflow_verifies_every_image_with_its_script(self):
         self.assertEqual([script.parent.name for script in VERIFY_SCRIPTS], sorted(OSES))
@@ -260,7 +263,7 @@ class VerifyScriptsTest(unittest.TestCase):
             with self.subTest(os=os_name):
                 self.assertEqual(
                     step_script(action(os_name, "verify"), "Verify the image"),
-                    f'sudo bash os/{os_name}/verify-image.sh "$IMAGE" "$VARIANT"\n',
+                    f'sudo bash os/{os_name}/verify-image.sh "$IMAGE" "$VARIANT" "$NAME" "$RELEASE" "$COMMIT"\n',
                 )
         # The scripts check the size; no workflow has a size check of its own.
         for path in step_files():
@@ -269,7 +272,9 @@ class VerifyScriptsTest(unittest.TestCase):
 
     def test_each_script_rejects_a_wrong_call_before_it_needs_root(self):
         for script in VERIFY_SCRIPTS:
-            for args in ([], ["image.img.xz"], ["image.img.xz", "desktop"], ["image.img.xz", "ao", "extra"]):
+            identity = ["pi-forge-ao", "nightly", "0" * 40]
+            for args in ([], ["image.img.xz"], ["image.img.xz", "ao"], ["image.img.xz", "desktop", *identity],
+                         ["image.img.xz", "ao", "extra"], ["image.img.xz", "ao", *identity, "extra"]):
                 with self.subTest(script=script.parent.name, args=args):
                     result = subprocess.run(["bash", str(script), *args], capture_output=True, text=True)
                     self.assertEqual(result.returncode, 2)
@@ -282,7 +287,8 @@ class VerifyScriptsTest(unittest.TestCase):
             os.truncate(image, 2 * GIB)
             for script in VERIFY_SCRIPTS:
                 with self.subTest(script=script.parent.name):
-                    result = subprocess.run(["bash", str(script), str(image), "ao"], capture_output=True, text=True)
+                    result = subprocess.run(["bash", str(script), str(image), "ao", "pi-forge-ao", "nightly", "0" * 40],
+                                            capture_output=True, text=True)
                     self.assertEqual(result.returncode, 1)
                     self.assertIn("FAIL: ", result.stderr)
                     self.assertIn("an image must be smaller than 2 GiB", result.stderr)

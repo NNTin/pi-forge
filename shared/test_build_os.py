@@ -100,8 +100,8 @@ class ActionsTest(unittest.TestCase):
     def test_the_actions_of_every_os_have_the_same_inputs_and_outputs(self):
         expected = {
             "check": ([], []),
-            "build": (["variant", "board", "ao-artifact", "emeet-pixyd", "output"], []),
-            "verify": (["image", "variant", "board"], []),
+            "build": (["variant", "board", "ao-artifact", "emeet-pixyd", "identity", "output"], []),
+            "verify": (["image", "variant", "board", "name", "release", "commit"], []),
             "package": (["directory", "tag"], ["manifest"]),
         }
         self.assertEqual(sorted(expected), sorted(ACTIONS))

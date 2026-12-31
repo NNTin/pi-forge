@@ -26,6 +26,16 @@ pi-forge does not publish a plain NixOS image. The official one is described in
 the [NixOS wiki](https://wiki.nixos.org/wiki/NixOS_on_ARM/Raspberry_Pi); it has
 no cloud-init, so it ignores the Wi-Fi, user and SSH settings from Imager.
 
+Every image says which one it is in `/etc/pi-forge/image.json`: its name, the
+release it was built for (a `v*` tag or `nightly`), the pi-forge commit and the
+build time, for example
+
+```json
+{"built": "2026-12-31T02:41:07Z", "commit": "12ccb25…", "name": "pi-forge-nixos-ao-rpi4", "release": "nightly"}
+```
+
+It is the same on every device that runs the image.
+
 The images contain no device credentials, Wi-Fi configuration, SSH private
 keys or tunnel credentials. Configure a unique username, Wi-Fi and SSH public
 key using Raspberry Pi Imager when flashing. Do not use shared passwords or
@@ -133,8 +143,8 @@ Raspberry Pi OS (`raspios`) and NixOS (`nixos`):
 | Job | What it does |
 | --- | --- |
 | `check` | Runs the unit tests and the checks of the OS, and reads the build matrix. Raspberry Pi OS: shellcheck on the scripts and workflow steps. NixOS: the pins against the flake, the evaluation of every image and the VM tests. |
-| `build` | One job per image: builds it and uploads it once, with its checksum line, as the artifact `image-<os>-<image>`. |
-| `verify` | One job per image: downloads it and runs `os/<os>/verify-image.sh`. Raspberry Pi OS: also boots the image in QEMU (see [Boot test](#boot-test)). |
+| `build` | One job per image: writes its [identity](#shared-code), builds the image with it and uploads it once, with its checksum line, as the artifact `image-<os>-<image>`. |
+| `verify` | One job per image: downloads it and runs `os/<os>/verify-image.sh`, which also checks that the identity names the image, the run's tag and its commit. Raspberry Pi OS: also boots the image in QEMU (see [Boot test](#boot-test)). |
 | `package` | Writes the Imager manifest of the OS and its part of `SHA256SUMS`, as the artifact `package-<os>`. |
 
 The images of an OS are the entries of `os/<os>/matrix.json`: for Raspberry Pi
@@ -179,11 +189,19 @@ what both need:
   keyboard layout. The Raspberry Pi OS boot test and the network install
   ([netinstall/README.md](netinstall/README.md#the-device-settings)) both use
   it.
+- **Image identity.** `shared/image_identity.py` writes and checks
+  `/etc/pi-forge/image.json`. The build job of `build-os.yml` writes it for
+  its image, with the run's tag (`v0.0.0-test` for a run that publishes
+  nothing) and commit; Raspberry Pi OS installs it with the sub-stage
+  `os/raspios/stage-common`, which every variant's stage gets, and NixOS
+  takes it as the flake input `image-identity`. It holds those four fields
+  and nothing else.
 - **Image checks.** `os/raspios/verify-image.sh` and
   `os/nixos/verify-image.sh` check a built image as root. Both source
   `shared/image-checks.sh` for the checks every image must pass: under 2 GiB,
-  no credentials, SSH host keys or machine ID, AO only in the AO images and
-  emeet-pixyd only in the EMEET images.
+  no credentials, SSH host keys or machine ID, the image identity of the
+  image, the run's tag and commit, AO only in the AO images and emeet-pixyd
+  only in the EMEET images. Both also check that `vcgencmd` is there.
 - **Udev rules.** `os/raspios/70-emeet-pixy.rules` is a copy of the rules that
   emeet-pixyd's NixOS module sets on the NixOS images. The flake check
   `emeet-udev-rules` fails when the two differ.
@@ -454,11 +472,20 @@ agent tool has been tried. The bundle is at `/opt/ao-host`.
 
 The flake's `ao-host` input is a placeholder: every configuration evaluates, but
 an `ao` image only builds with the bundle from the workflow's `ao` job, in a
-directory holding `ao-host-linux-arm64.tar.gz` and `ao-revision`:
+directory holding `ao-host-linux-arm64.tar.gz` and `ao-revision`. The
+`image-identity` input is a placeholder too: an image builds only with a
+directory holding the image's `image.json`, which `shared/image_identity.py
+write` writes and the build checks against the image's name:
 
 ```sh
-nix build './os/nixos#images.rpi4-ao' --override-input ao-host path:/path/to/bundle
+python3 shared/image_identity.py write /path/to/identity/image.json --name pi-forge-nixos-ao-rpi4 \
+  --release v0.0.0-test --commit "$(git rev-parse HEAD)" --built "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+nix build './os/nixos#images.rpi4-ao' --override-input ao-host path:/path/to/bundle \
+  --override-input image-identity path:/path/to/identity
 ```
+
+The images have `vcgencmd` from Raspberry Pi's
+[utils](https://github.com/raspberrypi/utils), as Raspberry Pi OS has it.
 
 1. Download and extract the workflow artifacts for your board. Keep the
    `.img.xz` files compressed and verify their checksums.
@@ -510,6 +537,10 @@ bridge logs in over HTTPS to a stand-in for authentik and Frigate.
 `checks.x86_64-linux.emeet-onvif-bridge-upstream-vm` runs the bridge's own VM
 test (snapshots, RTSP and privacy mode with its fake emeet-pixyd) with the
 images' nixpkgs and go2rtc, which the bridge is built with.
+`checks.x86_64-linux.image-identity` evaluates every image configuration: each
+has its identity and `vcgencmd`. `checks.x86_64-linux.image-identity-package`
+builds the identity: a valid one of the image passes, one of another image and
+the placeholder fail.
 `checks.x86_64-linux.ao-service` evaluates the AO service and firewall of the
 AO images, and `checks.x86_64-linux.ao-service-vm` starts that service in a VM
 with a stand-in for the ARM64 daemon. The image workflow also checks the
@@ -614,16 +645,25 @@ git archive origin/main | ssh <user>@<host> 'rm -rf ~/pi-forge-deploy && mkdir ~
 ssh <user>@<host>
 export NIX_CONFIG='experimental-features = nix-command flakes'
 flake="path:$HOME/pi-forge-deploy?dir=os/nixos"
+# The image identity the device has: it keeps naming the image it was flashed with.
+mkdir -p ~/pi-forge-identity && cp /etc/pi-forge/image.json ~/pi-forge-identity/
+identity=(--override-input image-identity "path:$HOME/pi-forge-identity")
 # Build first and see what changes.
-new=$(nix build --no-link --print-out-paths "$flake#nixosConfigurations.rpi4-emeet.config.system.build.toplevel")
+new=$(nix build --no-link --print-out-paths "${identity[@]}" \
+  "$flake#nixosConfigurations.rpi4-emeet.config.system.build.toplevel")
 nix store diff-closures /run/current-system "$new"
 # Switch in a detached unit, so activation finishes even if SSH drops.
 sudo systemd-run --unit=pi-forge-switch --collect --setenv=HOME=/root \
   --setenv=PATH=/run/wrappers/bin:/run/current-system/sw/bin --setenv=NIX_CONFIG="$NIX_CONFIG" \
-  nixos-rebuild switch --flake "$flake#rpi4-emeet"
+  nixos-rebuild switch --flake "$flake#rpi4-emeet" "${identity[@]}"
 journalctl -fu pi-forge-switch
-rm -rf ~/pi-forge-deploy
+rm -rf ~/pi-forge-deploy ~/pi-forge-identity
 ```
+
+A device flashed with an image older than the identity (v0.3.1 and before) has
+no `/etc/pi-forge/image.json`: write one on your computer with
+`shared/image_identity.py write`, naming the image and release it was flashed
+with, and copy it to `~/pi-forge-identity/image.json` instead.
 
 Use the configuration of the device's board and variant (`rpi3-emeet`,
 `rpi4-ao`...). The `path:` URL with `?dir=` keeps the whole tree, which the

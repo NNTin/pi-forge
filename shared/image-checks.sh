@@ -9,6 +9,9 @@
 #   check_ao_bundle DIRECTORY       the AO bundle of the pinned NNTin/ao commit
 #   check_emeet_pixyd_version TEXT  TEXT, what `emeet-pixyd --version` printed
 #                                   in the image, names the pinned label
+#   check_image_identity ROOT FILE NAME RELEASE COMMIT
+#                                   the image identity FILE names the image,
+#                                   its release and its commit
 #
 # Where a component is in an image depends on the operating system, so each
 # script defines check_ao, check_no_ao, check_emeet and check_no_emeet for
@@ -150,4 +153,17 @@ check_emeet_pixyd_version() {
 	version="$(pin emeet-pixyd.version)" || fail "cannot read the pinned emeet-pixyd version"
 	[[ "$1" == "emeet-pixyd $version" ]] || fail "expected emeet-pixyd $version, got: $1"
 	echo "ok: emeet-pixyd reports the pinned version: $1"
+}
+
+# check_image_identity ROOT FILE NAME RELEASE COMMIT: FILE, a path in the
+# image at ROOT, is the image identity of image NAME, built for RELEASE from
+# the pi-forge COMMIT, and holds nothing else (shared/image_identity.py). The
+# image has it as /etc/pi-forge/image.json; a NixOS image's root has no /etc
+# yet, so there FILE is that of the system in the store. Its links are
+# followed inside ROOT.
+check_image_identity() {
+	local output
+	output="$(python3 "$shared_dir/image_identity.py" check "$2" --root "$1" \
+		--name "$3" --release "$4" --commit "$5" 2>&1)" || fail "the image identity: $output"
+	echo "$output"
 }

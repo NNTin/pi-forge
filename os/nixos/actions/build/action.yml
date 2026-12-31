@@ -16,6 +16,12 @@ inputs:
       Not used: NixOS builds emeet-pixyd from the pinned commit with its flake
       input (os/nixos/packages/emeet-pixyd.nix).
     required: false
+  identity:
+    description: >-
+      The image identity that build-os.yml wrote for this image
+      (shared/image_identity.py), which the flake input image-identity
+      becomes: /etc/pi-forge/image.json.
+    required: true
   output:
     description: The path of the .img.xz to write.
     required: true
@@ -41,14 +47,17 @@ runs:
         VARIANT: ${{ inputs.variant }}
         BOARD: ${{ inputs.board }}
         AO_ARTIFACT: ${{ inputs.ao-artifact }}
+        IDENTITY: ${{ inputs.identity }}
       run: |
         set -euo pipefail
-        override=()
+        mkdir "$RUNNER_TEMP/image-identity"
+        cp "$IDENTITY" "$RUNNER_TEMP/image-identity/image.json"
+        override=(--override-input image-identity "path:$RUNNER_TEMP/image-identity")
         if [[ $VARIANT == ao ]]; then
           mkdir "$RUNNER_TEMP/ao-host"
           cp "$AO_ARTIFACT/ao/frontend/dist-host/ao-host-linux-arm64.tar.gz" "$AO_ARTIFACT/ao-revision" \
             "$RUNNER_TEMP/ao-host/"
-          override=(--override-input ao-host "path:$RUNNER_TEMP/ao-host")
+          override+=(--override-input ao-host "path:$RUNNER_TEMP/ao-host")
         fi
         cd os/nixos
         nix build --print-build-logs --out-link result ".#images.$BOARD-$VARIANT" "${override[@]}"

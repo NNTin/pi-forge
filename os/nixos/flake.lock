@@ -129,6 +129,18 @@
         "type": "github"
       }
     },
+    "image-identity": {
+      "flake": false,
+      "locked": {
+        "path": "./image-identity",
+        "type": "path"
+      },
+      "original": {
+        "path": "./image-identity",
+        "type": "path"
+      },
+      "parent": []
+    },
     "nixos-images": {
       "inputs": {
         "nixos-stable": [
@@ -214,6 +226,7 @@
         "ao-host": "ao-host",
         "emeet-onvif-bridge": "emeet-onvif-bridge",
         "emeet-pixyd": "emeet-pixyd",
+        "image-identity": "image-identity",
         "nixos-raspberrypi": "nixos-raspberrypi"
       }
     },

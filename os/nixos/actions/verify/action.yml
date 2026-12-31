@@ -12,6 +12,15 @@ inputs:
     description: >-
       rpi3 or rpi4. Not used: the checks are the same for both boards.
     required: false
+  name:
+    description: The image's name, which its identity must give.
+    required: true
+  release:
+    description: The release tag the image was built for, which its identity must give.
+    required: true
+  commit:
+    description: The pi-forge commit the image was built from, which its identity must give.
+    required: true
 
 runs:
   using: composite
@@ -21,4 +30,7 @@ runs:
       env:
         IMAGE: ${{ inputs.image }}
         VARIANT: ${{ inputs.variant }}
-      run: sudo bash os/nixos/verify-image.sh "$IMAGE" "$VARIANT"
+        NAME: ${{ inputs.name }}
+        RELEASE: ${{ inputs.release }}
+        COMMIT: ${{ inputs.commit }}
+      run: sudo bash os/nixos/verify-image.sh "$IMAGE" "$VARIANT" "$NAME" "$RELEASE" "$COMMIT"

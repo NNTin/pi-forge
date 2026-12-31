@@ -1,8 +1,10 @@
 #!/bin/bash
 # Check a built NixOS image before it is published. Run as root.
 #
-#   verify-image.sh IMAGE.img.xz base|ao|emeet
+#   verify-image.sh IMAGE.img.xz base|ao|emeet NAME RELEASE COMMIT
 #
+# NAME, RELEASE and COMMIT are what the image identity must say: the image's
+# name, the release it was built for and the pi-forge commit.
 # The image must hold no credentials, SSH host keys or device identity, the
 # NNTin AO host only in the ao variant and the emeet-pixyd daemon and
 # emeet-onvif-bridge only in the emeet variant. The image's root has no /etc and no system profile: NixOS
@@ -11,13 +13,16 @@
 # shared/image-checks.sh.
 set -euo pipefail
 
-if [[ $# != 2 || ( "$2" != base && "$2" != ao && "$2" != emeet ) ]]; then
-	echo "Usage: $0 IMAGE.img.xz base|ao|emeet" >&2
+if [[ $# != 5 || ( "$2" != base && "$2" != ao && "$2" != emeet ) ]]; then
+	echo "Usage: $0 IMAGE.img.xz base|ao|emeet NAME RELEASE COMMIT" >&2
 	exit 2
 fi
 
 image="$(realpath "$1")"
 variant="$2"
+name="$3"
+release="$4"
+commit="$5"
 script_dir="$(dirname "$(realpath "$0")")"
 # shellcheck source-path=SCRIPTDIR source=../../shared/image-checks.sh
 . "$script_dir/../../shared/image-checks.sh"
@@ -44,6 +49,19 @@ check_no_device_identity "$root"
 [[ ! -e "$root/var/lib/pi-forge" ]] || fail "device state (certificates, Wi-Fi hash) is part of the image"
 # AO's data and identity are created on the device, never in an image.
 [[ ! -e "$root/var/lib/ao" ]] || fail "AO data is part of the image"
+
+# The one system of the image: its /etc and its programs, as a boot links them.
+shopt -s nullglob
+systems=("$root"/nix/store/*-nixos-system-*)
+shopt -u nullglob
+[[ ${#systems[@]} == 1 ]] || fail "expected one NixOS system in the store, found ${#systems[@]}"
+system="${systems[0]#"$root"}"
+check_image_identity "$root" "$system/etc/pi-forge/image.json" "$name" "$release" "$commit"
+# The agent reads a Pi 4's boot order with it (pi-forge#89). The system's
+# programs link into the store: the image's own test follows them inside the
+# image, as the runner is ARM64 too.
+chroot "$root" "$system/sw/bin/test" -x "$system/sw/bin/vcgencmd" || fail "vcgencmd is not in the system's programs"
+echo "ok: vcgencmd is in the system's programs"
 
 check_emeet() {
 	local binaries reported
@@ -76,12 +94,11 @@ check_no_ao() {
 }
 
 check_ao() {
-	local bundles systems bundle system path ldso opt unit line output
+	local bundles bundle path ldso opt unit line output
 	local merged="$work/merged"
 	local environment=()
 	shopt -s nullglob
 	bundles=("$root"/nix/store/*-pi-forge-ao-host)
-	systems=("$root"/nix/store/*-nixos-system-*)
 	shopt -u nullglob
 
 	[[ ${#bundles[@]} == 1 ]] || fail "expected one AO bundle in the store, found ${#bundles[@]}"
@@ -90,8 +107,6 @@ check_ao() {
 
 	# The last checks run programs from the image; the runner is ARM64 too. Work
 	# on an overlay, and there create what a boot would create.
-	[[ ${#systems[@]} == 1 ]] || fail "expected one NixOS system in the store, found ${#systems[@]}"
-	system="${systems[0]#"$root"}"
 	mkdir "$work/upper" "$work/overlay"
 	mount_at "$merged" -t overlay overlay -o "lowerdir=$root,upperdir=$work/upper,workdir=$work/overlay"
 	mount_runtime "$merged"

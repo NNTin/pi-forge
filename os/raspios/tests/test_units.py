@@ -19,6 +19,9 @@ ROOT = RASPIOS.parent.parent
 EXPECTED = Path(__file__).resolve().parent / "expected"
 SCRIPT = RASPIOS / "render-unit.py"
 SERVICES = json.loads((ROOT / "shared/services.json").read_text(encoding="utf-8"))
+# An image identity as build-os.yml writes it (shared/image_identity.py).
+IDENTITY = ('{"built": "2026-12-31T02:41:07Z", "commit": "' + "0" * 40 + '", "name": "pi-forge-ao", '
+            '"release": "nightly"}\n')
 
 spec = importlib.util.spec_from_file_location("render_unit", SCRIPT)
 render_unit = importlib.util.module_from_spec(spec)
@@ -146,10 +149,13 @@ class StagesTest(unittest.TestCase):
         emeet.mkdir()
         for name in ("emeet-pixyd", "LICENSE", "openapi.json"):
             (emeet / name).write_text(name)
+        # The identity that build-os.yml writes for the image.
+        (workspace / "image.json").write_text(IDENTITY)
         return subprocess.run(
             ["bash", "-c", step_script(action("raspios", "build"), "Prepare the image stage")],
             cwd=workspace,
-            env={**os.environ, "VARIANT": variant, "AO_ARTIFACT": "ao-artifact", "EMEET_PIXYD": "emeet-pixyd-artifact"},
+            env={**os.environ, "VARIANT": variant, "AO_ARTIFACT": "ao-artifact", "EMEET_PIXYD": "emeet-pixyd-artifact",
+                 "IDENTITY": "image.json"},
             capture_output=True, text=True,
         )
 
@@ -180,8 +186,13 @@ class StagesTest(unittest.TestCase):
                 # Stage2 (Lite) is built but not exported.
                 self.assertFalse((stages / "stage2/EXPORT_IMAGE").exists())
                 self.assertEqual((stage / "EXPORT_IMAGE").read_text(), f'IMG_SUFFIX="-{variant}"\n')
-                for script in ("prerun.sh", f"00-{variant}/01-run.sh"):
+                for script in ("prerun.sh", f"00-{variant}/01-run.sh", "01-pi-forge/01-run.sh"):
                     self.assertTrue(os.access(stage / script, os.X_OK), script)
+                # What every variant gets, after its own sub-stage: the image
+                # identity, as build-os.yml wrote it.
+                self.assertEqual(sorted(p.name for p in stage.iterdir() if p.is_dir()), [f"00-{variant}", "01-pi-forge"])
+                self.assertEqual(sorted(p.name for p in (stage / "01-pi-forge").iterdir()), ["01-run.sh", "files"])
+                self.assertEqual((stage / "01-pi-forge/files/image.json").read_text(), IDENTITY)
                 if variant == "emeet":
                     self.assertEqual(
                         (stage / "00-emeet/files/70-emeet-pixy.rules").read_bytes(),

@@ -22,6 +22,13 @@
       url = "path:./ao-host";
       flake = false;
     };
+    # The image identity, /etc/pi-forge/image.json. The directory here is
+    # only a placeholder: the images workflow overrides it with the identity
+    # of the image it builds.
+    image-identity = {
+      url = "path:./image-identity";
+      flake = false;
+    };
   };
 
   # Prebuilt vendor kernels: without this cache every image rebuilds the kernel.
@@ -69,6 +76,8 @@
               ];
             }
             ./modules/base.nix
+            ./modules/image-identity.nix
+            ./modules/vcgencmd.nix
           ]
           ++ lib.optional (board == "rpi3") ./modules/rpi3-hdmi.nix
           ++ lib.optional (variant == "ao") ./modules/ao.nix
@@ -171,6 +180,35 @@
               name: self.nixosConfigurations.${name}.config
             );
           };
+          # Every image has its identity and vcgencmd.
+          image-identity = import ./tests/image-identity.nix {
+            inherit lib pkgs;
+            configurations = lib.mapAttrs (_: system: system.config) self.nixosConfigurations;
+          };
+          # The identity is checked when it is built: a valid one for the
+          # image passes, one of another image or the placeholder fails.
+          image-identity-package =
+            let
+              identity =
+                name: source:
+                import ./packages/image-identity.nix {
+                  inherit pkgs name;
+                  image-identity = source;
+                };
+              fixture = ./tests/fixtures/image-identity;
+            in
+            pkgs.runCommand "pi-forge-image-identity-package"
+              {
+                valid = identity "pi-forge-nixos-ao-rpi4" fixture;
+                other = pkgs.testers.testBuildFailure (identity "pi-forge-nixos-emeet-rpi4" fixture);
+                placeholder = pkgs.testers.testBuildFailure (identity "pi-forge-nixos-ao-rpi4" ./image-identity);
+              }
+              ''
+                cmp "$valid" ${fixture}/image.json
+                grep -F "name is 'pi-forge-nixos-ao-rpi4', expected 'pi-forge-nixos-emeet-rpi4'" "$other/testBuildFailure.log"
+                grep -F 'pi-forge: no image identity' "$placeholder/testBuildFailure.log"
+                touch $out
+              '';
           # Building an ao image without the bundle must say what is missing.
           ao-host-placeholder =
             pkgs.runCommand "pi-forge-ao-host-placeholder"

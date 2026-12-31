@@ -19,6 +19,11 @@ inputs:
       emeet): the linux/arm64 emeet-pixyd of the pinned NNTin/emeet-pixyd
       commit and its LICENSE.
     required: false
+  identity:
+    description: >-
+      The image identity that build-os.yml wrote for this image
+      (shared/image_identity.py), installed as /etc/pi-forge/image.json.
+    required: true
   output:
     description: The path of the .img.xz to write.
     required: true
@@ -73,10 +78,12 @@ runs:
         VARIANT: ${{ inputs.variant }}
         AO_ARTIFACT: ${{ inputs.ao-artifact }}
         EMEET_PIXYD: ${{ inputs.emeet-pixyd }}
+        IDENTITY: ${{ inputs.identity }}
       run: |
         set -euo pipefail
         stage="stage-$VARIANT"
         files="pi-gen/$stage/00-$VARIANT/files"
+        common="pi-gen/$stage/01-pi-forge"
         cp os/raspios/config pi-gen/config
         echo "STAGE_LIST='stage0 stage1 stage2 $stage'" >>pi-gen/config
         # Stage2 (Lite) is the base of the variant's stage but is not
@@ -84,6 +91,10 @@ runs:
         rm pi-gen/stage2/EXPORT_IMAGE
         cp -a "os/raspios/$stage" "pi-gen/$stage"
         mkdir -p "$files"
+        # What every variant gets, after the variant's own sub-stage.
+        cp -a os/raspios/stage-common "$common"
+        mkdir -p "$common/files"
+        cp "$IDENTITY" "$common/files/image.json"
         case $VARIANT in
           ao)
             cp "$AO_ARTIFACT/ao/frontend/dist-host/ao-host-linux-arm64.tar.gz" "$AO_ARTIFACT/ao-revision" "$files/"
@@ -99,7 +110,7 @@ runs:
             exit 1
             ;;
         esac
-        chmod +x "pi-gen/$stage/prerun.sh" "pi-gen/$stage/00-$VARIANT/01-run.sh"
+        chmod +x "pi-gen/$stage/prerun.sh" "pi-gen/$stage/00-$VARIANT/01-run.sh" "$common/01-run.sh"
 
     - name: Build the image
       shell: bash

@@ -13,6 +13,15 @@ inputs:
   board:
     description: Not used. Every Raspberry Pi OS image serves all boards.
     required: false
+  name:
+    description: The image's name, which its identity must give.
+    required: true
+  release:
+    description: The release tag the image was built for, which its identity must give.
+    required: true
+  commit:
+    description: The pi-forge commit the image was built from, which its identity must give.
+    required: true
 
 runs:
   using: composite
@@ -22,7 +31,10 @@ runs:
       env:
         IMAGE: ${{ inputs.image }}
         VARIANT: ${{ inputs.variant }}
-      run: sudo bash os/raspios/verify-image.sh "$IMAGE" "$VARIANT"
+        NAME: ${{ inputs.name }}
+        RELEASE: ${{ inputs.release }}
+        COMMIT: ${{ inputs.commit }}
+      run: sudo bash os/raspios/verify-image.sh "$IMAGE" "$VARIANT" "$NAME" "$RELEASE" "$COMMIT"
 
     # The boot test: os/raspios/boot-test.py. The runners have no KVM, so
     # QEMU emulates the processor; nothing here needs root.

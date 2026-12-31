@@ -28,6 +28,14 @@ runs:
         nix eval --raw .#packages.aarch64-linux.netinstall-installer.drvPath >/dev/null
         echo "evaluated netinstall-installer"
 
+    - name: Check the image identity and vcgencmd of every image
+      shell: bash
+      working-directory: os/nixos
+      run: >-
+        nix build --print-build-logs --no-link
+        .#checks.x86_64-linux.image-identity
+        .#checks.x86_64-linux.image-identity-package
+
     - name: Boot a NixOS VM with Raspberry Pi Imager settings
       shell: bash
       working-directory: os/nixos
