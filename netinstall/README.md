@@ -234,6 +234,12 @@ view and the agents, get the approvals and the Secret `<release>-rollouts` that 
 without it there are no rollouts. With the page it creates the Secret without `data` and with `keep`, like the record:
 removing a rollout that is done would install its device again with its older settings.
 
+**Objects the chart owns.** With `control.enabled` the chart owns the Secret `<release>-rollouts`, and it always owns
+the ConfigMap `<release>-approvals`, like the record, the view and the agents. Helm refuses to install or upgrade
+over an object of the same name that it didn't create: delete a hand-made one first, or let Helm adopt it with the
+label `app.kubernetes.io/managed-by=Helm` and the annotations `meta.helm.sh/release-name=<release>` and
+`meta.helm.sh/release-namespace=<namespace>`. Adopting keeps its data; deleting it removes its rollouts or decisions.
+
 **NNTin's cluster.** [NNTin/lair.nntin.xyz](https://github.com/NNTin/lair.nntin.xyz) deploys the chart with Flux
 ([lair#31](https://github.com/NNTin/lair.nntin.xyz/issues/31)): the HelmRelease `netinstall` in namespace `pi-forge`
 follows the chart's OCI tag `deploy`, which every publish moves. Its values, the host firewall and how to run a chart
@@ -268,9 +274,9 @@ pi-forge reachable from the internet: it holds no device secret and talks to no 
 - **Each Pi** shows its host name and MACs, its links (LAN, Wi-Fi, both) from its agent's last report, the image,
   release and commit it runs from the agent or else from the install record, the last check-in, and whether it can be
   network installed. It can when the device view lists it with valid settings and the agent's last report shows a
-  Raspberry Pi 4 (a `model` of `Raspberry Pi 4 …`, or none), a wired link up and the boot order network first. Otherwise the
-  page says why: not in the device settings, its settings not valid, no agent report, a Pi 3 or not a Pi 4, Wi-Fi
-  only or no wired link up, boot order unknown or not network first. Pis that only an agent knows, such as one flashed
+  Raspberry Pi 4 by its `model` (`Raspberry Pi 4 …`), a wired link up and the boot order network first. Otherwise the
+  page says why: not in the device settings, its settings not valid, no agent report, a Pi 3, not a Pi 4 or the board
+  model unknown (a report without `model`), Wi-Fi only or no wired link up, boot order unknown or not network first. Pis that only an agent knows, such as one flashed
   with Imager, are listed too; keys that share a MAC are one Pi.
 - **Keys.** Pending keys show their fingerprints, to approve or reject: compare it with the one the agent printed.
   Forgetting an approved key rejects it, so the server drops it and refuses it from then on; the device enrolls again
