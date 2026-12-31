@@ -264,8 +264,10 @@ def watch(device_settings, installs, view, cache, stopping, interval=WATCH_INTER
     nobody needs.
 
     The record is read again so that an edit of the ConfigMap, such as a
-    fixed or removed entry, takes effect without a restart. A view that
-    cannot be written is tried again every round. Only a change is logged."""
+    fixed or removed entry, takes effect without a restart; the view is
+    compared with its ConfigMap then too, and written again when someone
+    else changed it. A view that cannot be written is tried again every
+    round. Only a change is logged."""
     record_error = None
     view_error = None
     record_seen = None
@@ -277,6 +279,7 @@ def watch(device_settings, installs, view, cache, stopping, interval=WATCH_INTER
                 try:
                     installs.load_record()
                     record_read = now
+                    view.recheck()
                     record_error = None
                     seen = (installs.record.entries, installs.record.invalid)
                     if seen != record_seen:

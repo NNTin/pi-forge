@@ -432,7 +432,7 @@ the token its install record holds as done. Changing the token installs the devi
 
   `channel` is the one the settings asked for and `release` the tag it resolved to, `nightly` for the nightly.
   `commit` is the release's commit: the nightly's target, or the commit of a `v*` tag; it is `null` when GitHub
-  doesn't tell. `image_sha256` is the `.img.xz`'s SHA-256 from `SHA256SUMS`, `finished` the server's time (UTC) of
+  doesn't tell. A lookup that failed is tried again by the next install of that release, not kept for 5 minutes. `image_sha256` is the `.img.xz`'s SHA-256 from `SHA256SUMS`, `finished` the server's time (UTC) of
   the "done" report, `null` until then. Entries without `install`, from older servers, keep working; "done" for such an
   attempt stores only `finished`.
 - **Attempts.** An attempt is an install the server handed out (`GET /install`). It ends with "done", or it failed: the
@@ -452,7 +452,9 @@ the token its install record holds as done. Changing the token installs the devi
 The control page ([#86](https://github.com/NNTin/pi-forge/issues/86)) shows the device settings from the ConfigMap
 `<release>-devices-view`, never from the device Secret: the page is the only part reachable from the internet, and the
 Secret holds password hashes, Wi-Fi settings, SSH keys and install tokens. The server rewrites the view whenever the
-settings change, within 5 s of the kubelet's update, and tries again every 5 s while it can't. It has one key for the
+settings change, within 5 s of the kubelet's update, and tries again every 5 s while it can't. With every read of the
+record, every 30 s, it also compares the view with the ConfigMap and writes it again if someone else changed or cleared
+it. It has one key for the
 settings and one per device, under its MAC with `-` for `:`:
 
 ```text

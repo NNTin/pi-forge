@@ -339,6 +339,26 @@ class WatchRecordTest(unittest.TestCase):
         self.assertEqual(views[2], {"settings": {"state": "missing", "devices": 0}})
         self.assertEqual(len([line for line in lines if line["event"] == "devices-view"]), 3)
 
+    def test_a_view_someone_else_cleared_is_written_again(self):
+        views = []
+
+        def between(round):
+            views.append(self.view_data())
+            if round == 1:
+                # Cleared from outside; the next check is with the record's
+                # next read, 30 s on.
+                self.fakes.configmaps[VIEW]["data"] = {}
+                self.now += 5
+            elif round == 2:
+                self.now += 25
+            return round == 3
+
+        lines = self.watch(between)
+        self.assertEqual(views[0]["settings"], {"state": "valid", "devices": 2})
+        self.assertEqual(views[1], {})
+        self.assertEqual(views[2], views[0])
+        self.assertEqual(len([line for line in lines if line["event"] == "devices-view"]), 2)
+
     def test_a_view_that_cannot_be_written_is_tried_again(self):
         self.fakes.configmaps[VIEW]["data"] = {}
 
