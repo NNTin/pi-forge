@@ -139,6 +139,20 @@ class DevicesViewTest(unittest.TestCase):
         self.view.flush()
         self.assertEqual(self.kube.puts, 0)
 
+    def test_a_recheck_restores_a_view_someone_else_changed(self):
+        self.view.set({"settings": "a"})
+        self.view.flush()
+        self.kube.configmap["data"] = {}
+        self.view.flush()
+        self.assertEqual(self.kube.configmap["data"], {})
+        self.view.recheck()
+        self.view.flush()
+        self.assertEqual((self.kube.puts, self.kube.configmap["data"]), (2, {"settings": "a"}))
+        # An unchanged view is only read.
+        self.view.recheck()
+        self.view.flush()
+        self.assertEqual((self.kube.gets, self.kube.puts), (3, 2))
+
     def test_a_failed_write_is_tried_again(self):
         self.kube.failures = 1
         self.view.set({"settings": "a"})

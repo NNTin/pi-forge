@@ -247,8 +247,11 @@ python3 shared/netinstall_devices.py apply ~/.config/pi-forge/devices.yaml
 ```
 
 `check` lists the devices, or names the device and the field of each problem. `apply` checks the file the same way,
-refuses it unless its mode is exactly 0600, and creates or updates the Secret `pi-forge-devices`, key `devices.yaml`, in
-the namespace `pi-forge` with `kubectl apply --server-side`, which keeps no copy of the data in an annotation. Without
+refuses it unless it is a regular file of mode exactly 0600, and creates or updates the Secret `pi-forge-devices`, key
+`devices.yaml`, in the namespace `pi-forge` with `kubectl apply --server-side`, which keeps no copy of the data in an
+annotation. A client-side `kubectl apply` of before, such as lair's, left such a copy in
+`kubectl.kubernetes.io/last-applied-configuration`, which server-side apply keeps: `apply` then removes that annotation
+with `kubectl patch`, and leaves the Secret's other annotations alone. Without
 `FILE` it applies `~/.config/pi-forge/devices.yaml`; `--kubeconfig` and `--context` go to `kubectl`. The Secret reaches
 `kubectl` on its standard input, never on its command line. Neither command ever prints a password hash, a Wi-Fi network
 or passphrase, an install token or a key, and `apply` doesn't show `kubectl`'s output, which may quote the object.
@@ -433,7 +436,7 @@ the token its install record holds as done. Changing the token installs the devi
 
   `channel` is the one the settings asked for and `release` the tag it resolved to, `nightly` for the nightly.
   `commit` is the release's commit: the nightly's target, or the commit of a `v*` tag; it is `null` when GitHub
-  doesn't tell. `image_sha256` is the `.img.xz`'s SHA-256 from `SHA256SUMS`, `finished` the server's time (UTC) of
+  doesn't tell. A lookup that failed is tried again by the next install of that release, not kept for 5 minutes. `image_sha256` is the `.img.xz`'s SHA-256 from `SHA256SUMS`, `finished` the server's time (UTC) of
   the "done" report, `null` until then. Entries without `install`, from older servers, keep working; "done" for such an
   attempt stores only `finished`.
 - **Attempts.** An attempt is an install the server handed out (`GET /install`). It ends with "done", or it failed: the
@@ -453,7 +456,9 @@ the token its install record holds as done. Changing the token installs the devi
 The control page ([#86](https://github.com/NNTin/pi-forge/issues/86)) shows the device settings from the ConfigMap
 `<release>-devices-view`, never from the device Secret: the page is the only part reachable from the internet, and the
 Secret holds password hashes, Wi-Fi settings, SSH keys and install tokens. The server rewrites the view whenever the
-settings change, within 5 s of the kubelet's update, and tries again every 5 s while it can't. It has one key for the
+settings change, within 5 s of the kubelet's update, and tries again every 5 s while it can't. With every read of the
+record, every 30 s, it also compares the view with the ConfigMap and writes it again if someone else changed or cleared
+it. It has one key for the
 settings and one per device, under its MAC with `-` for `:`:
 
 ```text
@@ -485,9 +490,10 @@ rollouts read last stay in use.
   settings' values. Every other field, the hostname, user, keys, Wi-Fi and `disk` included, comes from the device
   settings only. A rollout for any other MAC is ignored and logged. The merged settings must pass the
   [device settings' checks](#the-device-settings): exactly these three fields, a Pi 4 image, a channel, and a token
-  that no other device's settings or rollout has. A rollout that fails them is `invalid`, with its errors in the
-  record, and the device gets no answer until the rollout is fixed or removed: neither its rollout's nor its older
-  settings.
+  that no other device's settings or rollout has, nor the device's own settings: their install would count as the
+  rollout's. A rollout that fails them is `invalid`, with its errors in the record, and the device gets no answer until
+  the rollout is fixed or removed: neither its rollout's nor its older settings. The errors say what is wrong without
+  the value, and name no unknown field, so a token put into the wrong field never reaches the record or the log.
 - **Superseded.** When the server first applies a rollout, it records the SHA-256 of the device settings'
   `install_token`. Once the settings have another token, they win: the rollout is ignored and marked `superseded`, and
   stays so until the page replaces or removes it.
@@ -499,7 +505,8 @@ rollouts read last stay in use.
 - **State**, in the record under `<mac>.rollout`, next to the device's entry:
   `{"token_sha256": "…", "secret_token_sha256": "…", "state": "armed", "errors": []}`. `state` is `armed` (the server
   answers the device's network boot), `installing` (`GET /install` handed out its install), `done`, `failed` (every
-  attempt failed), `superseded` or `invalid`. A failure report with attempts left arms it again. `token_sha256` is the
+  attempt failed, or the last one never reported: within 2 hours, or before the server restarted), `superseded` or
+  `invalid`. A failure report with attempts left arms it again; a late "done" makes a failed rollout done. `token_sha256` is the
   SHA-256 of the rollout's token; the record never holds a token. Older servers skip these keys.
 
 ### The HTTP service

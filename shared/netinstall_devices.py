@@ -70,6 +70,8 @@ SECRET_KEY = "devices.yaml"
 NAMESPACE = "pi-forge"
 SECRET_NAME = "pi-forge-devices"
 FIELD_MANAGER = "pi-forge-devices"
+# What a client-side kubectl apply leaves on the object: a copy of it.
+LAST_APPLIED = "kubectl.kubernetes.io/last-applied-configuration"
 # The real file, outside Git.
 DEFAULT_FILE = Path("~/.config/pi-forge/devices.yaml")
 
@@ -617,18 +619,27 @@ def _duplicates(devices, name, value, show):
 # What a rollout of the control page sets over a device's settings
 # (pi-forge#87); every other field comes from the device settings only.
 ROLLOUT_FIELDS = ("image", "channel", "install_token")
+# What is wrong with a rollout's text field, without its value: the errors go
+# into the install record and the log, and a token put into the wrong field
+# must not.
+ROLLOUT_PROBLEMS = {
+    "image": f"is not a Raspberry Pi 4 image; use one of {', '.join(IMAGES)}",
+    "channel": "is no channel; use a v* release tag, latest or nightly",
+}
 
 
 def merge_rollout(device, values):
     """The Device with a rollout's image, channel and install_token; SchemaError
-    when the rollout is not valid. Errors never hold the token."""
+    when the rollout is not valid. Errors never hold a value of the rollout,
+    nor the name of a field it should not have."""
     if not isinstance(values, dict):
         raise SchemaError([f"rollout {device.key}: must be a mapping of {', '.join(ROLLOUT_FIELDS)}, "
                            f"read {_kind(values)}"])
     errors, checked = [], {}
-    for name in values:
-        if name not in ROLLOUT_FIELDS:
-            errors.append(f"rollout {device.key}: {name}: unknown field; the fields are {', '.join(ROLLOUT_FIELDS)}")
+    unknown = sum(1 for name in values if name not in ROLLOUT_FIELDS)
+    if unknown:
+        errors.append(f"rollout {device.key}: {unknown} unknown field{'s' if unknown > 1 else ''}; "
+                      f"the fields are {', '.join(ROLLOUT_FIELDS)}")
     for name in ROLLOUT_FIELDS:
         if name not in values:
             errors.append(f"rollout {device.key}: {name}: missing")
@@ -636,7 +647,8 @@ def merge_rollout(device, values):
         try:
             checked[name] = CHECKS[name](values[name])
         except Invalid as error:
-            errors.append(f"rollout {device.key}: {name}: {error}")
+            problem = ROLLOUT_PROBLEMS.get(name) if isinstance(values[name], str) else None
+            errors.append(f"rollout {device.key}: {name}: {problem or error}")
     if errors:
         raise SchemaError(errors)
     return replace(device, image=checked["image"], channel=checked["channel"], install_token=checked["install_token"])
@@ -679,9 +691,10 @@ def read_private(path):
     """The bytes of a regular file of mode 0600; SchemaError otherwise.
 
     The mode is that of the file opened, so it cannot change between the
-    check and the read."""
+    check and the read. O_NONBLOCK keeps a FIFO from blocking the open
+    until it is refused; a regular file reads the same with it."""
     try:
-        descriptor = os.open(path, os.O_RDONLY)
+        descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
     except OSError as error:
         raise SchemaError([f"cannot read it: {error.__class__.__name__}"]) from None
     try:
@@ -712,7 +725,9 @@ def apply(path, kubectl="kubectl", kubeconfig=None, context=None):
 
     The Secret goes to kubectl on its standard input, never as an argument,
     and with server-side apply, which keeps no copy of it in an annotation.
-    kubectl's own output is not shown: an error of it may quote the object.
+    A client-side kubectl apply of before left one, LAST_APPLIED, which
+    server-side apply keeps: apply removes it. kubectl's own output is not
+    shown: an error of it may quote the object.
     """
     try:
         data = read_private(path)
@@ -730,21 +745,29 @@ def apply(path, kubectl="kubectl", kubeconfig=None, context=None):
         command.append(f"--kubeconfig={kubeconfig}")
     if context:
         command.append(f"--context={context}")
-    # --force-conflicts takes the fields over from whoever applied the
-    # Secret before, such as lair's provision-secrets.py.
-    command += ["apply", "--server-side", "--force-conflicts", f"--field-manager={FIELD_MANAGER}",
-                "--output=name", "--filename=-"]
     target = f"Secret {NAMESPACE}/{SECRET_NAME}"
-    try:
-        result = subprocess.run(command, input=json.dumps(secret(data)), text=True, capture_output=True)
-    except OSError as error:
-        print(f"{path}: cannot run {kubectl}: {error.__class__.__name__}", file=sys.stderr)
-        return 1
-    if result.returncode:
-        print(f"{path}: kubectl failed to apply the {target} (exit status {result.returncode}); its output is not "
-              "shown, as it may quote the file's values. Check that kubectl reaches the cluster and may patch "
-              f"Secrets in the namespace {NAMESPACE}.", file=sys.stderr)
-        return 1
+    steps = [
+        # --force-conflicts takes the fields over from whoever applied the
+        # Secret before, such as lair's provision-secrets.py.
+        ("apply", ["apply", "--server-side", "--force-conflicts", f"--field-manager={FIELD_MANAGER}",
+                   "--output=name", "--filename=-"], json.dumps(secret(data))),
+        # null removes the annotation if it is there, and changes nothing if not.
+        (f"remove the annotation {LAST_APPLIED} of", [
+            f"--namespace={NAMESPACE}", "patch", "secret", SECRET_NAME, "--type=merge", "--output=name",
+            f"--field-manager={FIELD_MANAGER}",
+            "--patch=" + json.dumps({"metadata": {"annotations": {LAST_APPLIED: None}}})], ""),
+    ]
+    for what, arguments, stdin in steps:
+        try:
+            result = subprocess.run(command + arguments, input=stdin, text=True, capture_output=True)
+        except OSError as error:
+            print(f"{path}: cannot run {kubectl}: {error.__class__.__name__}", file=sys.stderr)
+            return 1
+        if result.returncode:
+            print(f"{path}: kubectl failed to {what} the {target} (exit status {result.returncode}); its output is "
+                  "not shown, as it may quote the file's values. Check that kubectl reaches the cluster and may "
+                  f"patch Secrets in the namespace {NAMESPACE}.", file=sys.stderr)
+            return 1
     print(f"{path}: applied as the {target}, key {SECRET_KEY}")
     return 0
 
