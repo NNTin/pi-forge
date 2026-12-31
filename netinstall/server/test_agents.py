@@ -437,7 +437,8 @@ class DeviceApiTest(InstallsFixture):
         self.approved()
         report = {"image": {"name": "pi-forge-nixos-ao-rpi4", "release": "v0.3.1", "commit": "c" * 40},
                   "links": [{"name": "eth0", "kind": "wired", "up": True}, {"name": "wlan0", "kind": "wifi", "up": False}],
-                  "boot_order": "0xf21", "uptime": 12.5, "agent_version": "0.1.0"}
+                  "boot_order": "0xf21", "uptime": 12.5, "agent_version": "0.1.0",
+                  "model": "Raspberry Pi 4 Model B Rev 1.1"}
         self.assertEqual(self.send("POST", "report", report), (HTTPStatus.NO_CONTENT, None))
         self.assertEqual((self.stored()["report"], self.stored()["reported"]), (report, "2026-12-30T10:38:00Z"))
 
@@ -451,7 +452,7 @@ class DeviceApiTest(InstallsFixture):
     def test_reports_are_checked(self):
         self.approved()
         for body in ({"uptime": -1}, {"uptime": True}, {"boot_order": "x" * 65}, {"image": {"name": ["x"]}},
-                     {"links": [{"name": "eth0"}] * 17}, {"agent_version": "\n"}, {"secret": "x"}, []):
+                     {"links": [{"name": "eth0"}] * 17}, {"agent_version": "\n"}, {"model": "x" * 65}, {"secret": "x"}, []):
             with self.subTest(body=body):
                 self.assertEqual(self.send("POST", "report", body)[0], HTTPStatus.BAD_REQUEST)
         self.assertIsNone(self.stored()["report"])

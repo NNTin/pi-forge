@@ -134,6 +134,20 @@ def select_latest(releases):
     return max(candidates, key=lambda release: (release["published_at"], release["id"]))
 
 
+def list_releases(github):
+    """Every release of the repository as the API lists them, newest first,
+    up to MAX_PAGES pages; ReleaseError when GitHub can't tell."""
+    releases = []
+    for page in range(1, MAX_PAGES + 1):
+        items = github.api_json(f"/releases?per_page={PER_PAGE}&page={page}") or []
+        if not isinstance(items, list):
+            raise ReleaseError("GitHub's list of releases is not a list", transient=True)
+        releases += [item for item in items if isinstance(item, dict)]
+        if len(items) < PER_PAGE:
+            break
+    return releases
+
+
 def parse_sums(text):
     """{asset name: SHA-256} of a SHA256SUMS."""
     sums = {}
@@ -214,13 +228,7 @@ class Releases:
         return self._read(data)
 
     def _latest(self):
-        releases = []
-        for page in range(1, MAX_PAGES + 1):
-            items = self.github.api_json(f"/releases?per_page={PER_PAGE}&page={page}") or []
-            releases += items
-            if len(items) < PER_PAGE:
-                break
-        return select_latest(releases)
+        return select_latest(list_releases(self.github))
 
     def _read(self, data):
         """The Release, and whether looking up its commit failed."""

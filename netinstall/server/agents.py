@@ -4,8 +4,8 @@ service's address and port, for LAN clients only:
     GET  /agent/challenge   a one-time challenge; the only unsigned request
     POST /agent/enroll      a device's key, MACs and host name, and an
                             optional enrollment proof
-    POST /agent/report      what the device runs: image, links, boot order,
-                            uptime and agent version
+    POST /agent/report      what the device runs: image, board, links, boot
+                            order, uptime and agent version
     GET  /agent/commands    the commands for the device: at most "reboot
                             for install"
     POST /agent/commands    the agent's answer to a command
@@ -74,7 +74,7 @@ REBOOT_FOR_INSTALL = "reboot-for-install"
 APPROVED, REJECTED, PENDING = "approved", "rejected", "pending"
 
 _MAC = re.compile(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}")
-_FINGERPRINT = re.compile(r"[0-9a-f]{64}")
+FINGERPRINT = re.compile(r"[0-9a-f]{64}")
 _CHALLENGE = re.compile(r"[A-Za-z0-9_-]{43}")
 _PROOF = re.compile(r"[A-Za-z0-9._~-]{22,128}")
 _TEXT = re.compile(r"[\x20-\x7e]*")
@@ -220,7 +220,7 @@ class AgentRecord:
         configmap = self.kube.get_configmap(self.name)
         agents = {}
         for key, text in (configmap.get("data") or {}).items():
-            if not _FINGERPRINT.fullmatch(key):
+            if not FINGERPRINT.fullmatch(key):
                 continue
             try:
                 agents[key] = Agent.from_text(text)
@@ -234,7 +234,7 @@ class AgentRecord:
         for _ in range(3):
             configmap = dict(self._object)
             data = {name: value for name, value in (configmap.get("data") or {}).items()
-                    if not _FINGERPRINT.fullmatch(name) or name in self.agents}
+                    if not FINGERPRINT.fullmatch(name) or name in self.agents}
             if agent is None:
                 data.pop(key, None)
             else:
@@ -272,12 +272,33 @@ class Approvals:
         decisions = {}
         for key, value in (configmap.get("data") or {}).items():
             decision = value.strip()
-            if _FINGERPRINT.fullmatch(key) and decision in (APPROVED, REJECTED):
+            if FINGERPRINT.fullmatch(key) and decision in (APPROVED, REJECTED):
                 decisions[key] = decision
             elif key not in self.ignored:
                 self.log("approval-ignored", key=key[:80], reason="not a fingerprint with approved or rejected")
                 self.ignored.add(key)
         return decisions
+
+
+def key_status(decision, agent):
+    """approved, rejected or pending: the control page's decision on a key,
+    or else approved by an enrollment proof, or else pending (also for an
+    unknown key, agent None). The control page shows keys the same way."""
+    if decision:
+        return decision
+    return APPROVED if agent is not None and agent.proof_device else PENDING
+
+
+def agent_device(agent, known):
+    """The device of a key: the one its enrollment proof was for, else the
+    one MAC among its MACs that known (the device settings' MACs) holds; or
+    None."""
+    if agent is None:
+        return None
+    if agent.proof_device:
+        return agent.proof_device
+    matches = [mac for mac in agent.macs if mac in known]
+    return matches[0] if len(matches) == 1 else None
 
 
 # ------------------------------------------------------------ the API
@@ -332,22 +353,11 @@ class DeviceApi:
 
     def status(self, key):
         """approved, rejected or pending (also for an unknown key)."""
-        decision = (self.approvals or {}).get(key)
-        if decision:
-            return decision
-        agent = self.agents.agents.get(key)
-        return APPROVED if agent is not None and agent.proof_device else PENDING
+        return key_status((self.approvals or {}).get(key), self.agents.agents.get(key))
 
     def device(self, key):
-        """The device of an approved key: the one its proof was for, else the
-        one device of the device settings among its MACs; or None."""
-        agent = self.agents.agents.get(key)
-        if agent is None:
-            return None
-        if agent.proof_device:
-            return agent.proof_device
-        known = [mac for mac in agent.macs if mac in self.installs.settings]
-        return known[0] if len(known) == 1 else None
+        """The device of an approved key; see agent_device."""
+        return agent_device(self.agents.agents.get(key), self.installs.settings)
 
     # The requests.
 
@@ -480,7 +490,7 @@ class DeviceApi:
         key = self.approved(request)
         value = _json(request.body, {"id", "result", "reason"}, {"id", "result"})
         command, result, reason = value["id"], value["result"], value.get("reason")
-        if not isinstance(command, str) or not _FINGERPRINT.fullmatch(command):
+        if not isinstance(command, str) or not FINGERPRINT.fullmatch(command):
             raise Refused(HTTPStatus.BAD_REQUEST, "id must be the id of a command")
         if result not in (rollouts.ACCEPTED, rollouts.REFUSED):
             raise Refused(HTTPStatus.BAD_REQUEST, "result must be accepted or refused")
@@ -544,9 +554,12 @@ def _scalars(value, limit=16):
                     for name, value_ in value.items()))
 
 
-# What a report may hold, each optional: the image's identity, the network
-# links, the boot order, the uptime in seconds and the agent's version.
+# What a report may hold, each optional: the image's identity, the board
+# (as /proc/device-tree/model names it, which tells a Pi 3 from a Pi 4 for the
+# control page), the network links, the boot order, the uptime in seconds
+# and the agent's version.
 REPORT_FIELDS = {
+    "model": lambda value: _text(value, 64),
     "image": _scalars,
     "links": lambda value: isinstance(value, list) and len(value) <= 16 and all(_scalars(link) for link in value),
     "boot_order": lambda value: _text(value, 64),

@@ -504,6 +504,17 @@ class KubernetesTest(unittest.TestCase):
             self.kube.get_secret("other")
         self.assertEqual(error.exception.status, 404)
 
+    def test_replace_a_secret(self):
+        self.fakes.set_secret("netinstall-rollouts", {})
+        secret = self.kube.get_secret("netinstall-rollouts")
+        secret["data"] = {"a": "Yg=="}
+        stored = self.kube.replace_secret(secret)
+        self.assertEqual(stored["metadata"]["resourceVersion"], "2")
+        self.assertEqual(self.fakes.secrets["netinstall-rollouts"]["data"], {"a": "Yg=="})
+        # The old resourceVersion conflicts.
+        with self.assertRaises(Conflict):
+            self.kube.replace_secret(secret)
+
     def test_errors(self):
         with self.assertRaises(KubernetesError) as error:
             self.kube.get_configmap("other")

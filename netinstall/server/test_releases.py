@@ -4,7 +4,7 @@ import threading
 import unittest
 
 import fake_services
-from releases import COMMIT_RETRY, GitHub, ReleaseError, Releases, parse_sums, select_latest
+from releases import COMMIT_RETRY, PER_PAGE, GitHub, ReleaseError, Releases, list_releases, parse_sums, select_latest
 
 NIXOS = "pi-forge-nixos-ao-rpi4.img.xz"
 RASPIOS = "pi-forge-ao.img.xz"
@@ -197,6 +197,28 @@ class HelpersTest(unittest.TestCase):
         ]
         self.assertEqual(select_latest(releases)["tag_name"], "v0.1.1")
         self.assertIsNone(select_latest(releases[1:3]))
+
+    def test_list_releases_pages_through_them(self):
+        class Paged:
+            def __init__(self, count):
+                self.items, self.paths = [{"id": n, "tag_name": f"v0.0.{n}"} for n in range(count)], []
+
+            def api_json(self, path):
+                self.paths.append(path)
+                page = int(path.rsplit("page=", 1)[1])
+                return self.items[(page - 1) * PER_PAGE:page * PER_PAGE]
+
+        github = Paged(PER_PAGE + 1)
+        self.assertEqual(len(list_releases(github)), PER_PAGE + 1)
+        self.assertEqual(len(github.paths), 2)
+
+        class Broken:
+            def api_json(self, path):
+                return {"message": "not a list"}
+
+        with self.assertRaises(ReleaseError) as error:
+            list_releases(Broken())
+        self.assertTrue(error.exception.transient)
 
     def test_parse_sums(self):
         digest = "a" * 64
