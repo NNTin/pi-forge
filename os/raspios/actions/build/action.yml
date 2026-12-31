@@ -1,7 +1,8 @@
 name: Build a Raspberry Pi OS image
 description: >-
   Build one pi-forge image with pi-gen: Raspberry Pi OS Lite (stage0 to
-  stage2) and the stage of the variant. The image serves Pi 3 and Pi 4.
+  stage2) and the stage of the variant, with the image identity and
+  pi-forge-agent. The image serves Pi 3 and Pi 4.
 
 inputs:
   variant:
@@ -72,6 +73,24 @@ runs:
         fi
         echo "$reported"
 
+    # pi-forge-agent (pi-forge#89), in every image: static, without cgo and
+    # with Go's standard library only, built like pi-forge-install. The check
+    # action runs its tests. The flags leave nothing of the runner in it.
+    - uses: actions/setup-go@v7
+      with:
+        go-version-file: netinstall/agent/go.mod
+        # The agent has no dependencies, so no go.sum to key a cache on.
+        cache: false
+
+    - name: Build pi-forge-agent
+      shell: bash
+      working-directory: netinstall/agent
+      run: |
+        set -euo pipefail
+        CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags='-s -w -buildid=' \
+          -o "$RUNNER_TEMP/pi-forge-agent" .
+        file -b "$RUNNER_TEMP/pi-forge-agent"
+
     - name: Prepare the image stage
       shell: bash
       env:
@@ -79,6 +98,7 @@ runs:
         AO_ARTIFACT: ${{ inputs.ao-artifact }}
         EMEET_PIXYD: ${{ inputs.emeet-pixyd }}
         IDENTITY: ${{ inputs.identity }}
+        AGENT: ${{ runner.temp }}/pi-forge-agent
       run: |
         set -euo pipefail
         stage="stage-$VARIANT"
@@ -95,6 +115,9 @@ runs:
         cp -a os/raspios/stage-common "$common"
         mkdir -p "$common/files"
         cp "$IDENTITY" "$common/files/image.json"
+        cp "$AGENT" "$common/files/pi-forge-agent"
+        python3 os/raspios/render-unit.py pi-forge-agent "$common/files/pi-forge-agent.service"
+        python3 os/raspios/render-unit.py pi-forge-agent.path "$common/files/pi-forge-agent.path"
         case $VARIANT in
           ao)
             cp "$AO_ARTIFACT/ao/frontend/dist-host/ao-host-linux-arm64.tar.gz" "$AO_ARTIFACT/ao-revision" "$files/"

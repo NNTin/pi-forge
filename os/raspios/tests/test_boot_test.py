@@ -6,7 +6,9 @@ for the first boot, how it reads the image and starts QEMU, and, with
 stand-ins for QEMU and the guest (fake_tools.py), every check and every time
 limit of the test.
 """
+import base64
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -20,6 +22,8 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
+import urllib.request
 
 TESTS = Path(__file__).resolve().parent
 RASPIOS = TESTS.parent
@@ -47,8 +51,41 @@ PIXY_CGROUP = "0::/user.slice/user-999.slice/user@999.service/app.slice/emeet-pi
 
 # Limits that let a test of a time limit end in about a second.
 QUICK = boot_test.Limits(
-    total=30, tool=10, decompress=10, boot=1, command=1, login=0.5, first_boot=1, service=0.5, poll=0.05, stop=1,
+    total=30, tool=10, decompress=10, boot=1, command=1, login=0.5, first_boot=1, service=0.5, agent=0.5,
+    poll=0.05, stop=1,
 )
+
+# What the agent of a healthy guest reports, and the guest's own files.
+FINGERPRINT = "5a" * 32
+MODEL = "Raspberry Pi 3 Model B Rev 1.2"
+IDENTITY = {"built": "2026-12-31T02:41:07Z", "commit": "0" * 40, "name": "pi-forge-ao", "release": "nightly"}
+REPORT = {
+    "agent_version": "0.1.0", "image": IDENTITY, "model": MODEL, "uptime": 312,
+    "links": [{"kind": "wired", "name": "eth0", "up": True, "address": "10.0.2.15"}],
+}
+AGENT_STATE = "/var/lib/pi-forge-agent"
+
+
+class FakeDeviceApi:
+    """Stands in for boot_test.DeviceApi: once a key is approved, the agent
+    of that key has reported `report`, unless that is None."""
+
+    def __init__(self, requests=None, report=REPORT):
+        self.url = "http://10.0.2.2:18067"
+        self.requests = requests or {}
+        self.report = report
+        self.approved = []
+        self.stopped = False
+
+    def state(self):
+        agents = {key: {"report": self.report} for key in self.approved if self.report is not None}
+        return {"agents": agents, "answers": [], "requests": self.requests}
+
+    def approve(self, fingerprint):
+        self.approved.append(fingerprint)
+
+    def stop(self):
+        self.stopped = True
 
 
 def answer(pattern, stdout="", *, code=0, stderr="", seconds=0):
@@ -103,6 +140,18 @@ def healthy_guest(sudo):
         answer(r"^cat /proc/740/cgroup$", PIXY_CGROUP),
         answer(r"(?s)^python3 -c .* http://127\.0\.0\.1:8090/api/stream$",
                "503\n{\"title\":\"Service Unavailable\",\"status\":503,\"detail\":\"no camera device\",\"code\":\"stream.no_device\",\"family\":\"infrastructure\"}\n"),
+        # pi-forge-agent: off after the first boot, then enrolled.
+        answer(r"^systemctl is-enabled pi-forge-agent\.path pi-forge-agent\.service$", "enabled\nstatic\n"),
+        answer(r"^systemctl is-active pi-forge-agent\.service$", "inactive\n", code=3),
+        answer(f"^test -e {AGENT_STATE}$", code=1),
+        answer(r"^sudo -n pi-forge-agent enroll http://10\.0\.2\.2:18067$",
+               f"Key fingerprint: {FINGERPRINT}\nStatus: pending. On the control page, check that this Pi's "
+               "pending key has this fingerprint, then approve it.\n"),
+        answer(r"^tr -d '\\000' < /proc/device-tree/model$", MODEL),
+        answer(r"^cat /etc/pi-forge/image\.json$", json.dumps(IDENTITY) + "\n"),
+        answer(f"^sudo -n stat -c '%n %U %a' {AGENT_STATE} {AGENT_STATE}/key\\.pem$",
+               f"{AGENT_STATE} root 700\n{AGENT_STATE}/key.pem root 600\n"),
+        answer(r"^systemctl show pi-forge-agent\.service -p ActiveState$", "ActiveState=active\n"),
     ]
 
 
@@ -308,6 +357,18 @@ class FakeMachineCase(unittest.TestCase):
             "FAKE_SCENARIO": str(self.temp / "scenario.json"),
             "FAKE_STATE": str(self.state),
         }
+        # The device API of the agent's check, for the boots in this process.
+        self.apis = []
+
+        def device_api():
+            api = FakeDeviceApi(**self.api)
+            self.apis.append(api)
+            return api
+
+        self.api = {}
+        patcher = mock.patch.object(boot_test, "DeviceApi", device_api)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         saved = {name: os.environ.get(name) for name in self.environment}
         os.environ.update(self.environment)
         self.addCleanup(lambda: [
@@ -371,12 +432,25 @@ class BootTest(FakeMachineCase):
             "ok: the first boot generated the SSH host keys that sshd presents (ssh-ed25519)",
             "ok: ao.service is active and runs `/opt/ao-host/resources/daemon/ao daemon` as ao",
             f"ok: the daemon is of AO_REVISION {REVISION}: 0.16.1 commit {REVISION[:12]} built",
+            "ok: pi-forge-agent is off after the first boot: its path unit waits, its service has not run, "
+            "it has no state and has sent nothing",
+            f"ok: `sudo -n pi-forge-agent enroll http://10.0.2.2:18067` enrolled key {FINGERPRINT}, pending",
+            f"ok: the agent reports model '{MODEL}', image pi-forge-ao nightly, wired link eth0 10.0.2.15, "
+            "agent version 0.1.0, boot order none",
+            "ok: pi-forge-agent.service runs, and its key, made on the device, is root's alone",
         ):
             self.assertIn(line, output)
         self.assertNotIn("emeet", output)
+        # The control page's part: the fingerprint the agent printed is approved.
+        (api,) = self.apis
+        self.assertEqual(api.approved, [FINGERPRINT])
+        self.assertTrue(api.stopped)
 
     def test_the_emeet_image_passes_without_passwordless_sudo(self):
         output = self.boot("emeet", sudo=False)
+        # Without root there is no enrolling the agent: no device API, no check.
+        self.assertEqual(self.apis, [])
+        self.assertNotIn("pi-forge-agent", output)
         for line in (
             "passwordless sudo off",
             "ok: passwordless sudo is off: `sudo -n` wants a password, and the user is in the sudo group",
@@ -702,6 +776,147 @@ class BootTest(FakeMachineCase):
         )
 
 
+    # --------------------------------------------------------- the agent
+
+    def test_the_emeet_image_checks_the_agent_with_passwordless_sudo(self):
+        output = self.boot("emeet", sudo=True)
+        self.assertIn("ok: pi-forge-agent.service runs, and its key, made on the device, is root's alone", output)
+
+    def test_an_agent_path_unit_that_is_not_enabled_fails(self):
+        self.assert_fails(
+            "pi-forge-agent.path must be enabled and pi-forge-agent.service only started by it (static): "
+            "disabled\nstatic",
+            guest=[answer(r"^systemctl is-enabled pi-forge-agent", "disabled\nstatic\n", code=1)],
+        )
+
+    def test_an_agent_service_that_is_enabled_fails(self):
+        self.assert_fails(
+            "only started by it (static): enabled\nenabled",
+            guest=[answer(r"^systemctl is-enabled pi-forge-agent", "enabled\nenabled\n")],
+        )
+
+    def test_an_agent_that_runs_before_it_is_configured_fails(self):
+        self.assert_fails(
+            "pi-forge-agent.service is 'active' before the agent is configured",
+            guest=[answer(r"^systemctl is-active pi-forge-agent\.service$", "active\n")],
+        )
+
+    def test_agent_state_in_the_image_fails(self):
+        self.assert_fails(
+            f"{AGENT_STATE} is there before the agent is configured",
+            guest=[answer(f"^test -e {AGENT_STATE}$")],
+        )
+
+    def test_an_agent_that_talks_before_it_is_configured_fails(self):
+        self.api = {"requests": {"GET /agent/challenge": 1}}
+        self.assert_fails("the device API had requests before the agent was configured: {'GET /agent/challenge': 1}")
+        self.assertEqual(self.apis[0].approved, [])
+
+    def test_an_enrollment_that_fails_or_is_not_pending_fails(self):
+        for stdout, code in (
+            ("The server at 10.0.2.2:18067 did not answer: connection refused.\n", 1),
+            (f"Key fingerprint: {FINGERPRINT}\nStatus: rejected.\n", 1),
+            ("Status: pending.\n", 0),
+        ):
+            with self.subTest(stdout=stdout):
+                self.apis.clear()
+                self.assert_fails(
+                    "`sudo -n pi-forge-agent enroll http://10.0.2.2:18067` did not enroll a pending key",
+                    guest=[answer(r"^sudo -n pi-forge-agent enroll ", stdout, code=code)],
+                )
+                self.assertEqual(self.apis[0].approved, [])
+                self.assertTrue(self.apis[0].stopped)
+
+    def test_an_agent_that_never_reports_fails_within_the_limit(self):
+        self.api = {"report": None}
+        started = time.monotonic()
+        self.assert_fails(
+            f"the agent did not report once its key was approved within 0.5 s: key {FINGERPRINT} has not reported"
+        )
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertTrue(self.apis[0].stopped)
+
+    def test_a_report_without_what_the_control_page_needs_fails(self):
+        for report, problem in (
+            ({**REPORT, "model": "Raspberry Pi 3"}, f"model 'Raspberry Pi 3', the device tree says '{MODEL}'"),
+            ({key: value for key, value in REPORT.items() if key != "model"}, "model None"),
+            ({**REPORT, "image": {**IDENTITY, "release": "v0.4.0"}}, "image {"),
+            ({**REPORT, "links": [{"kind": "wifi", "name": "wlan0", "up": True, "address": "192.0.2.4"}]},
+             "no wired link that is up with an address"),
+            ({**REPORT, "links": [{"kind": "wired", "name": "eth0", "up": False, "address": None}]},
+             "no wired link that is up with an address"),
+            ({key: value for key, value in REPORT.items() if key != "agent_version"}, "no agent version"),
+        ):
+            with self.subTest(problem=problem):
+                self.api = {"report": report}
+                self.assert_fails(f"the agent's report is wrong: {problem}")
+
+    def test_an_agent_key_that_others_may_read_fails(self):
+        self.assert_fails(
+            "the agent's state is not root's alone",
+            guest=[answer(r"^sudo -n stat -c ", f"{AGENT_STATE} root 700\n{AGENT_STATE}/key.pem root 644\n")],
+        )
+
+    def test_an_agent_service_that_is_not_running_once_enrolled_fails(self):
+        self.assert_fails(
+            "pi-forge-agent.service is not active once the agent is enrolled: {'ActiveState': 'failed'}",
+            guest=[answer(r"^systemctl show pi-forge-agent\.service ", "ActiveState=failed\n")],
+        )
+
+
+@unittest.skipUnless(importlib.util.find_spec("cryptography") and importlib.util.find_spec("yaml"),
+                     "needs cryptography and PyYAML")
+class DeviceApiTest(unittest.TestCase):
+    """The device API that the boot test serves to the guest: the server's own."""
+
+    def setUp(self):
+        self.api = boot_test.DeviceApi()
+        self.addCleanup(self.api.stop)
+        sys.path.insert(0, str(ROOT / "netinstall/server"))
+        import agents
+        self.agents = agents
+
+    def request(self, method, path, body=b"", key=None):
+        """A request to the device API as the agent sends it, signed with key."""
+        port = self.api.server.server_address[1]
+        base = f"http://127.0.0.1:{port}"
+        headers = {}
+        if key:
+            challenge = json.load(urllib.request.urlopen(f"{base}/agent/challenge", timeout=10))["challenge"]
+            message = self.agents.signed_message(method, path, body, challenge)
+            headers = {
+                "X-Pi-Forge-Key": base64.b64encode(key.public_key().public_bytes_raw()).decode(),
+                "X-Pi-Forge-Challenge": challenge,
+                "X-Pi-Forge-Signature": base64.b64encode(key.sign(message)).decode(),
+                "Content-Type": "application/json",
+            }
+        request = urllib.request.Request(f"{base}{path}", data=body if method == "POST" else None,
+                                         headers=headers, method=method)
+        with urllib.request.urlopen(request, timeout=10) as answer:
+            return answer.status, answer.read()
+
+    def test_the_guest_finds_it_on_this_machine_through_qemu(self):
+        self.assertEqual(self.api.url, f"http://10.0.2.2:{self.api.server.server_address[1]}")
+        self.assertEqual(self.api.state(), {"agents": {}, "answers": [], "requests": {}})
+
+    def test_an_approved_key_reports(self):
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+        key = Ed25519PrivateKey.generate()
+        enroll = json.dumps({
+            "public_key": base64.b64encode(key.public_key().public_bytes_raw()).decode(),
+            "macs": ["b8:27:eb:00:00:01"], "hostname": "imager-firstboot",
+        }).encode()
+        self.assertEqual(self.request("POST", "/agent/enroll", enroll, key), (200, b'{"status": "pending"}'))
+        fingerprint = hashlib.sha256(key.public_key().public_bytes_raw()).hexdigest()
+        self.api.approve(fingerprint)
+        report = json.dumps(REPORT).encode()
+        self.assertEqual(self.request("POST", "/agent/report", report, key)[0], 204)
+        agent = self.api.state()["agents"][fingerprint]
+        self.assertEqual(agent["report"], REPORT)
+        self.assertEqual(agent["hostname"], "imager-firstboot")
+
+
 @unittest.skipUnless(shutil.which("xz") and shutil.which("ssh-keygen"), "needs xz and ssh-keygen")
 class CommandLineTest(FakeMachineCase):
     """The script as the verify action runs it."""
@@ -722,25 +937,28 @@ class CommandLineTest(FakeMachineCase):
         self.assertEqual(list(self.work.iterdir()), [], "the work directory is left behind")
         return result
 
+    # The runs that pass are without passwordless sudo: with it, the script
+    # serves the real device API, which the fake guest's agent never reports
+    # to (BootTest checks the agent with a stand-in for it).
     def test_a_passing_test_reports_how_long_each_phase_took(self):
-        result = self.run_script("ao", github=True)
+        result = self.run_script("ao", sudo="off", github=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stderr, "")
         self.assertRegex(
             result.stdout,
-            r"\nBoot test of pi-forge-test\.img\.xz, passwordless sudo on: passed in \d+ s "
+            r"\nBoot test of pi-forge-test\.img\.xz, passwordless sudo off: passed in \d+ s "
             r"\(prepare \d+ s, boot \d+ s, checks \d+ s\)\n"
             r"This was an emulated boot: it shows nothing about real hardware\.\n$",
         )
         self.assertIn("::group::Serial console of the guest\n", result.stdout)
         self.assertRegex(
             (self.temp / "summary.md").read_text(),
-            r"^- Boot test of pi-forge-test\.img\.xz, passwordless sudo on: passed in \d+ s \(.*\)\n$",
+            r"^- Boot test of pi-forge-test\.img\.xz, passwordless sudo off: passed in \d+ s \(.*\)\n$",
         )
 
     def test_a_discarded_boot_is_a_warning_and_counts_in_the_time(self):
         self.scenario["guest_once"] = [NO_LOGIND]
-        result = self.run_script("emeet", github=True)
+        result = self.run_script("emeet", sudo="off", github=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(
             "::warning title=Boot test::systemd-logind is not on the system bus: "
@@ -750,7 +968,7 @@ class CommandLineTest(FakeMachineCase):
         )
         self.assertRegex(
             result.stdout,
-            r"passwordless sudo on: passed in \d+ s \(discarded boot \d+ s, prepare \d+ s, boot \d+ s, checks \d+ s\)\n",
+            r"passwordless sudo off: passed in \d+ s \(discarded boot \d+ s, prepare \d+ s, boot \d+ s, checks \d+ s\)\n",
         )
         discarded = result.stdout.index("::group::Serial console of the discarded boot\n")
         self.assertLess(discarded, result.stdout.index("::group::Serial console of the guest\n"))
@@ -768,6 +986,22 @@ class CommandLineTest(FakeMachineCase):
             (self.temp / "summary.md").read_text(),
             r"^- Boot test of pi-forge-test\.img\.xz, passwordless sudo off: \*\*failed\*\* after \d+ s\n$",
         )
+
+    @unittest.skipUnless(importlib.util.find_spec("cryptography") and importlib.util.find_spec("yaml"),
+                         "needs cryptography and PyYAML")
+    def test_with_passwordless_sudo_the_guest_enrolls_with_the_device_api_on_this_machine(self):
+        # The real device API, on a port of its own: the guest is told its
+        # address in QEMU's user network. This guest's agent fails to enroll.
+        result = self.run_script("ao", guest=[answer(
+            r"^sudo -n pi-forge-agent enroll http://10\.0\.2\.2:[0-9]+$",
+            "The server at 10.0.2.2 did not answer: connection refused.\n", code=1,
+        )])
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertRegex(
+            result.stderr,
+            r"^FAIL: `sudo -n pi-forge-agent enroll http://10\.0\.2\.2:[0-9]+` did not enroll a pending key",
+        )
+        self.assertIn("ok: pi-forge-agent is off after the first boot", result.stdout)
 
     def test_the_whole_test_has_a_time_limit(self):
         # A command that hangs longer than the limit of the whole test.
@@ -818,7 +1052,10 @@ class VerifyActionTest(unittest.TestCase):
 
     def test_the_boots_need_no_root(self):
         install = self.steps[1].script
-        self.assertIn("sudo apt-get install -y -q --no-install-recommends qemu-system-arm mtools\n", install)
+        self.assertIn(
+            "sudo apt-get install -y -q --no-install-recommends qemu-system-arm mtools python3-cryptography python3-yaml\n",
+            install,
+        )
         for step in self.steps[2:]:
             self.assertNotIn("sudo ", step.script.replace("--passwordless-sudo", ""))
 
@@ -833,7 +1070,7 @@ class VerifyActionTest(unittest.TestCase):
 
     def test_no_step_may_take_longer_than_the_whole_test(self):
         limits = boot_test.Limits()
-        for name in ("tool", "decompress", "boot", "command", "login", "first_boot", "service"):
+        for name in ("tool", "decompress", "boot", "command", "login", "first_boot", "service", "agent"):
             self.assertLess(getattr(limits, name), limits.total, name)
 
 

@@ -1,0 +1,13 @@
+[Unit]
+Description=Start the pi-forge agent once it is configured
+
+# The agent is configured by `pi-forge-agent enroll` (agent.json) or by a
+# network install with the agent enabled (enrollment.json). Until then
+# nothing starts it.
+[Path]
+PathExists=/var/lib/@state_directory@/agent.json
+PathExists=/var/lib/@state_directory@/enrollment.json
+Unit=pi-forge-agent.service
+
+[Install]
+WantedBy=@wanted_by@

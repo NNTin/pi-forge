@@ -1,7 +1,8 @@
 name: Check Raspberry Pi OS
 description: >-
   What a Raspberry Pi OS run checks besides the unit tests: shellcheck on
-  every shell script and workflow step of the images. It covers both OSes,
+  every shell script and workflow step of the images, and the tests of
+  pi-forge-agent, which every image of both OSes has. It covers both OSes,
   because it needs neither Nix nor a built image.
 
 runs:
@@ -12,3 +13,41 @@ runs:
     - name: Shellcheck the scripts and the workflow steps
       shell: bash
       run: python3 shared/lint-shell.py
+
+    - uses: actions/setup-go@v7
+      with:
+        go-version-file: netinstall/agent/go.mod
+        # The agent has no dependencies, so no go.sum to key a cache on.
+        cache: false
+
+    - name: Test pi-forge-agent
+      shell: bash
+      working-directory: netinstall/agent
+      run: |
+        set -euo pipefail
+        unformatted="$(gofmt -l .)"
+        if [[ -n "$unformatted" ]]; then
+          echo "::error::not formatted with gofmt: $unformatted" >&2
+          exit 1
+        fi
+        go vet ./...
+        go test -count=1 ./...
+
+    # The agent against the server's own HTTP service and device API, with
+    # fakes behind them (netinstall/server/fake_device_api.py). It needs the
+    # Python packages of the unit tests, which the check job installs.
+    - name: Test pi-forge-agent against the server's device API
+      shell: bash
+      run: |
+        set -euo pipefail
+        log="$RUNNER_TEMP/fake-device-api.log"
+        python3 netinstall/server/fake_device_api.py 127.0.0.1 18067 >"$log" 2>&1 &
+        server=$!
+        trap 'kill "$server"; echo "The fake device API logged:"; cat "$log"' EXIT
+        for _ in $(seq 50); do
+          if grep -q '"event": "listening"' "$log"; then break; fi
+          sleep 0.2
+        done
+        grep -q '"event": "listening"' "$log" || { echo "::error::the fake device API did not start" >&2; exit 1; }
+        cd netinstall/agent
+        PI_FORGE_DEVICE_API=http://127.0.0.1:18067 go test -count=1 -v -run '^TestAgainstTheServersDeviceAPI$' .

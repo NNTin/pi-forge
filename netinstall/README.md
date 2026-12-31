@@ -25,6 +25,7 @@ To set it up:
 | --- | --- |
 | `server/` | The container image: Alpine with dnsmasq 2.91, Python with PyYAML, the server and the installer |
 | `control/` | The [control page](#the-control-page)'s image: Alpine with Python, the page and the server's modules it reads the objects with |
+| `agent/` | [The agent](#the-agent) `pi-forge-agent`, in every image: Go, standard library only |
 | `chart/` | The Helm chart `pi-forge-netinstall` |
 | `devices.example.yaml` | The device settings of the Secret, with placeholders only: [The device settings](#the-device-settings) |
 | `../os/nixos/netinstall/` | The installer ([#55](https://github.com/NNTin/pi-forge/issues/55)): `nix build .#packages.aarch64-linux.netinstall-installer` in `os/nixos` |
@@ -687,6 +688,66 @@ answers are JSON and unsigned. Nothing secret goes either way but the proof, whi
   offers the device no rollout.
 - **Logs.** One line per request, with the key's fingerprint and status, the MACs and host name of an enrollment,
   whether it carried a valid proof, and the device and result of a command; never the proof.
+
+## The agent
+
+`pi-forge-agent` ([#89](https://github.com/NNTin/pi-forge/issues/89), `agent/`) is in every image, Raspberry Pi OS and
+NixOS, Pi 3 and Pi 4: a static Go program with the standard library only, which reports the Pi to the server's
+[device API](#the-device-api) and carries out its [rollouts](#rollouts). It is **off until you enable it**: the image
+enables only `pi-forge-agent.path`, which starts `pi-forge-agent.service` once `/var/lib/pi-forge-agent/agent.json` or
+`enrollment.json` is there. Until then nothing runs, nothing is sent, and the image holds no state of it. It opens no
+listener, talks to the one server it is given on the LAN, and needs neither internet access nor a set clock: the
+server's challenges, not times, make each request fresh.
+
+Enable it in one of two ways:
+
+- **With a network install**: `agent: {enabled: true}` in the [device settings](#the-device-settings). The install's
+  cloud-init writes `enrollment.json` with a one-time proof; the agent enrolls with it, which approves its key, and
+  deletes the file.
+- **By hand**, on a Pi flashed with Imager, or one installed without the agent:
+
+  ```sh
+  sudo pi-forge-agent enroll http://<server>:8067
+  ```
+
+  It prints the key's fingerprint and its status. On the control page, check that the pending key has that
+  fingerprint, then approve it. `--new-key` makes a new key, such as after a rejection or for other MACs.
+  `sudo pi-forge-agent status` shows the configuration, the fingerprint and a rollout in progress.
+
+What it does once enabled:
+
+- **Its key** is ed25519, made on the device at the first enroll, `/var/lib/pi-forge-agent/key.pem`, root's alone
+  (`0600`, in a `0700` directory). The MACs of its first enrollment never change for that key.
+- **Reports** at boot and then every 5 minutes: the image identity `/etc/pi-forge/image.json`, `model` exactly as
+  `/proc/device-tree/model` has it, the links (each wired and Wi-Fi interface, whether it is up and its IPv4 address,
+  never a network name), the Pi 4's EEPROM `BOOT_ORDER` from `vcgencmd bootloader_config`, the uptime and the agent's
+  version. What it can't read, such as the model of a machine without a device tree, it leaves out.
+- **Commands**: it polls every 30 seconds and carries out only "reboot for install". It reboots only on wired Ethernet
+  (a link up with an address) and with a boot order that starts with network boot (lowest digit 2, such as `0xf412`);
+  otherwise it refuses and says why. If the Pi comes up on the same system while the rollout is still armed, it
+  reboots again, at most twice, then reports that the network boot failed. The answer is posted before the reboot.
+- **When the server is unreachable** it backs off, from 10 seconds to 10 minutes, and logs a failure once until the
+  server answers again. It never holds up the boot: nothing waits for its service.
+
+### Tests of the agent
+
+- `agent/*_test.go`, run by Raspberry Pi OS / Check and by the NixOS package's build: every rule above, against fakes of
+  the device, the clock and the server; the signature against the server's own (`agent/testdata/signature.json`,
+  checked against `server/agents.py` by `agent/test_signature.py`); the device files on a fake root.
+- The agent against the server's own HTTP service and device API with fakes behind them
+  (`server/fake_device_api.py`), in Raspberry Pi OS / Check: enrolled by hand and approved, with a proof, a used
+  proof, a rollout accepted and one refused.
+- `checks.x86_64-linux.pi-forge-agent-vm`, in NixOS / Check: VMs with the agent's module and that device API. After
+  boot the agent is off and sends nothing; enabled with a proof as cloud-init writes it, and by hand with `enroll`, it
+  reports; a rollout is refused for want of a boot order; a stopped server is logged once.
+- The Raspberry Pi OS boot test (`../os/raspios/boot-test.py`, the image workflow only): the image's agent is off
+  after the first boot in QEMU's emulated Pi 3, then `sudo pi-forge-agent enroll` against that device API, and its
+  report has the guest's model, identity and wired link. Both `verify-image.sh` check the static ARM64 program, that it
+  is off, its units and that the image has no state of it.
+
+**On a Pi.** Not tested on real hardware yet: the end-to-end test on the spare Pi 4 is
+[#90](https://github.com/NNTin/pi-forge/issues/90). The boot order, Wi-Fi and a reboot for install were tested
+against fakes only, and the reports in VMs and in QEMU.
 
 ## The installer
 

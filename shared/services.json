@@ -27,5 +27,13 @@
     "auto": "off",
     "update_check": false,
     "wanted_by": ["default.target"]
+  },
+  "pi-forge-agent": {
+    "description": "pi-forge agent: reports to the network install server on the LAN",
+    "state_directory": "pi-forge-agent",
+    "restart": "on-failure",
+    "restart_sec": 30,
+    "after": ["network.target"],
+    "wanted_by": ["paths.target"]
   }
 }

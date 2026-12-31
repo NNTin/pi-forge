@@ -17,7 +17,12 @@ that key and checks, as the login user and without root:
   - ao: ao.service is active and runs the daemon of the pinned NNTin/ao
     commit (shared/pins.json), which the release names in AO_REVISION;
   - emeet: emeet-pixyd runs under the user manager of the pixy account and
-    answers on its port. No camera is attached.
+    answers on its port. No camera is attached;
+  - with passwordless sudo, pi-forge-agent (pi-forge#89): it is off after
+    the first boot, with no state, and has sent nothing; enabled with `sudo
+    pi-forge-agent enroll`, it reports to the network install server's
+    device API with fakes behind it (netinstall/server/fake_device_api.py),
+    which this script serves on this machine, once its key is approved.
 
 The machine is QEMU's raspi3b, a Raspberry Pi 3 Model B. QEMU emulates no
 Raspberry Pi firmware, so this script does the firmware's part: it reads the
@@ -27,11 +32,13 @@ are those of the image. To cmdline.txt it adds the serial console of a Pi 3,
 which is the log of the test, and what keeps the watchdog off, which QEMU
 does not emulate (kernel_command_line). This is an emulated boot: it says
 nothing about real hardware, and nothing about a Pi 4, which the QEMU of the
-runners lacks.
+runners lacks. QEMU's user network gives the guest this machine as 10.0.2.2,
+where the guest finds the device API.
 
 Every step has a time limit, and so has the whole test (--timeout): a boot
 that hangs fails the test. It needs qemu-system-aarch64, mtools, debugfs,
-xz and the OpenSSH client, and no root.
+xz and the OpenSSH client, and no root; the agent's check needs the Python
+packages of the device API, cryptography and PyYAML.
 """
 import argparse
 from dataclasses import dataclass
@@ -49,6 +56,7 @@ import tempfile
 import time
 
 SHARED = Path(__file__).resolve().parent.parent.parent / "shared"
+NETINSTALL_SERVER = SHARED.parent / "netinstall/server"
 SERVICES = json.loads((SHARED / "services.json").read_text(encoding="utf-8"))
 sys.path.insert(0, str(SHARED))
 import imager_cloudinit  # noqa: E402
@@ -107,6 +115,9 @@ class Limits:
     login: float = 3 * 60        # the first login, once sshd answers
     first_boot: float = 10 * 60  # cloud-init and systemd finishing the boot
     service: float = 3 * 60      # a service of a user manager coming up
+    # The agent's first report once its key is approved: it asks again
+    # after a minute while its key is pending.
+    agent: float = 4 * 60
     poll: float = 5              # between two tries of something awaited
     stop: float = 15             # QEMU ending after SIGTERM
 
@@ -637,6 +648,106 @@ def check_emeet(guest):
     say(f"ok: it answers on {url}: 503, no camera device")
 
 
+# The guest's address of this machine in QEMU's user network.
+HOST_IN_GUEST = "10.0.2.2"
+AGENT_STATE = "/var/lib/pi-forge-agent"
+
+
+class DeviceApi:
+    """The network install server's device API with fakes behind it, served
+    in a thread of this process on this machine's loopback."""
+
+    def __init__(self):
+        if str(NETINSTALL_SERVER) not in sys.path:
+            sys.path.insert(0, str(NETINSTALL_SERVER))
+        try:
+            import fake_device_api
+        except ImportError as error:
+            raise Failure(f"the device API cannot start: {error} (it needs cryptography and PyYAML)") from None
+        self.server = fake_device_api.start("127.0.0.1", 0)
+        self.url = f"http://{HOST_IN_GUEST}:{self.server.server_address[1]}"
+
+    def state(self):
+        return self.server.fake.state()
+
+    def approve(self, fingerprint):
+        self.server.fake.control("/fake/approve", {"fingerprint": fingerprint, "decision": "approved"})
+
+    def stop(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def check_agent(guest, api):
+    """pi-forge-agent is off after the first boot; enabled by hand, it reports.
+
+    Disabled until configured: its path unit is enabled, its service is
+    started by that alone, and has not run. `sudo pi-forge-agent enroll`
+    enables it and prints the key's fingerprint, which the control page
+    approves; then it reports this Pi to the device API.
+    """
+    units = guest.run("systemctl is-enabled pi-forge-agent.path pi-forge-agent.service")
+    if units.stdout.split() != ["enabled", "static"]:
+        raise Failure("pi-forge-agent.path must be enabled and pi-forge-agent.service only started by it "
+                      f"(static): {output_of(units)}")
+    active = guest.run("systemctl is-active pi-forge-agent.service").stdout.strip()
+    if active != "inactive":
+        raise Failure(f"pi-forge-agent.service is {active!r} before the agent is configured")
+    if guest.run(f"test -e {AGENT_STATE}").returncode == 0:
+        raise Failure(f"{AGENT_STATE} is there before the agent is configured")
+    requests = api.state()["requests"]
+    if requests:
+        raise Failure(f"the device API had requests before the agent was configured: {requests}")
+    say("ok: pi-forge-agent is off after the first boot: its path unit waits, its service has not run, "
+        "it has no state and has sent nothing")
+
+    command = f"sudo -n pi-forge-agent enroll {api.url}"
+    enrolled = guest.run(command)
+    found = re.search(r"^Key fingerprint: ([0-9a-f]{64})$", enrolled.stdout, re.MULTILINE)
+    if enrolled.returncode or not found or "Status: pending." not in enrolled.stdout:
+        raise Failure(f"`{command}` did not enroll a pending key: {output_of(enrolled)}")
+    fingerprint = found[1]
+    say(f"ok: `{command}` enrolled key {fingerprint}, pending")
+    api.approve(fingerprint)
+
+    def reported():
+        agent = api.state()["agents"].get(fingerprint)
+        if not agent or agent.get("report") is None:
+            raise NotYet(f"key {fingerprint} has not reported")
+        return agent
+
+    agent = wait_until(reported, what="the agent did not report once its key was approved",
+                       timeout=guest.limits.agent, poll=guest.limits.poll)
+    report = agent["report"]
+    # What the control page needs of a report: the model exactly as the
+    # device tree has it, the image identity, and the wired link.
+    model = guest.output("tr -d '\\000' < /proc/device-tree/model")
+    image = json.loads(guest.output("cat /etc/pi-forge/image.json"))
+    wired = [link for link in report.get("links", []) if link.get("kind") == "wired" and link.get("up")
+             and link.get("address")]
+    problems = [
+        problem for problem, found in (
+            (f"model {report.get('model')!r}, the device tree says {model!r}", report.get("model") != model),
+            (f"image {report.get('image')!r}, /etc/pi-forge/image.json says {image!r}", report.get("image") != image),
+            (f"no wired link that is up with an address: {report.get('links')!r}", not wired),
+            ("no agent version", not report.get("agent_version")),
+        ) if found
+    ]
+    if problems:
+        raise Failure(f"the agent's report is wrong: {'; '.join(problems)}")
+    say(f"ok: the agent reports model {model!r}, image {image['name']} {image['release']}, wired link "
+        f"{wired[0]['name']} {wired[0]['address']}, agent version {report['agent_version']}, "
+        f"boot order {report.get('boot_order', 'none')}")
+
+    modes = guest.output(f"sudo -n stat -c '%n %U %a' {AGENT_STATE} {AGENT_STATE}/key.pem").splitlines()
+    if modes != [f"{AGENT_STATE} root 700", f"{AGENT_STATE}/key.pem root 600"]:
+        raise Failure(f"the agent's state is not root's alone: {modes}")
+    unit = unit_properties(guest, "pi-forge-agent.service", "ActiveState")
+    if unit.get("ActiveState") != "active":
+        raise Failure(f"pi-forge-agent.service is not active once the agent is enrolled: {unit}")
+    say("ok: pi-forge-agent.service runs, and its key, made on the device, is root's alone")
+
+
 # ------------------------------------------------------------- the test
 
 @dataclass(frozen=True)
@@ -751,28 +862,38 @@ def first_boot(options, limits, work):
     key, command = prepare(options, work, limits)
     phase("prepare")
 
-    say(f"Starting QEMU: {shlex.join(command)}")
-    machine = Machine(command, work / "qemu.log", limits)
+    # Enrolling the agent needs root: only the boot with passwordless sudo
+    # checks it. Its device API runs from before the boot, to see that the
+    # agent is quiet until it is enrolled.
+    api = DeviceApi() if options.passwordless_sudo else None
     try:
-        guest = Guest(port=options.ssh_port, key=key, known_hosts=work / "known_hosts", limits=limits)
-        presented = wait_for_sshd(machine, guest)
-        phase("boot")
-        say(f"ok: sshd answers after {times['boot']:.0f} s")
+        say(f"Starting QEMU: {shlex.join(command)}")
+        machine = Machine(command, work / "qemu.log", limits)
+        try:
+            guest = Guest(port=options.ssh_port, key=key, known_hosts=work / "known_hosts", limits=limits)
+            presented = wait_for_sshd(machine, guest)
+            phase("boot")
+            say(f"ok: sshd answers after {times['boot']:.0f} s")
 
-        check_login(guest)
-        require_logind(guest)
-        wait_for_first_boot(guest)
-        check_hostname(guest)
-        check_sudo(guest, options.passwordless_sudo)
-        check_host_keys(guest, presented)
-        if options.variant == "ao":
-            check_ao(guest, options.ao_revision)
-        else:
-            check_emeet(guest)
-        machine.require_running()
-        phase("checks")
+            check_login(guest)
+            require_logind(guest)
+            wait_for_first_boot(guest)
+            check_hostname(guest)
+            check_sudo(guest, options.passwordless_sudo)
+            check_host_keys(guest, presented)
+            if options.variant == "ao":
+                check_ao(guest, options.ao_revision)
+            else:
+                check_emeet(guest)
+            if api:
+                check_agent(guest, api)
+            machine.require_running()
+            phase("checks")
+        finally:
+            machine.stop()
     finally:
-        machine.stop()
+        if api:
+            api.stop()
     return times
 
 

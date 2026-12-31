@@ -1,0 +1,18 @@
+[Unit]
+Description=@description@
+Documentation=https://github.com/NNTin/pi-forge/blob/main/netinstall/README.md#the-agent
+After=@after@
+
+# No [Install]: pi-forge-agent.path starts it once the agent is configured.
+[Service]
+Type=simple
+ExecStart=/usr/bin/pi-forge-agent run
+Restart=@restart@
+RestartSec=@restart_sec@
+StateDirectory=@state_directory@
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes

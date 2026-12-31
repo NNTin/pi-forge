@@ -547,8 +547,9 @@ class DockerfileTest(unittest.TestCase):
                 words = line.split()
                 source = "shared" if "--from=shared" in words else "server"
                 copied[source] |= {word for word in words if word.endswith(".py")}
+        # The fakes are for tests only, never part of the image.
         modules = {path.name for path in server_dir.glob("*.py")
-                   if not path.name.startswith("test_") and path.name != "fake_services.py"}
+                   if not path.name.startswith("test_") and path.name not in ("fake_services.py", "fake_device_api.py")}
         self.assertEqual(copied["server"], modules)
         # What the server imports from shared/, which must exist there.
         self.assertEqual(copied["shared"], {"netinstall_devices.py", "imager_cloudinit.py"})
