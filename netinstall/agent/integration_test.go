@@ -155,8 +155,11 @@ func TestAgainstTheServersDeviceAPI(t *testing.T) {
 			t.Errorf("the proof is still there: %v", err)
 		}
 		server.post("/fake/rollout", map[string]string{"mac": "dc:a6:32:00:02:01", "token": strings.Repeat("s", 43)})
-		now.advance(commandInterval)
-		agent.Step(ctx)
+		// A refusal waits until its reason has held.
+		for _, wait := range []time.Duration{commandInterval, settleTime} {
+			now.advance(wait)
+			agent.Step(ctx)
+		}
 		var refusal string
 		for _, answer := range server.state().Answers {
 			if answer.MAC == "dc:a6:32:00:02:01" {

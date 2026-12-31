@@ -66,6 +66,11 @@ type Agent struct {
 	said map[string]string
 	// The answer posted last per command, in this run.
 	answered map[string]string
+	// Why the device can't install now, and since when this run has seen
+	// that reason without a break: a refusal waits until it holds
+	// (settleTime).
+	unready      string
+	unreadySince time.Time
 }
 
 func newAgent(state State, system System) *Agent {

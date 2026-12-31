@@ -174,7 +174,7 @@ in
         boot = pi.succeed("cat /proc/sys/kernel/random/boot_id")
         command = control("/fake/rollout", {"mac": mac, "token": "pi-forge-agent-vm-rollout"})["id"]
         server.wait_until_succeeds(
-            "curl -sf http://127.0.0.1:${toString port}/fake/state | jq -e '.answers | length == 1'", timeout=120
+            "curl -sf http://127.0.0.1:${toString port}/fake/state | jq -e '.answers | length == 1'", timeout=300
         )
         (answer,) = state()["answers"]
         assert answer == {

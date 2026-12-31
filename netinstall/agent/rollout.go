@@ -5,9 +5,13 @@ package main
 // answers the device's network boot. The agent
 //
 //   - reboots only when the device is on wired Ethernet and its EEPROM boot
-//     order is network first; otherwise it refuses and says why;
-//   - answers "accepted" before it reboots, and keeps the command in
-//     rollout.json;
+//     order is network first; otherwise it refuses and says why, but only
+//     once the reason has held for settleTime: at boot, links come up one by
+//     one, and a Pi with Wi-Fi and Ethernet is on Wi-Fi only until its
+//     Ethernet has its lease. Until then the command stays armed;
+//   - records the reboot in rollout.json, then answers "accepted", then
+//     reboots: a reboot it can't record it refuses, and one the server
+//     hasn't accepted it doesn't do;
 //   - when it comes up again on the same system and the rollout is still
 //     armed, the Pi skipped its network boot (pi-forge#83): it reboots again,
 //     at most twice, and then refuses with the failure.
@@ -19,10 +23,16 @@ package main
 import (
 	"context"
 	"fmt"
+	"time"
 )
 
 // The reboots for one command: the first and at most two more.
 const maxReboots = 3
+
+// How long a reason against an install must hold before the agent refuses
+// with it: longer than Ethernet takes to get its lease at boot, and four
+// polls of the commands.
+const settleTime = 2 * time.Minute
 
 func (a *Agent) handleCommands(ctx context.Context, api API, commands []Command) {
 	if a.answered == nil {
@@ -63,6 +73,8 @@ func (a *Agent) rebootForInstall(ctx context.Context, api API, id string, rollou
 	if rollout == nil || rollout.Command != id {
 		rollout = &Rollout{Command: id}
 	}
+	// This boot recorded its reboot; the server may not have the "accepted".
+	recorded := rollout.BootID == boot
 	switch {
 	case rollout.Failed:
 		if !rollout.Reported && a.refuse(ctx, api, id, failure(rollout.Reboots)) {
@@ -70,10 +82,10 @@ func (a *Agent) rebootForInstall(ctx context.Context, api API, id string, rollou
 			a.saveRollout(*rollout)
 		}
 		return
-	case rollout.BootID == boot:
-		// This boot accepted the command already; its reboot is under way.
+	case recorded && rollout.Accepted:
+		// The reboot is under way.
 		return
-	case rollout.Reboots >= maxReboots:
+	case !recorded && rollout.Reboots >= maxReboots:
 		// Up again on the same system after the last reboot.
 		rollout.Failed = true
 		rollout.Reported = a.refuse(ctx, api, id, failure(rollout.Reboots))
@@ -82,22 +94,35 @@ func (a *Agent) rebootForInstall(ctx context.Context, api API, id string, rollou
 		return
 	}
 	if reason := a.notInstallable(ctx); reason != "" {
-		a.refuse(ctx, api, id, reason)
+		if a.settled(reason) && a.refuse(ctx, api, id, reason) && recorded {
+			// The reboot this boot recorded won't happen.
+			rollout.Reboots--
+			rollout.BootID = ""
+			a.saveRollout(*rollout)
+		}
 		return
+	}
+	a.unready = ""
+	if !recorded {
+		// Recorded before the server hears of it: without the record a
+		// reboot would not know it came up again.
+		rollout.Reboots++
+		rollout.BootID = boot
+		if err := a.State.SaveRollout(*rollout); err != nil {
+			a.refuse(ctx, api, id, fmt.Sprintf("the agent can't record the reboot in rollout.json: %v", err))
+			return
+		}
 	}
 	if err := api.Answer(ctx, id, resultAccepted, ""); err != nil {
 		// Accepted only once the server has it: the page shows the reboot.
-		// A command the server no longer has (409) is gone; the others
-		// come again with the next poll.
+		// The next poll posts it again; a command the server no longer has
+		// (409) is gone from it, and its record with it.
 		a.say("answer", "the answer to the reboot for install did not reach the server: %v", err)
 		return
 	}
-	rollout.Reboots++
-	rollout.BootID = boot
-	if !a.saveRollout(*rollout) {
-		// Without the record a reboot would not know it came up again.
-		return
-	}
+	rollout.Accepted = true
+	// The boot ID already tells the next boot that this one rebooted.
+	a.saveRollout(*rollout)
 	a.answered[id] = resultAccepted
 	if a.Log != nil {
 		a.Log("rebooting for the network install (reboot %d of at most %d)", rollout.Reboots, maxReboots)
@@ -106,6 +131,20 @@ func (a *Agent) rebootForInstall(ctx context.Context, api API, id string, rollou
 		_ = a.State.RemoveRollout()
 		a.refuse(ctx, api, id, fmt.Sprintf("the reboot failed: %v", err))
 	}
+}
+
+// settled is whether the reason against an install has held for settleTime
+// in this run; until then the agent waits, and the command stays armed.
+func (a *Agent) settled(reason string) bool {
+	now := a.Now()
+	if reason != a.unready {
+		a.unready, a.unreadySince = reason, now
+	}
+	if now.Sub(a.unreadySince) < settleTime {
+		a.say("refusal", "not ready for the reboot for install yet, waiting: %s", reason)
+		return false
+	}
+	return true
 }
 
 // notInstallable is why the device can't network boot now; "" when it can.

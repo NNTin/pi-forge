@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"net/http"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -37,7 +38,7 @@ func TestItRebootsOnWiredEthernetWithNetworkBootFirst(t *testing.T) {
 		t.Errorf("answers %v, want %v", f.api.answers, want)
 	}
 	rollout, _ := f.state.Rollout()
-	if rollout == nil || *rollout != (Rollout{Command: rolloutID, BootID: "boot-1", Reboots: 1}) {
+	if rollout == nil || *rollout != (Rollout{Command: rolloutID, BootID: "boot-1", Reboots: 1, Accepted: true}) {
 		t.Errorf("rollout.json %+v", rollout)
 	}
 	// The reboot is under way: the next polls of this boot do nothing.
@@ -93,7 +94,10 @@ func TestItRefusesAndSaysWhyOtherwise(t *testing.T) {
 func TestARefusalIsTakenBackWhenThePiCanInstallAfterAll(t *testing.T) {
 	f := armed(t)
 	f.system.links = nil
-	f.step()
+	f.run(settleTime + commandInterval)
+	if len(f.api.answers) != 1 || f.api.answers[0].Result != resultRefused {
+		t.Fatalf("answers %v", f.api.answers)
+	}
 	// Plugged in: the next poll accepts.
 	f.system.links = newFakeSystem().links
 	f.run(commandInterval + time.Second)
@@ -164,7 +168,7 @@ func TestEachRebootIsCheckedAgain(t *testing.T) {
 	// After the reboot the Pi is on Wi-Fi: it refuses rather than reboot.
 	f.reboot("boot-2")
 	f.system.links = []Link{{Name: "wlan0", Kind: linkWiFi, MAC: "dc:a6:32:00:00:02", Up: true, Address: "192.168.1.41"}}
-	f.step()
+	f.run(settleTime + commandInterval)
 	if f.system.reboots != 1 || f.api.answers[len(f.api.answers)-1].Result != resultRefused {
 		t.Errorf("%d reboots, answers %v", f.system.reboots, f.api.answers)
 	}
@@ -179,14 +183,104 @@ func TestItNeverRebootsWithoutTheServersAcceptance(t *testing.T) {
 		if f.system.reboots != 0 {
 			t.Errorf("%v: %d reboots", err, f.system.reboots)
 		}
-		if rollout, _ := f.state.Rollout(); rollout != nil {
-			t.Errorf("%v: rollout.json %+v", err, rollout)
+		// The reboot is recorded, not yet accepted.
+		pending := Rollout{Command: rolloutID, BootID: "boot-1", Reboots: 1}
+		if rollout, _ := f.state.Rollout(); rollout == nil || *rollout != pending {
+			t.Errorf("%v: rollout.json %+v, want %+v", err, rollout, pending)
 		}
 		f.api.answerErr = nil
 		f.run(commandInterval + time.Second)
 		if f.system.reboots != 1 {
 			t.Errorf("%v: %d reboots once the answer got through", err, f.system.reboots)
 		}
+		// Posting "accepted" again counts no second reboot.
+		accepted := Rollout{Command: rolloutID, BootID: "boot-1", Reboots: 1, Accepted: true}
+		if rollout, _ := f.state.Rollout(); rollout == nil || *rollout != accepted {
+			t.Errorf("%v: rollout.json %+v, want %+v", err, rollout, accepted)
+		}
+	}
+}
+
+func TestARebootItCannotRecordIsRefusedAndNotDone(t *testing.T) {
+	f := armed(t)
+	// rollout.json can't be written: a directory with a file in it is where
+	// it would go.
+	if err := f.state.ensureDir(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(f.state.rolloutFile()+"/in-the-way", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f.step()
+	if f.system.reboots != 0 {
+		t.Errorf("%d reboots", f.system.reboots)
+	}
+	// Never "accepted": the page must not show a reboot that won't happen.
+	if len(f.api.answers) != 1 || f.api.answers[0].Result != resultRefused ||
+		!strings.HasPrefix(f.api.answers[0].Reason, "the agent can't record the reboot in rollout.json: ") {
+		t.Errorf("answers %v", f.api.answers)
+	}
+}
+
+func TestARecordedRebootThatCanNoLongerHappenIsWithdrawn(t *testing.T) {
+	f := armed(t)
+	f.api.answerErr = errors.New("connection refused")
+	f.step()
+	// Before "accepted" reaches the server, the Pi loses its Ethernet.
+	f.api.answerErr = nil
+	f.system.links = nil
+	f.run(settleTime + 2*commandInterval)
+	if f.system.reboots != 0 || len(f.api.answers) != 1 || f.api.answers[0].Result != resultRefused {
+		t.Errorf("%d reboots, answers %v", f.system.reboots, f.api.answers)
+	}
+	// The reboot it recorded is not counted: back on Ethernet, it is the first.
+	if rollout, _ := f.state.Rollout(); rollout == nil || rollout.Reboots != 0 || rollout.BootID != "" {
+		t.Errorf("rollout.json %+v", rollout)
+	}
+	f.system.links = newFakeSystem().links
+	f.run(commandInterval + time.Second)
+	if rollout, _ := f.state.Rollout(); f.system.reboots != 1 || rollout == nil || rollout.Reboots != 1 || !rollout.Accepted {
+		t.Errorf("%d reboots, rollout.json %+v", f.system.reboots, rollout)
+	}
+}
+
+func TestAtBootItWaitsForTheLinksBeforeItRefuses(t *testing.T) {
+	// A Pi with Wi-Fi and Ethernet, at boot: Wi-Fi has its address first.
+	f := armed(t)
+	wired := newFakeSystem().links[0]
+	booting := wired
+	booting.Up, booting.Address = false, ""
+	wifi := Link{Name: "wlan0", Kind: linkWiFi, MAC: "dc:a6:32:00:00:02", Up: true, Address: "192.168.1.41"}
+	f.system.links = []Link{booting, wifi}
+	f.run(settleTime - time.Second)
+	if len(f.api.answers) != 0 || f.system.reboots != 0 {
+		t.Fatalf("answers %v and %d reboots before the links settled", f.api.answers, f.system.reboots)
+	}
+	if f.logged("not ready for the reboot for install yet") != 1 {
+		t.Errorf("logs %q", f.logs)
+	}
+	// Ethernet has its lease: the command, still armed, is accepted.
+	f.system.links = []Link{wired, wifi}
+	f.run(commandInterval + time.Second)
+	if want := []answer{{rolloutID, resultAccepted, ""}}; !reflect.DeepEqual(f.api.answers, want) || f.system.reboots != 1 {
+		t.Errorf("answers %v, %d reboots", f.api.answers, f.system.reboots)
+	}
+}
+
+func TestOnlyAReasonThatHoldsIsSent(t *testing.T) {
+	f := armed(t)
+	// The reason changes before it has held: the wait starts again.
+	f.system.links = nil
+	f.run(settleTime - commandInterval)
+	f.system.links = []Link{{Name: "wlan0", Kind: linkWiFi, MAC: "dc:a6:32:00:00:02", Up: true, Address: "192.168.1.41"}}
+	f.run(settleTime - commandInterval)
+	if len(f.api.answers) != 0 {
+		t.Fatalf("answers %v before a reason held", f.api.answers)
+	}
+	f.run(2 * commandInterval)
+	want := []answer{{rolloutID, resultRefused, "the Pi is on Wi-Fi only: a network install needs wired Ethernet"}}
+	if !reflect.DeepEqual(f.api.answers, want) {
+		t.Errorf("answers %v, want %v", f.api.answers, want)
 	}
 }
 

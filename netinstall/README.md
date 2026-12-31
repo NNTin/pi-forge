@@ -724,8 +724,11 @@ What it does once enabled:
   version. What it can't read, such as the model of a machine without a device tree, it leaves out.
 - **Commands**: it polls every 30 seconds and carries out only "reboot for install". It reboots only on wired Ethernet
   (a link up with an address) and with a boot order that starts with network boot (lowest digit 2, such as `0xf412`);
-  otherwise it refuses and says why. If the Pi comes up on the same system while the rollout is still armed, it
-  reboots again, at most twice, then reports that the network boot failed. The answer is posted before the reboot.
+  otherwise it refuses and says why, but only once that reason has held for 2 minutes. At boot, links come up one by one,
+  so a Pi with Wi-Fi and Ethernet is briefly on Wi-Fi only: until a reason holds, the rollout stays armed. It records
+  the reboot in `rollout.json` before it answers "accepted", and reboots only once the server has that answer; a reboot
+  it can't record it refuses. If the Pi comes up on the same system while the rollout is still armed, it reboots again,
+  at most twice, then reports that the network boot failed.
 - **When the server is unreachable** it backs off, from 10 seconds to 10 minutes, and logs a failure once until the
   server answers again. It never holds up the boot: nothing waits for its service.
 

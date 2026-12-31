@@ -56,9 +56,13 @@ type Enrollment struct {
 // Rollout is rollout.json: what the agent did for a command "reboot for install".
 type Rollout struct {
 	Command string `json:"command"`
-	// The boot the agent last rebooted from for the command.
+	// The boot the agent last rebooted from for the command, recorded
+	// before it posts "accepted".
 	BootID  string `json:"boot_id"`
 	Reboots int    `json:"reboots"`
+	// Whether the server has "accepted" for that boot's reboot. Until it
+	// does, the agent doesn't reboot, and the next poll posts it again.
+	Accepted bool `json:"accepted"`
 	// The device came up on the same system after every reboot: the agent
 	// gave up, and Reported says whether the server has its answer.
 	Failed   bool `json:"failed"`
