@@ -1,12 +1,14 @@
 # The device settings of the network install: the key devices.yaml of the
 # Secret that the chart's devicesSecret names (pi-forge#56). Every value here
 # is a placeholder. Keep the real file out of Git and out of every image, with
-# mode 0600; NNTin/lair.nntin.xyz's tools/pi-forge/provision-secrets.py turns
-# ~/.config/pi-forge/devices.yaml into the Secret pi-forge-devices unchanged.
+# mode 0600, such as ~/.config/pi-forge/devices.yaml.
 #
-# Check a file before you apply it; the check prints no secret value:
+# Check a file, then apply it: apply checks it again, refuses it unless its
+# mode is 0600, and creates or updates the Secret pi-forge-devices in the
+# namespace pi-forge with kubectl. Neither prints a secret value:
 #
 #   python3 shared/netinstall_devices.py check ~/.config/pi-forge/devices.yaml
+#   python3 shared/netinstall_devices.py apply ~/.config/pi-forge/devices.yaml
 #
 # A device's own value of a field replaces the default as a whole (all of
 # user, all of wifi); null removes a default, such as `wifi: null`.
@@ -38,6 +40,11 @@ defaults:
   # Optional, as Imager offers them. NixOS images don't apply them.
   timezone: Europe/Berlin
   keyboard: de
+  # Optional: whether the install sets up the device's pi-forge agent, which
+  # reports to the network install server on the LAN (pi-forge#86). Off
+  # unless enabled.
+  agent:
+    enabled: false
 
 devices:
   # By the MAC of the device's Ethernet port, in lower case and quoted.
