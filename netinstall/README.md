@@ -218,7 +218,9 @@ The pod:
 
 The install record, ConfigMap `<release>-installed`, has no `data` in the chart and the annotation
 `helm.sh/resource-policy: keep`: an upgrade never changes what the server recorded, and Helm keeps it on uninstall. The
-server's service account may get and update that ConfigMap and nothing else.
+[device view](#the-device-view), ConfigMap `<release>-devices-view`, has no `data` in the chart either, but no `keep`:
+the server writes it again from the settings. The server's service account may get and update these two ConfigMaps, by
+name, and nothing else.
 
 **NNTin's cluster.** [NNTin/lair.nntin.xyz](https://github.com/NNTin/lair.nntin.xyz) deploys the chart with Flux
 ([lair#31](https://github.com/NNTin/lair.nntin.xyz/issues/31)): the HelmRelease `netinstall` in namespace `pi-forge`
@@ -403,7 +405,8 @@ tftp-root=/srv/tftp
   makes them `0440` and `0640`, group 101).
 
 The modules of `server/`: `dnsmasq_config.py` (the configuration and `install-hosts`), `install_state.py` (tokens,
-record, attempts), `kube_api.py` (the ConfigMap through the Kubernetes API), `releases.py` (channels), `image_cache.py`
+record, attempts), `devices_view.py` (the [device view](#the-device-view)), `kube_api.py` (the ConfigMaps through the
+Kubernetes API), `releases.py` (channels), `image_cache.py`
 (the cache) and `http_service.py`. `fake_services.py` fakes GitHub and the Kubernetes API for the tests and is not in the
 image. The device settings' schema and the cloud-init rendering are `shared/netinstall_devices.py` and
 `shared/imager_cloudinit.py`, which the image build copies from `shared/`:
@@ -415,10 +418,24 @@ A device has a **pending install** when its `install_token` in the [device setti
 the token its install record holds as done. Changing the token installs the device again.
 
 - **The install record** is the ConfigMap `<release>-installed`. Each device has one entry under its MAC, with `-` for
-  `:` as ConfigMap keys need: `{"token_sha256": "…", "attempts": 1, "done": true}`. It holds the token's SHA-256, never
-  the token: the ConfigMap is no Secret. The server reads it at start and writes it through the API, so a pod restart
-  never installs a device again. An entry the server can't read blocks its device until someone fixes or removes it; the
-  server reads the record again every 30 s, so an edit takes effect without a restart.
+  `:` as ConfigMap keys need: `{"token_sha256": "…", "attempts": 1, "done": true, "install": {…}}`. It holds the token's
+  SHA-256, never the token: the ConfigMap is no Secret. The server reads it at start and writes it through the API, so a
+  pod restart never installs a device again. An entry the server can't read blocks its device until someone fixes or
+  removes it; the server reads the record again every 30 s, so an edit takes effect without a restart.
+- **What was installed.** `install` describes the last attempt, written when it starts, and once "done" what the device
+  runs ([#87](https://github.com/NNTin/pi-forge/issues/87)):
+
+  ```json
+  {"image": "pi-forge-nixos-ao-rpi4", "channel": "latest", "release": "v0.3.1", "commit": "…",
+   "image_sha256": "…", "disk": "sd", "finished": "2026-12-30T10:38:00Z"}
+  ```
+
+  `channel` is the one the settings asked for and `release` the tag it resolved to, `nightly` for the nightly.
+  `commit` is the release's commit: the nightly's target, or the commit of a `v*` tag; it is `null` when GitHub
+  doesn't tell. A lookup that failed is not kept for 5 minutes: an install of that release tries it again, at most
+  once a minute, while other installs carry on without waiting for GitHub. `image_sha256` is the `.img.xz`'s SHA-256 from `SHA256SUMS`, `finished` the server's time (UTC) of
+  the "done" report, `null` until then. Entries without `install`, from older servers, keep working; "done" for such an
+  attempt stores only `finished`.
 - **Attempts.** An attempt is an install the server handed out (`GET /install`). It ends with "done", or it failed: the
   installer reported the failure, or it never reported and the device asked again. After **three** attempts with the
   same token that didn't end in "done", the device gets no answer until its token changes. The record holds the attempts
@@ -430,6 +447,27 @@ the token its install record holds as done. Changing the token installs the devi
 - **Settings changes.** The server reads the Secret's `devices.yaml` again every 5 s when it changed, as the kubelet
   updates the mounted Secret within about a minute; no restart is needed. A missing or invalid Secret means no devices:
   nobody gets an answer until it is valid. The log names each problem's device and field, never a value.
+
+### The device view
+
+The control page ([#86](https://github.com/NNTin/pi-forge/issues/86)) shows the device settings from the ConfigMap
+`<release>-devices-view`, never from the device Secret: the page is the only part reachable from the internet, and the
+Secret holds password hashes, Wi-Fi settings, SSH keys and install tokens. The server rewrites the view whenever the
+settings change, within 5 s of the kubelet's update, and tries again every 5 s while it can't. With every read of the
+record, every 30 s, it also compares the view with the ConfigMap and writes it again if someone else changed or cleared
+it. It has one key for the
+settings and one per device, under its MAC with `-` for `:`:
+
+```text
+settings           {"devices": 2, "state": "valid"}
+dc-a6-32-00-00-01  {"agent": false, "channel": "latest", "disk": "sd", "hostname": "pi-forge-example-1",
+                    "image": "pi-forge-nixos-ao-rpi4", "valid": true}
+```
+
+`state` is `missing` (no Secret), `invalid` or `valid`: the server installs devices only while it is `valid`. A device's
+`valid` tells whether its own settings are: a device with a broken field, a broken default, or a host name or token
+that another device has too is not. A field that is missing or not valid is `null`. The view holds nothing else: no
+install token or its hash, no password hash, no user, no SSH key and no Wi-Fi setting.
 
 ### The HTTP service
 
@@ -556,13 +594,15 @@ Both reports are JSON (`Content-Type: application/json`) and are tried again lik
 
 ### Tests
 
-- The server's unit tests (`server/test_*.py`, run by `shared/run-tests.py`): the token logic and its record, a pod
-  restart, the failure limit, the Secret's changes, channel resolution and the cache against a fake GitHub, the
-  Kubernetes client against a fake API, the dnsmasq configuration, and the HTTP service end to end, with a check that no
-  secret value reaches the log. The chart's (`chart/test_chart.py`) render it with `helm template`.
+- The server's unit tests (`server/test_*.py`, run by `shared/run-tests.py`): the token logic and its record, what
+  the record says was installed and the records of older servers, a pod restart, the failure limit, the Secret's
+  changes, the device view and that it holds no secret, channel resolution and release commits and the cache against a
+  fake GitHub, the Kubernetes client against a fake API, the dnsmasq configuration, and the HTTP service end to end,
+  with a check that no secret value reaches the log. The chart's (`chart/test_chart.py`) render it with `helm template`.
 - `netinstall.yml`'s container test starts the image on the runner as the chart starts it, against
   `fake_services.py` over TLS: the ports, the installer over TFTP, `GET /install`, the image against `SHA256SUMS`, a
-  refused and an accepted "done", the record, and a restart that answers the installed device no more.
+  refused and an accepted "done", the record with the installed release, the device view, and a restart that answers
+  the installed device no more.
 - `pi-forge-install`'s unit tests run in its Nix build: the settings' checks, the pod client against a fake pod, the disk
   scan on a fake `/sys/block`, the refusals, the write and read-back check, the stall watchdog and `run`'s failure
   reports.

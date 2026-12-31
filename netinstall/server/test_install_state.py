@@ -1,5 +1,6 @@
 """install_state: the install tokens, the record, a pod restart and the failure limit."""
 import copy
+import hashlib
 from http import HTTPStatus
 import json
 from pathlib import Path
@@ -12,15 +13,31 @@ sys.path.insert(0, str(ROOT / "shared"))
 
 import dnsmasq_config  # noqa: E402
 from install_state import (  # noqa: E402
-    MAX_ATTEMPTS, Entry, InstallRecord, Installs, Refused, Unavailable, token_sha256,
+    MAX_ATTEMPTS, Entry, Install, InstallRecord, Installs, Refused, Unavailable, token_sha256,
 )
 from kube_api import Conflict, KubernetesError  # noqa: E402
 import netinstall_devices  # noqa: E402
+from releases import ReleaseImage  # noqa: E402
 
 EXAMPLE = (ROOT / "netinstall" / "devices.example.yaml").read_text(encoding="utf-8")
 ONE, TWO = "dc:a6:32:00:00:01", "dc:a6:32:00:00:02"
 TOKEN_ONE, TOKEN_TWO = "placeholder-token-000000000001", "placeholder-token-000000000002"
 RECORD = "netinstall-installed"
+COMMIT = "c0ffee" * 6 + "c0ff"
+# 2026-12-30T10:38:00Z: the time the server's clock says.
+NOW = 1798627080
+
+
+def sha(mac):
+    """The SHA-256 of the image a device's attempt installs."""
+    return hashlib.sha256(mac.encode()).hexdigest()
+
+
+def release_image(mac, device):
+    """The ReleaseImage of the device's attempt, from v0.3.1."""
+    return ReleaseImage(tag="v0.3.1", commit=COMMIT, name=device.image.asset, url="https://example.invalid/",
+                        size=1, sha256=sha(mac), extract_sha256="e" * 64, extract_size=1,
+                        init_format=device.image.init_format)
 
 
 def devices(**tokens):
@@ -59,7 +76,7 @@ class FakeKube:
         self.puts += 1
         stored = copy.deepcopy(configmap)
         stored["metadata"]["resourceVersion"] = str(int(current["metadata"]["resourceVersion"]) + 1)
-        self.configmaps[RECORD] = stored
+        self.configmaps[configmap["metadata"]["name"]] = stored
         return copy.deepcopy(stored)
 
     def data(self):
@@ -87,7 +104,7 @@ class InstallsTest(unittest.TestCase):
         hosts = dnsmasq_config.Hosts(self.hosts_path, self.log)
         hosts.set(())
         hosts.started(self.reload)
-        installs = Installs(InstallRecord(self.kube, RECORD, self.log), hosts, self.log)
+        installs = Installs(InstallRecord(self.kube, RECORD, self.log), hosts, self.log, clock=lambda: NOW)
         installs.load_record()
         installs.set_devices(settings if settings is not None else devices())
         return installs
@@ -98,7 +115,7 @@ class InstallsTest(unittest.TestCase):
     def attempt(self, mac=ONE, installs=None):
         installs = installs or self.installs
         device = installs.begin(mac)
-        return installs.start(mac, device, "sha-" + mac)
+        return installs.start(mac, device, release_image(mac, device))
 
     def test_every_device_without_a_record_has_a_pending_install(self):
         self.assertEqual(self.answered(), [ONE, TWO])
@@ -147,9 +164,59 @@ class InstallsTest(unittest.TestCase):
         self.attempt()
         self.installs.done(ONE, TOKEN_ONE)
         self.assertEqual(self.kube.data(), {
-            "dc-a6-32-00-00-01": {"token_sha256": token_sha256(TOKEN_ONE), "attempts": 1, "done": True},
+            "dc-a6-32-00-00-01": {"token_sha256": token_sha256(TOKEN_ONE), "attempts": 1, "done": True,
+                                  "install": INSTALLED_ONE},
         })
         self.assertNotIn(TOKEN_ONE, json.dumps(self.kube.configmaps))
+
+    def test_an_attempt_records_what_it_installs(self):
+        # Device 2 asks for pi-forge-emeet from nightly on its USB drive.
+        self.attempt(TWO)
+        self.assertEqual(self.kube.data()["dc-a6-32-00-00-02"]["install"], {
+            "image": "pi-forge-emeet", "channel": "nightly", "release": "v0.3.1", "commit": COMMIT,
+            "image_sha256": sha(TWO), "disk": "usb", "finished": None,
+        })
+
+    def test_done_records_the_installed_release(self):
+        self.attempt()
+        self.installs.done(ONE, TOKEN_ONE)
+        entry = self.installs.record.entries[ONE]
+        self.assertEqual(entry.install, Install(image="pi-forge-nixos-ao-rpi4", channel="latest", release="v0.3.1",
+                                                commit=COMMIT, image_sha256=sha(ONE), disk="sd",
+                                                finished="2026-12-30T10:38:00Z"))
+        # A restart reads it back.
+        self.assertEqual(self.pod().record.entries[ONE], entry)
+
+    def test_an_unknown_commit_is_null(self):
+        device = self.installs.begin(ONE)
+        image = release_image(ONE, device)
+        self.installs.start(ONE, device, ReleaseImage(**{**image.__dict__, "commit": ""}))
+        self.assertIsNone(self.kube.data()["dc-a6-32-00-00-01"]["install"]["commit"])
+
+    def test_a_record_of_an_older_server_keeps_working(self):
+        # Entries without install: done, failing and pending ones.
+        self.kube.configmaps[RECORD]["data"] = {
+            "dc-a6-32-00-00-01": json.dumps({"token_sha256": token_sha256(TOKEN_ONE), "attempts": 1, "done": True}),
+            "dc-a6-32-00-00-02": json.dumps({"token_sha256": token_sha256(TOKEN_TWO), "attempts": 1, "done": False}),
+        }
+        installs = self.pod()
+        self.assertEqual(installs.state(ONE), ("installed", 1))
+        self.assertEqual(installs.state(TWO), ("pending", 1))
+        self.assertIsNone(installs.record.entries[ONE].install)
+        self.assertEqual(self.answered(), [TWO])
+        # The next attempt adds install, and keeps the count.
+        self.assertEqual(self.attempt(TWO, installs), 2)
+        self.assertEqual(self.kube.data()["dc-a6-32-00-00-02"]["install"]["release"], "v0.3.1")
+
+    def test_done_without_an_attempt_in_the_record_stores_the_time(self):
+        # Such as an entry from an older server: its attempt stored no install.
+        self.kube.configmaps[RECORD]["data"] = {
+            "dc-a6-32-00-00-01": json.dumps({"token_sha256": token_sha256(TOKEN_ONE), "attempts": 1, "done": False}),
+        }
+        installs = self.pod()
+        installs.done(ONE, TOKEN_ONE)
+        self.assertEqual(self.kube.data()["dc-a6-32-00-00-01"]["install"], {
+            **{name: None for name in Install.FIELDS}, "finished": "2026-12-30T10:38:00Z"})
 
     def test_a_pod_restart_never_installs_a_device_again(self):
         self.attempt()
@@ -247,15 +314,15 @@ class InstallsTest(unittest.TestCase):
         device = self.installs.begin(ONE)
         self.installs.set_devices(devices(one="a-new-token-for-device-1"))
         with self.assertRaises(Unavailable):
-            self.installs.start(ONE, device, "sha")
+            self.installs.start(ONE, device, release_image(ONE, device))
         self.assertEqual(self.kube.puts, 0)
 
     def test_the_wanted_images_are_those_of_pending_installs(self):
         self.attempt(ONE)
         self.attempt(TWO)
-        self.assertEqual(self.installs.wanted_images(), {"sha-" + ONE, "sha-" + TWO})
+        self.assertEqual(self.installs.wanted_images(), {sha(ONE), sha(TWO)})
         self.installs.done(ONE, TOKEN_ONE)
-        self.assertEqual(self.installs.wanted_images(), {"sha-" + TWO})
+        self.assertEqual(self.installs.wanted_images(), {sha(TWO)})
 
 
     def test_the_image_of_the_last_attempt_stays_wanted_while_it_runs(self):
@@ -263,28 +330,43 @@ class InstallsTest(unittest.TestCase):
             self.attempt()
         # The device is no longer answered, but its installer still needs the image.
         self.assertEqual(self.installs.state(ONE), ("failed", 3))
-        self.assertEqual(self.installs.wanted_images(), {"sha-" + ONE})
+        self.assertEqual(self.installs.wanted_images(), {sha(ONE)})
         self.installs.failed(ONE, TOKEN_ONE)
         self.assertEqual(self.installs.wanted_images(), set())
 
     def test_a_failure_with_attempts_left_keeps_the_image_for_the_next(self):
         self.attempt()
         self.installs.failed(ONE, TOKEN_ONE)
-        self.assertEqual(self.installs.wanted_images(), {"sha-" + ONE})
+        self.assertEqual(self.installs.wanted_images(), {sha(ONE)})
 
     def test_a_new_token_or_no_device_releases_the_image(self):
         for _ in range(MAX_ATTEMPTS):
             self.attempt()
         self.attempt(TWO)
         self.installs.set_devices(devices(one="a-new-token-for-device-1"))
-        self.assertEqual(self.installs.wanted_images(), {"sha-" + TWO})
+        self.assertEqual(self.installs.wanted_images(), {sha(TWO)})
         self.installs.set_devices({})
         self.assertEqual(self.installs.wanted_images(), set())
+
+INSTALLED_ONE = {"image": "pi-forge-nixos-ao-rpi4", "channel": "latest", "release": "v0.3.1", "commit": COMMIT,
+                 "image_sha256": sha(ONE), "disk": "sd", "finished": "2026-12-30T10:38:00Z"}
+
 
 class EntryTest(unittest.TestCase):
     def test_round_trip(self):
         entry = Entry(token_sha256="a" * 64, attempts=2, done=False)
         self.assertEqual(Entry.from_text(entry.to_text()), entry)
+        entry = Entry(token_sha256="a" * 64, attempts=1, done=True, install=Install.from_json(INSTALLED_ONE))
+        self.assertEqual(Entry.from_text(entry.to_text()), entry)
+        self.assertEqual(json.loads(entry.to_text())["install"], INSTALLED_ONE)
+
+    def test_invalid_installs(self):
+        base = {"token_sha256": "a" * 64, "attempts": 1, "done": True}
+        for install in ([], {}, {**INSTALLED_ONE, "more": 1}, {**INSTALLED_ONE, "image": 1},
+                        {**INSTALLED_ONE, "release": ""}, {**INSTALLED_ONE, "commit": "main"},
+                        {**INSTALLED_ONE, "image_sha256": "x"}, {**INSTALLED_ONE, "finished": "yesterday"}):
+            with self.subTest(install=install), self.assertRaises(ValueError):
+                Entry.from_text(json.dumps({**base, "install": install}))
 
     def test_invalid_entries(self):
         for text in ("", "[]", "{}", '{"token_sha256": "x", "attempts": 0, "done": false}',

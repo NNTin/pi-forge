@@ -63,10 +63,11 @@ class ChartTest(unittest.TestCase):
         self.assertEqual(
             sorted(self.objects),
             [
+                ("ConfigMap", "netinstall-devices-view"),
                 ("ConfigMap", "netinstall-installed"),
                 ("Deployment", "netinstall"),
-                ("Role", "netinstall-install-record"),
-                ("RoleBinding", "netinstall-install-record"),
+                ("Role", "netinstall-server"),
+                ("RoleBinding", "netinstall-server"),
                 ("ServiceAccount", "netinstall"),
             ],
         )
@@ -124,13 +125,22 @@ class ChartTest(unittest.TestCase):
         self.assertEqual(record["metadata"]["annotations"]["helm.sh/resource-policy"], "keep")
         self.assertEqual(self.env()["PI_FORGE_INSTALL_RECORD"], "netinstall-installed")
 
-    def test_the_server_may_change_its_install_record_only(self):
-        role = self.objects["Role", "netinstall-install-record"]
+    def test_the_device_view_has_no_data_and_is_not_kept(self):
+        # The server rewrites it from the settings: it holds no state.
+        view = self.objects["ConfigMap", "netinstall-devices-view"]
+        self.assertNotIn("data", view)
+        self.assertNotIn("binaryData", view)
+        self.assertNotIn("annotations", view["metadata"])
+        self.assertEqual(self.env()["PI_FORGE_DEVICES_VIEW"], "netinstall-devices-view")
+
+    def test_the_server_may_change_its_install_record_and_device_view_only(self):
+        role = self.objects["Role", "netinstall-server"]
         self.assertEqual(
             role["rules"],
-            [{"apiGroups": [""], "resources": ["configmaps"], "resourceNames": ["netinstall-installed"], "verbs": ["get", "update"]}],
+            [{"apiGroups": [""], "resources": ["configmaps"],
+              "resourceNames": ["netinstall-installed", "netinstall-devices-view"], "verbs": ["get", "update"]}],
         )
-        binding = self.objects["RoleBinding", "netinstall-install-record"]
+        binding = self.objects["RoleBinding", "netinstall-server"]
         self.assertEqual(binding["subjects"], [{"kind": "ServiceAccount", "name": "netinstall", "namespace": "pi-forge"}])
         self.assertEqual(self.pod["serviceAccountName"], "netinstall")
 

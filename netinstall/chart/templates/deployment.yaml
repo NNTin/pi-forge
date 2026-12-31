@@ -22,7 +22,8 @@ spec:
         {{- include "netinstall.selector" . | nindent 8 }}
     spec:
       serviceAccountName: {{ .Release.Name }}
-      # The server reads and updates its install record with this token.
+      # The server reads and updates its install record and device view
+      # with this token.
       automountServiceAccountToken: true
       # proxyDHCP and TFTP answer broadcasts on the LAN segment itself.
       hostNetwork: true
@@ -68,6 +69,8 @@ spec:
               value: /etc/pi-forge/devices
             - name: PI_FORGE_INSTALL_RECORD
               value: {{ include "netinstall.record" . | quote }}
+            - name: PI_FORGE_DEVICES_VIEW
+              value: {{ include "netinstall.devicesView" . | quote }}
           ports:
             - {name: dhcp, containerPort: 67, protocol: UDP}
             - {name: tftp, containerPort: 69, protocol: UDP}

@@ -10,8 +10,15 @@ its .img.xz asset, its SHA-256 from the release's SHA256SUMS, and the
 extract_sha256 and extract_size of the Imager manifest that describes it.
 The manifests are checked against SHA256SUMS too. A channel's release is
 kept for TTL seconds, so that installs don't spend the API's rate limit.
+
+The commit of a release, for the install record, is its target_commitish
+when that is a commit, as images.yml sets it for nightly, and otherwise the
+commit its tag points to. When GitHub can't tell, the commit is unknown
+(empty): it never stops an install. A lookup that failed is not kept with
+the release: a request of the channel tries it again, at most every
+COMMIT_RETRY seconds, and without holding up the other requests.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import re
@@ -28,6 +35,7 @@ IMAGE_SUFFIX = ".img.xz"
 MAX_SMALL_ASSET = 1 << 20
 _SUMS_LINE = re.compile(r"([0-9a-f]{64}) [ *]([^/\s]+)")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+_COMMIT = re.compile(r"[0-9a-f]{40}")
 PER_PAGE = 100
 MAX_PAGES = 10
 
@@ -45,6 +53,8 @@ class ReleaseImage:
     """One image of a release, as the server downloads and hands it out."""
 
     tag: str
+    # The commit of the release, or empty when unknown.
+    commit: str
     name: str
     url: str
     size: int
@@ -59,6 +69,7 @@ class ReleaseImage:
 @dataclass(frozen=True)
 class Release:
     tag: str
+    commit: str
     images: dict
     # Why an image of the release cannot be installed, by asset name.
     problems: dict
@@ -76,14 +87,14 @@ class GitHub:
         })
         return urllib.request.urlopen(request, timeout=self.timeout)
 
-    def api_json(self, path):
-        """The JSON of an API path; None for 404."""
+    def api_json(self, path, missing=(404,)):
+        """The JSON of an API path; None for an HTTP status of missing."""
         url = f"{self.api}/repos/{self.repository}{path}"
         try:
             with self._open(url, "application/vnd.github+json") as response:
                 return json.loads(response.read())
         except urllib.error.HTTPError as error:
-            if error.code == 404:
+            if error.code in missing:
                 return None
             raise ReleaseError(f"GitHub answered {path} with HTTP {error.code}", transient=True) from None
         except (urllib.error.URLError, OSError) as error:
@@ -136,6 +147,17 @@ def parse_sums(text):
     return sums
 
 
+COMMIT_RETRY = 60
+
+
+@dataclass(frozen=True)
+class _Cached:
+    expires: float
+    release: Release
+    # When to look up the commit again, after a lookup failed; else None.
+    retry_at: float = None
+
+
 class Releases:
     """Resolves channels to releases, and keeps each for ttl seconds."""
 
@@ -159,11 +181,26 @@ class Releases:
         with self.lock:
             now = self.clock()
             cached = self.cached.get(channel)
-            if cached and cached[0] > now:
-                return cached[1]
-            release = self._resolve(channel)
-            self.cached[channel] = (now + self.ttl, release)
+            if not cached or cached.expires <= now:
+                release, commit_failed = self._resolve(channel)
+                self.cached[channel] = _Cached(now + self.ttl, release, now + COMMIT_RETRY if commit_failed else None)
+                return release
+            if cached.retry_at is None or now < cached.retry_at:
+                return cached.release
+            # This request tries the commit again; the others meanwhile get
+            # the release without it, rather than wait for GitHub.
+            self.cached[channel] = replace(cached, retry_at=now + COMMIT_RETRY)
+            release = cached.release
+        commit = self._tag_commit(release.tag)
+        if commit is None:
             return release
+        found = replace(release, commit=commit, images={
+            name: replace(image, commit=commit) for name, image in release.images.items()})
+        with self.lock:
+            current = self.cached.get(channel)
+            if current is not None and current.release is release:
+                self.cached[channel] = replace(current, release=found, retry_at=None)
+        return found
 
     def _resolve(self, channel):
         if channel == "latest":
@@ -186,6 +223,7 @@ class Releases:
         return select_latest(releases)
 
     def _read(self, data):
+        """The Release, and whether looking up its commit failed."""
         tag = data.get("tag_name", "")
         assets = {asset["name"]: asset for asset in data.get("assets", []) if "name" in asset}
         if SUMS not in assets:
@@ -195,28 +233,48 @@ class Releases:
         for manifest in MANIFESTS:
             if manifest not in assets:
                 continue
-            data = self.github.fetch(assets[manifest]["browser_download_url"])
-            if sums.get(manifest) != hashlib.sha256(data).hexdigest():
+            manifest_data = self.github.fetch(assets[manifest]["browser_download_url"])
+            if sums.get(manifest) != hashlib.sha256(manifest_data).hexdigest():
                 raise ReleaseError(f"{manifest} of release {tag} does not match its {SUMS}")
             try:
-                os_list = json.loads(data)["os_list"]
+                os_list = json.loads(manifest_data)["os_list"]
                 for entry in os_list:
                     entries[_name(entry["url"])] = entry
             except (ValueError, KeyError, TypeError):
                 raise ReleaseError(f"{manifest} of release {tag} is not an Imager manifest") from None
 
+        commit = self._commit(data)
+        commit_failed = commit is None
+        commit = commit or ""
         images, problems = {}, {}
         for name, asset in assets.items():
             if not name.endswith(IMAGE_SUFFIX):
                 continue
             try:
-                images[name] = self._image(tag, name, asset, sums, entries.get(name))
+                images[name] = self._image(tag, commit, name, asset, sums, entries.get(name))
             except ReleaseError as error:
                 problems[name] = str(error)
-        return Release(tag=tag, images=images, problems=problems)
+        return Release(tag=tag, commit=commit, images=images, problems=problems), commit_failed
+
+    def _commit(self, data):
+        """The release's commit; empty when GitHub doesn't tell, None when asking it failed."""
+        target = str(data.get("target_commitish") or "")
+        if _COMMIT.fullmatch(target):
+            return target
+        return self._tag_commit(data.get("tag_name", ""))
+
+    def _tag_commit(self, tag):
+        """The commit of the tag; empty when GitHub doesn't tell, None when asking it failed."""
+        try:
+            # 422: GitHub knows no commit of the tag.
+            commit = self.github.api_json(f"/commits/{quote(tag, safe='')}", missing=(404, 422)) or {}
+        except ReleaseError:
+            return None
+        sha = commit.get("sha") if isinstance(commit, dict) else None
+        return sha if isinstance(sha, str) and _COMMIT.fullmatch(sha) else ""
 
     @staticmethod
-    def _image(tag, name, asset, sums, entry):
+    def _image(tag, commit, name, asset, sums, entry):
         if name not in sums:
             raise ReleaseError(f"{SUMS} of release {tag} does not list {name}")
         if entry is None:
@@ -235,6 +293,6 @@ class Releases:
         if entry.get("image_download_size", size) != size:
             raise ReleaseError(f"the manifest and GitHub disagree on the size of {name} of release {tag}")
         return ReleaseImage(
-            tag=tag, name=name, url=asset["browser_download_url"], size=size, sha256=sums[name],
+            tag=tag, commit=commit, name=name, url=asset["browser_download_url"], size=size, sha256=sums[name],
             extract_sha256=extract_sha256, extract_size=extract_size, init_format=entry.get("init_format", ""),
         )

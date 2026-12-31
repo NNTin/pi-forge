@@ -144,7 +144,11 @@ class HttpServiceTest(unittest.TestCase):
         self.assertEqual(self.call("/install/done", {"mac": ONE, "serial": "10000000ad0e968c", "token": TOKEN_ONE})[0], 204)
         self.assertTrue(self.requests()[-1]["recorded"])
         record = json.loads(self.fakes.configmaps[RECORD]["data"]["dc-a6-32-00-00-01"])
-        self.assertEqual(record, {"token_sha256": token_sha256(TOKEN_ONE), "attempts": 1, "done": True})
+        self.assertEqual(record, {"token_sha256": token_sha256(TOKEN_ONE), "attempts": 1, "done": True, "install": {
+            "image": "pi-forge-nixos-ao-rpi4", "channel": "latest", "release": "v0.3.1",
+            "commit": fake_services.commit_of("v0.3.1"), "image_sha256": hashlib.sha256(IMAGES[NIXOS]).hexdigest(),
+            "disk": "sd", "finished": record["install"]["finished"]}})
+        self.assertRegex(record["install"]["finished"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
         self.assertEqual(self.hosts.path.read_text(), f"{TWO},set:pi-forge-install\n")
 
         status, text = self.install()

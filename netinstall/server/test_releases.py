@@ -1,9 +1,10 @@
 """releases: channel resolution against a fake GitHub."""
 import hashlib
+import threading
 import unittest
 
 import fake_services
-from releases import GitHub, ReleaseError, Releases, parse_sums, select_latest
+from releases import COMMIT_RETRY, GitHub, ReleaseError, Releases, parse_sums, select_latest
 
 NIXOS = "pi-forge-nixos-ao-rpi4.img.xz"
 RASPIOS = "pi-forge-ao.img.xz"
@@ -60,10 +61,85 @@ class ReleasesTest(unittest.TestCase):
     def test_a_channel_is_kept_for_the_ttl(self):
         self.image("latest")
         self.image("latest", RASPIOS, "cloudinit-rpi")
-        self.assertEqual(self.fakes.api_requests, ["/releases"])
+        self.assertEqual(self.fakes.api_requests, ["/releases", "/commits/v0.3.1"])
         self.now += 301
         self.image("latest")
-        self.assertEqual(len(self.fakes.api_requests), 2)
+        self.assertEqual(len(self.fakes.api_requests), 4)
+
+    def test_the_commit_of_a_release(self):
+        # A tag's commit is the one it points to; GitHub's target_commitish
+        # of a tag is only the branch.
+        self.assertEqual(self.image("v0.3.1").commit, fake_services.commit_of("v0.3.1"))
+        self.assertIn("/commits/v0.3.1", self.fakes.api_requests)
+        # images.yml targets nightly at its commit: no second request.
+        self.fakes.api_requests.clear()
+        self.assertEqual(self.image("nightly").commit, fake_services.commit_of("nightly"))
+        self.assertEqual(self.fakes.api_requests, ["/releases/tags/nightly"])
+
+    def test_an_unknown_commit_stops_no_install(self):
+        self.fakes.releases[0].commit = ""
+        image = self.image("v0.3.0")
+        self.assertEqual((image.tag, image.commit), ("v0.3.0", ""))
+        # GitHub told: no commit. That is kept for the TTL like the release.
+        self.image("v0.3.0")
+        self.assertEqual(self.fakes.api_requests.count("/commits/v0.3.0"), 1)
+
+    def test_a_failed_commit_lookup_is_tried_again(self):
+        self.fakes.commit_failures = 2
+        release = self.releases.release("v0.3.1")
+        self.assertEqual((release.tag, release.commit), ("v0.3.1", ""))
+        # Not again within COMMIT_RETRY seconds.
+        self.now += COMMIT_RETRY - 1
+        self.assertEqual(self.image("v0.3.1").commit, "")
+        self.assertEqual(self.fakes.api_requests.count("/commits/v0.3.1"), 1)
+        # Then once per COMMIT_RETRY: fails again, then is found, within the
+        # release's TTL; the release itself is not read again.
+        self.now += 1
+        self.assertEqual(self.image("v0.3.1").commit, "")
+        self.assertEqual(self.image("v0.3.1").commit, "")
+        self.now += COMMIT_RETRY
+        commit = fake_services.commit_of("v0.3.1")
+        self.assertEqual(self.image("v0.3.1").commit, commit)
+        # Kept from then on.
+        self.now += COMMIT_RETRY
+        self.assertEqual(self.releases.release("v0.3.1").commit, commit)
+        self.assertEqual(self.image("v0.3.1", RASPIOS, "cloudinit-rpi").commit, commit)
+        self.assertEqual(self.fakes.api_requests, ["/releases/tags/v0.3.1"] + ["/commits/v0.3.1"] * 3)
+
+    def test_a_hanging_commit_lookup_holds_up_no_other_request(self):
+        self.fakes.commit_failures = 1
+        self.releases.release("v0.3.1")
+        self.now += COMMIT_RETRY
+        github = self.releases.github
+        asked, answer = threading.Event(), threading.Event()
+        api_json = github.api_json
+
+        def hanging(path, **options):
+            if path.startswith("/commits/"):
+                asked.set()
+                answer.wait(10)
+            return api_json(path, **options)
+
+        github.api_json = hanging
+        retry = threading.Thread(target=self.releases.release, args=("v0.3.1",))
+        retry.start()
+        self.addCleanup(retry.join)
+        self.addCleanup(answer.set)
+        self.assertTrue(asked.wait(10))
+        # While GitHub hangs: the same channel without the commit, and
+        # another channel, at once.
+        done = threading.Event()
+
+        def others():
+            self.assertEqual(self.releases.release("v0.3.1").commit, "")
+            self.assertEqual(self.releases.release("nightly").commit, fake_services.commit_of("nightly"))
+            done.set()
+
+        threading.Thread(target=others, daemon=True).start()
+        self.assertTrue(done.wait(5), "a request waited for the commit lookup")
+        answer.set()
+        retry.join(10)
+        self.assertEqual(self.releases.release("v0.3.1").commit, fake_services.commit_of("v0.3.1"))
 
     def test_a_new_nightly_is_seen_after_the_ttl(self):
         first = self.image("nightly")
