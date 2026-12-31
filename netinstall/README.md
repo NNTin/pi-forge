@@ -487,9 +487,10 @@ rollouts read last stay in use.
   settings' values. Every other field, the hostname, user, keys, Wi-Fi and `disk` included, comes from the device
   settings only. A rollout for any other MAC is ignored and logged. The merged settings must pass the
   [device settings' checks](#the-device-settings): exactly these three fields, a Pi 4 image, a channel, and a token
-  that no other device's settings or rollout has. A rollout that fails them is `invalid`, with its errors in the
-  record, and the device gets no answer until the rollout is fixed or removed: neither its rollout's nor its older
-  settings.
+  that no other device's settings or rollout has, nor the device's own settings: their install would count as the
+  rollout's. A rollout that fails them is `invalid`, with its errors in the record, and the device gets no answer until
+  the rollout is fixed or removed: neither its rollout's nor its older settings. The errors say what is wrong without
+  the value, and name no unknown field, so a token put into the wrong field never reaches the record or the log.
 - **Superseded.** When the server first applies a rollout, it records the SHA-256 of the device settings'
   `install_token`. Once the settings have another token, they win: the rollout is ignored and marked `superseded`, and
   stays so until the page replaces or removes it.
@@ -501,7 +502,8 @@ rollouts read last stay in use.
 - **State**, in the record under `<mac>.rollout`, next to the device's entry:
   `{"token_sha256": "…", "secret_token_sha256": "…", "state": "armed", "errors": []}`. `state` is `armed` (the server
   answers the device's network boot), `installing` (`GET /install` handed out its install), `done`, `failed` (every
-  attempt failed), `superseded` or `invalid`. A failure report with attempts left arms it again. `token_sha256` is the
+  attempt failed, or the last one never reported: within 2 hours, or before the server restarted), `superseded` or
+  `invalid`. A failure report with attempts left arms it again; a late "done" makes a failed rollout done. `token_sha256` is the
   SHA-256 of the rollout's token; the record never holds a token. Older servers skip these keys.
 
 ### The HTTP service

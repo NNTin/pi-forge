@@ -6,7 +6,7 @@ import unittest
 
 from test_install_state import InstallsFixture, ONE, RECORD, TOKEN_ONE, TOKEN_TWO, TWO, devices  # sets the path
 
-from install_state import MAX_ATTEMPTS, Refused, token_sha256  # noqa: E402
+from install_state import LAST_ATTEMPT_TIMEOUT, MAX_ATTEMPTS, Refused, token_sha256  # noqa: E402
 from kube_api import KubernetesError  # noqa: E402
 import rollouts  # noqa: E402
 from rollouts import RolloutState, RolloutsSecret, parse  # noqa: E402
@@ -126,8 +126,7 @@ class RolloutsTest(InstallsFixture):
         self.roll(**{ONE: rollout(hostname="other", disk="usb")})
         self.assertEqual(self.recorded()["state"], "invalid")
         self.assertEqual(self.recorded()["errors"], [
-            f"rollout {ONE}: hostname: unknown field; the fields are image, channel, install_token",
-            f"rollout {ONE}: disk: unknown field; the fields are image, channel, install_token"])
+            f"rollout {ONE}: 2 unknown fields; the fields are image, channel, install_token"])
 
     def test_a_rollout_for_an_unknown_mac_is_ignored_and_logged(self):
         self.roll(**{UNKNOWN: rollout()})
@@ -145,8 +144,11 @@ class RolloutsTest(InstallsFixture):
 
     def test_the_merged_result_is_validated(self):
         cases = {
-            "a Pi 3 image": (rollout(image="pi-forge-nixos-ao-rpi3"), "image: pi-forge-nixos-ao-rpi3 is a Raspberry Pi 3"),
-            "no channel": (rollout(channel="stable"), "channel: 'stable' is no channel"),
+            "a Pi 3 image": (rollout(image="pi-forge-nixos-ao-rpi3"), "image: is not a Raspberry Pi 4 image"),
+            "no channel": (rollout(channel="stable"), "channel: is no channel"),
+            "a token as the image": (rollout(image=ROLLOUT_TOKEN_2), "image: is not a Raspberry Pi 4 image"),
+            "the device's own token": (rollout(token=TOKEN_ONE), "install_token: the same value as the device "
+                                                                 "settings' own; use a new one"),
             "a short token": (rollout(token="short"), "install_token: must be 22 to 128"),
             "a missing field": ({"image": "pi-forge-emeet", "install_token": ROLLOUT_TOKEN}, "channel: missing"),
             "another device's token": (rollout(token=TOKEN_TWO), "install_token: the same value is set for another device"),
@@ -164,8 +166,10 @@ class RolloutsTest(InstallsFixture):
                 with self.assertRaises(Refused) as refused:
                     self.installs.begin(ONE)
                 self.assertIn("the rollout of", refused.exception.text)
-        self.assertNotIn("short", json.dumps(self.kube.configmaps))
-        self.assertNotIn(TOKEN_TWO, json.dumps(self.kube.configmaps))
+        # The errors in the record and the log say what is wrong, without the value.
+        for value in ("short", TOKEN_TWO, "stable", "rpi3", ROLLOUT_TOKEN_2, TOKEN_ONE):
+            self.assertNotIn(value, json.dumps(self.kube.configmaps))
+            self.assertNotIn(value, json.dumps(self.logs))
         # Fixed: armed.
         self.roll(**{ONE: rollout(token=TOKEN_TWO + "x")})
         self.assertEqual(self.recorded()["state"], "armed")
@@ -203,6 +207,45 @@ class RolloutsTest(InstallsFixture):
         # The device settings' token does not count for the rollout's install.
         with self.assertRaises(Refused):
             self.installs.failed(ONE, TOKEN_ONE)
+
+    def test_a_rollout_with_the_devices_own_token_installs_nothing(self):
+        # Device 1's entry is done with its settings' token: taking it as the
+        # rollout's install would mark the rollout done, uninstalled.
+        self.roll(**{ONE: rollout(token=TOKEN_ONE)})
+        self.assertEqual(self.recorded()["state"], "invalid")
+        self.assertNotEqual(self.installs.rollout_state(ONE), "done")
+        self.installs.sync()
+        self.assertEqual(self.recorded()["state"], "invalid")
+        self.assertEqual(self.answered(), [TWO])
+        self.assertNoTokenAnywhere()
+
+    def test_a_last_attempt_that_never_reports_fails_its_rollout(self):
+        now = [self.installs.clock()]
+        self.installs.clock = lambda: now[0]
+        self.roll(**{ONE: rollout()})
+        for _ in range(MAX_ATTEMPTS):
+            self.attempt()
+        # The device gets no more answers; its last attempt may still report.
+        self.assertEqual(self.answered(), [TWO])
+        self.installs.sync()
+        self.assertEqual(self.recorded()["state"], "installing")
+        now[0] += LAST_ATTEMPT_TIMEOUT - 1
+        self.installs.sync()
+        self.assertEqual(self.recorded()["state"], "installing")
+        now[0] += 1
+        self.installs.sync()
+        self.assertEqual(self.recorded()["state"], "failed")
+        # A late "done" still counts.
+        self.assertTrue(self.installs.done(ONE, ROLLOUT_TOKEN))
+        self.assertEqual(self.recorded()["state"], "done")
+
+    def test_a_restart_forgets_the_running_last_attempt(self):
+        self.roll(**{ONE: rollout()})
+        for _ in range(MAX_ATTEMPTS):
+            self.attempt()
+        self.assertEqual(self.recorded()["state"], "installing")
+        self.pod()
+        self.assertEqual(self.recorded()["state"], "failed")
 
     def test_an_armed_rollout_whose_attempts_ran_out(self):
         # Such as attempts that never reported, then a restart.

@@ -585,18 +585,27 @@ def _duplicates(devices, name, value, show):
 # What a rollout of the control page sets over a device's settings
 # (pi-forge#87); every other field comes from the device settings only.
 ROLLOUT_FIELDS = ("image", "channel", "install_token")
+# What is wrong with a rollout's text field, without its value: the errors go
+# into the install record and the log, and a token put into the wrong field
+# must not.
+ROLLOUT_PROBLEMS = {
+    "image": f"is not a Raspberry Pi 4 image; use one of {', '.join(IMAGES)}",
+    "channel": "is no channel; use a v* release tag, latest or nightly",
+}
 
 
 def merge_rollout(device, values):
     """The Device with a rollout's image, channel and install_token; SchemaError
-    when the rollout is not valid. Errors never hold the token."""
+    when the rollout is not valid. Errors never hold a value of the rollout,
+    nor the name of a field it should not have."""
     if not isinstance(values, dict):
         raise SchemaError([f"rollout {device.key}: must be a mapping of {', '.join(ROLLOUT_FIELDS)}, "
                            f"read {_kind(values)}"])
     errors, checked = [], {}
-    for name in values:
-        if name not in ROLLOUT_FIELDS:
-            errors.append(f"rollout {device.key}: {name}: unknown field; the fields are {', '.join(ROLLOUT_FIELDS)}")
+    unknown = sum(1 for name in values if name not in ROLLOUT_FIELDS)
+    if unknown:
+        errors.append(f"rollout {device.key}: {unknown} unknown field{'s' if unknown > 1 else ''}; "
+                      f"the fields are {', '.join(ROLLOUT_FIELDS)}")
     for name in ROLLOUT_FIELDS:
         if name not in values:
             errors.append(f"rollout {device.key}: {name}: missing")
@@ -604,7 +613,8 @@ def merge_rollout(device, values):
         try:
             checked[name] = CHECKS[name](values[name])
         except Invalid as error:
-            errors.append(f"rollout {device.key}: {name}: {error}")
+            problem = ROLLOUT_PROBLEMS.get(name) if isinstance(values[name], str) else None
+            errors.append(f"rollout {device.key}: {name}: {problem or error}")
     if errors:
         raise SchemaError(errors)
     return replace(device, image=checked["image"], channel=checked["channel"], install_token=checked["install_token"])

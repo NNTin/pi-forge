@@ -60,6 +60,9 @@ import rollouts
 from rollouts import RolloutState
 
 MAX_ATTEMPTS = 3
+# A last attempt that has not reported after this many seconds is over: its
+# rollout failed. The server forgets running attempts when it restarts.
+LAST_ATTEMPT_TIMEOUT = 2 * 3600
 _MAC = re.compile(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}")
 _KEY = re.compile(r"[0-9a-f]{2}(-[0-9a-f]{2}){5}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -267,7 +270,7 @@ class Installs:
         self.rollouts = None
         self.devices = {}
         self.blocked = {}
-        # (token SHA-256, image SHA-256) of each device's last attempt.
+        # (token SHA-256, image SHA-256, start by clock) of each device's last attempt.
         self.handed = {}
         self.ignored = set()
         self.lock = threading.RLock()
@@ -307,11 +310,17 @@ class Installs:
                     self._sync_rollout(mac, rollout)
                 self._derive()
                 for mac, recorded in sorted(self.record.rollouts.items()):
-                    if recorded.state == rollouts.ARMED and self._applies(mac):
-                        state = self.state(mac)[0]
-                        if state in (INSTALLED, FAILED):
-                            self._set_rollout(mac, replace(recorded, state=rollouts.DONE if state == INSTALLED
-                                                           else rollouts.FAILED))
+                    if not self._applies(mac):
+                        continue
+                    state = self.state(mac)[0]
+                    if recorded.state == rollouts.ARMED and state in (INSTALLED, FAILED):
+                        self._set_rollout(mac, replace(recorded, state=rollouts.DONE if state == INSTALLED
+                                                       else rollouts.FAILED))
+                    elif recorded.state == rollouts.INSTALLING and state == FAILED and not self._running(mac):
+                        # The last attempt never reported: the device gets no
+                        # more answers, so the rollout failed. A late "done"
+                        # still makes it done.
+                        self._set_rollout(mac, replace(recorded, state=rollouts.FAILED))
             self._derive()
             self.refresh()
 
@@ -356,7 +365,15 @@ class Installs:
                 others.add(other.values.get("install_token"))
         if merged.install_token in others:
             return [f"rollout {mac}: install_token: the same value is set for another device"]
+        if merged.install_token == device.install_token:
+            # The device's entry would count as the rollout's install.
+            return [f"rollout {mac}: install_token: the same value as the device settings' own; use a new one"]
         return []
+
+    def _running(self, mac):
+        """Whether the device's last attempt may still report."""
+        handed = self.handed.get(mac)
+        return handed is not None and self.clock() - handed[2] < LAST_ATTEMPT_TIMEOUT
 
     def _applies(self, mac):
         """Whether the device's rollout is in the record and not superseded:
@@ -461,7 +478,7 @@ class Installs:
         reports the failure, or its token changes.
         """
         with self.lock:
-            return {image for mac, (_, image) in self.handed.items() if self.state(mac)[0] in (PENDING, FAILED)}
+            return {image for mac, (_, image, _) in self.handed.items() if self.state(mac)[0] in (PENDING, FAILED)}
 
     def begin(self, mac):
         """The device's settings, when it may start an install attempt."""
@@ -499,7 +516,7 @@ class Installs:
                 return replace(entry, attempts=entry.attempts + 1, install=install)
 
             entry = self._update(mac, attempt, self._rollout_progress(mac, rollouts.INSTALLING))
-            self.handed[mac] = (digest, image.sha256)
+            self.handed[mac] = (digest, image.sha256, self.clock())
             self.refresh()
             return entry.attempts
 
