@@ -79,6 +79,23 @@ class ReleasesTest(unittest.TestCase):
         self.fakes.releases[0].commit = ""
         image = self.image("v0.3.0")
         self.assertEqual((image.tag, image.commit), ("v0.3.0", ""))
+        # GitHub told: no commit. That is kept for the TTL like the release.
+        self.image("v0.3.0")
+        self.assertEqual(self.fakes.api_requests.count("/commits/v0.3.0"), 1)
+
+    def test_a_failed_commit_lookup_is_tried_again(self):
+        self.fakes.commit_failures = 2
+        release = self.releases.release("v0.3.1")
+        self.assertEqual((release.tag, release.commit), ("v0.3.1", ""))
+        self.assertEqual(self.image("v0.3.1").commit, "")
+        # The third request finds it, within the release's TTL; the release
+        # itself is not read again, and the commit is kept from then on.
+        image = self.image("v0.3.1")
+        commit = fake_services.commit_of("v0.3.1")
+        self.assertEqual(image.commit, commit)
+        self.assertEqual(self.releases.release("v0.3.1").commit, commit)
+        self.assertEqual(self.image("v0.3.1", RASPIOS, "cloudinit-rpi").commit, commit)
+        self.assertEqual(self.fakes.api_requests, ["/releases/tags/v0.3.1"] + ["/commits/v0.3.1"] * 3)
 
     def test_a_new_nightly_is_seen_after_the_ttl(self):
         first = self.image("nightly")

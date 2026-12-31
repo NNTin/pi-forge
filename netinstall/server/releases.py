@@ -14,9 +14,10 @@ kept for TTL seconds, so that installs don't spend the API's rate limit.
 The commit of a release, for the install record, is its target_commitish
 when that is a commit, as images.yml sets it for nightly, and otherwise the
 commit its tag points to. When GitHub can't tell, the commit is unknown
-(empty): it never stops an install.
+(empty): it never stops an install. A lookup that failed is not kept with
+the release: the next request of the channel tries it again.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import re
@@ -85,14 +86,14 @@ class GitHub:
         })
         return urllib.request.urlopen(request, timeout=self.timeout)
 
-    def api_json(self, path):
-        """The JSON of an API path; None for 404."""
+    def api_json(self, path, missing=(404,)):
+        """The JSON of an API path; None for an HTTP status of missing."""
         url = f"{self.api}/repos/{self.repository}{path}"
         try:
             with self._open(url, "application/vnd.github+json") as response:
                 return json.loads(response.read())
         except urllib.error.HTTPError as error:
-            if error.code == 404:
+            if error.code in missing:
                 return None
             raise ReleaseError(f"GitHub answered {path} with HTTP {error.code}", transient=True) from None
         except (urllib.error.URLError, OSError) as error:
@@ -169,9 +170,16 @@ class Releases:
             now = self.clock()
             cached = self.cached.get(channel)
             if cached and cached[0] > now:
-                return cached[1]
-            release = self._resolve(channel)
-            self.cached[channel] = (now + self.ttl, release)
+                expires, release, commit_failed = cached
+                if commit_failed:
+                    commit = self._tag_commit(release.tag)
+                    if commit is not None:
+                        release = replace(release, commit=commit, images={
+                            name: replace(image, commit=commit) for name, image in release.images.items()})
+                        self.cached[channel] = (expires, release, False)
+                return release
+            release, commit_failed = self._resolve(channel)
+            self.cached[channel] = (now + self.ttl, release, commit_failed)
             return release
 
     def _resolve(self, channel):
@@ -195,6 +203,7 @@ class Releases:
         return select_latest(releases)
 
     def _read(self, data):
+        """The Release, and whether looking up its commit failed."""
         tag = data.get("tag_name", "")
         assets = {asset["name"]: asset for asset in data.get("assets", []) if "name" in asset}
         if SUMS not in assets:
@@ -215,6 +224,8 @@ class Releases:
                 raise ReleaseError(f"{manifest} of release {tag} is not an Imager manifest") from None
 
         commit = self._commit(data)
+        commit_failed = commit is None
+        commit = commit or ""
         images, problems = {}, {}
         for name, asset in assets.items():
             if not name.endswith(IMAGE_SUFFIX):
@@ -223,17 +234,22 @@ class Releases:
                 images[name] = self._image(tag, commit, name, asset, sums, entries.get(name))
             except ReleaseError as error:
                 problems[name] = str(error)
-        return Release(tag=tag, commit=commit, images=images, problems=problems)
+        return Release(tag=tag, commit=commit, images=images, problems=problems), commit_failed
 
     def _commit(self, data):
-        """The release's commit, or empty when GitHub doesn't tell."""
+        """The release's commit; empty when GitHub doesn't tell, None when asking it failed."""
         target = str(data.get("target_commitish") or "")
         if _COMMIT.fullmatch(target):
             return target
+        return self._tag_commit(data.get("tag_name", ""))
+
+    def _tag_commit(self, tag):
+        """The commit of the tag; empty when GitHub doesn't tell, None when asking it failed."""
         try:
-            commit = self.github.api_json(f"/commits/{quote(data.get('tag_name', ''), safe='')}") or {}
+            # 422: GitHub knows no commit of the tag.
+            commit = self.github.api_json(f"/commits/{quote(tag, safe='')}", missing=(404, 422)) or {}
         except ReleaseError:
-            return ""
+            return None
         sha = commit.get("sha") if isinstance(commit, dict) else None
         return sha if isinstance(sha, str) and _COMMIT.fullmatch(sha) else ""
 

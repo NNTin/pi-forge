@@ -106,6 +106,8 @@ class Fakes:
     # The next this many Kubernetes requests fail with 500, PUTs with 409.
     kube_failures: int = 0
     conflicts: int = 0
+    # The next this many requests of /commits/TAG fail with 503.
+    commit_failures: int = 0
     lock: object = field(default_factory=threading.Lock)
 
     def add_configmap(self, name):
@@ -181,6 +183,12 @@ class Handler(BaseHTTPRequestHandler):
                     return
             self.json(HTTPStatus.NOT_FOUND, {"message": "Not Found"})
         elif match := re.fullmatch(r"/commits/([^/]+)", path):
+            with fakes.lock:
+                failing = fakes.commit_failures > 0
+                fakes.commit_failures -= failing
+            if failing:
+                self.json(HTTPStatus.SERVICE_UNAVAILABLE, {"message": "Service Unavailable"})
+                return
             release = next((release for release in fakes.releases if release.tag == unquote(match.group(1))), None)
             if release is None or not release.commit:
                 self.json(HTTPStatus.UNPROCESSABLE_ENTITY, {"message": "No commit found for SHA"})

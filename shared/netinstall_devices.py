@@ -70,6 +70,8 @@ SECRET_KEY = "devices.yaml"
 NAMESPACE = "pi-forge"
 SECRET_NAME = "pi-forge-devices"
 FIELD_MANAGER = "pi-forge-devices"
+# What a client-side kubectl apply leaves on the object: a copy of it.
+LAST_APPLIED = "kubectl.kubernetes.io/last-applied-configuration"
 # The real file, outside Git.
 DEFAULT_FILE = Path("~/.config/pi-forge/devices.yaml")
 
@@ -645,9 +647,10 @@ def read_private(path):
     """The bytes of a regular file of mode 0600; SchemaError otherwise.
 
     The mode is that of the file opened, so it cannot change between the
-    check and the read."""
+    check and the read. O_NONBLOCK keeps a FIFO from blocking the open
+    until it is refused; a regular file reads the same with it."""
     try:
-        descriptor = os.open(path, os.O_RDONLY)
+        descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
     except OSError as error:
         raise SchemaError([f"cannot read it: {error.__class__.__name__}"]) from None
     try:
@@ -678,7 +681,9 @@ def apply(path, kubectl="kubectl", kubeconfig=None, context=None):
 
     The Secret goes to kubectl on its standard input, never as an argument,
     and with server-side apply, which keeps no copy of it in an annotation.
-    kubectl's own output is not shown: an error of it may quote the object.
+    A client-side kubectl apply of before left one, LAST_APPLIED, which
+    server-side apply keeps: apply removes it. kubectl's own output is not
+    shown: an error of it may quote the object.
     """
     try:
         data = read_private(path)
@@ -696,21 +701,29 @@ def apply(path, kubectl="kubectl", kubeconfig=None, context=None):
         command.append(f"--kubeconfig={kubeconfig}")
     if context:
         command.append(f"--context={context}")
-    # --force-conflicts takes the fields over from whoever applied the
-    # Secret before, such as lair's provision-secrets.py.
-    command += ["apply", "--server-side", "--force-conflicts", f"--field-manager={FIELD_MANAGER}",
-                "--output=name", "--filename=-"]
     target = f"Secret {NAMESPACE}/{SECRET_NAME}"
-    try:
-        result = subprocess.run(command, input=json.dumps(secret(data)), text=True, capture_output=True)
-    except OSError as error:
-        print(f"{path}: cannot run {kubectl}: {error.__class__.__name__}", file=sys.stderr)
-        return 1
-    if result.returncode:
-        print(f"{path}: kubectl failed to apply the {target} (exit status {result.returncode}); its output is not "
-              "shown, as it may quote the file's values. Check that kubectl reaches the cluster and may patch "
-              f"Secrets in the namespace {NAMESPACE}.", file=sys.stderr)
-        return 1
+    steps = [
+        # --force-conflicts takes the fields over from whoever applied the
+        # Secret before, such as lair's provision-secrets.py.
+        ("apply", ["apply", "--server-side", "--force-conflicts", f"--field-manager={FIELD_MANAGER}",
+                   "--output=name", "--filename=-"], json.dumps(secret(data))),
+        # null removes the annotation if it is there, and changes nothing if not.
+        (f"remove the annotation {LAST_APPLIED} of", [
+            f"--namespace={NAMESPACE}", "patch", "secret", SECRET_NAME, "--type=merge", "--output=name",
+            f"--field-manager={FIELD_MANAGER}",
+            "--patch=" + json.dumps({"metadata": {"annotations": {LAST_APPLIED: None}}})], ""),
+    ]
+    for what, arguments, stdin in steps:
+        try:
+            result = subprocess.run(command + arguments, input=stdin, text=True, capture_output=True)
+        except OSError as error:
+            print(f"{path}: cannot run {kubectl}: {error.__class__.__name__}", file=sys.stderr)
+            return 1
+        if result.returncode:
+            print(f"{path}: kubectl failed to {what} the {target} (exit status {result.returncode}); its output is "
+                  "not shown, as it may quote the file's values. Check that kubectl reaches the cluster and may "
+                  f"patch Secrets in the namespace {NAMESPACE}.", file=sys.stderr)
+            return 1
     print(f"{path}: applied as the {target}, key {SECRET_KEY}")
     return 0
 

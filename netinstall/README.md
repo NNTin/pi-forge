@@ -244,8 +244,11 @@ python3 shared/netinstall_devices.py apply ~/.config/pi-forge/devices.yaml
 ```
 
 `check` lists the devices, or names the device and the field of each problem. `apply` checks the file the same way,
-refuses it unless its mode is exactly 0600, and creates or updates the Secret `pi-forge-devices`, key `devices.yaml`, in
-the namespace `pi-forge` with `kubectl apply --server-side`, which keeps no copy of the data in an annotation. Without
+refuses it unless it is a regular file of mode exactly 0600, and creates or updates the Secret `pi-forge-devices`, key
+`devices.yaml`, in the namespace `pi-forge` with `kubectl apply --server-side`, which keeps no copy of the data in an
+annotation. A client-side `kubectl apply` of before, such as lair's, left such a copy in
+`kubectl.kubernetes.io/last-applied-configuration`, which server-side apply keeps: `apply` then removes that annotation
+with `kubectl patch`, and leaves the Secret's other annotations alone. Without
 `FILE` it applies `~/.config/pi-forge/devices.yaml`; `--kubeconfig` and `--context` go to `kubectl`. The Secret reaches
 `kubectl` on its standard input, never on its command line. Neither command ever prints a password hash, a Wi-Fi network
 or passphrase, an install token or a key, and `apply` doesn't show `kubectl`'s output, which may quote the object.
@@ -430,7 +433,7 @@ the token its install record holds as done. Changing the token installs the devi
 
   `channel` is the one the settings asked for and `release` the tag it resolved to, `nightly` for the nightly.
   `commit` is the release's commit: the nightly's target, or the commit of a `v*` tag; it is `null` when GitHub
-  doesn't tell. `image_sha256` is the `.img.xz`'s SHA-256 from `SHA256SUMS`, `finished` the server's time (UTC) of
+  doesn't tell. A lookup that failed is tried again by the next install of that release, not kept for 5 minutes. `image_sha256` is the `.img.xz`'s SHA-256 from `SHA256SUMS`, `finished` the server's time (UTC) of
   the "done" report, `null` until then. Entries without `install`, from older servers, keep working; "done" for such an
   attempt stores only `finished`.
 - **Attempts.** An attempt is an install the server handed out (`GET /install`). It ends with "done", or it failed: the
@@ -450,7 +453,9 @@ the token its install record holds as done. Changing the token installs the devi
 The control page ([#86](https://github.com/NNTin/pi-forge/issues/86)) shows the device settings from the ConfigMap
 `<release>-devices-view`, never from the device Secret: the page is the only part reachable from the internet, and the
 Secret holds password hashes, Wi-Fi settings, SSH keys and install tokens. The server rewrites the view whenever the
-settings change, within 5 s of the kubelet's update, and tries again every 5 s while it can't. It has one key for the
+settings change, within 5 s of the kubelet's update, and tries again every 5 s while it can't. With every read of the
+record, every 30 s, it also compares the view with the ConfigMap and writes it again if someone else changed or cleared
+it. It has one key for the
 settings and one per device, under its MAC with `-` for `:`:
 
 ```text

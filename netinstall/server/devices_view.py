@@ -46,7 +46,9 @@ class DevicesView:
     """The ConfigMap of the view, which only the server writes.
 
     set() takes the data it should hold; flush() writes it when the ConfigMap
-    holds other data, and is called again until that succeeds.
+    holds other data, and is called again until that succeeds. recheck()
+    makes the next flush() read the ConfigMap again, so that a view that
+    someone else changed or cleared is written again.
     """
 
     def __init__(self, kube, name, log):
@@ -56,6 +58,9 @@ class DevicesView:
 
     def set(self, data):
         self.wanted = dict(data)
+
+    def recheck(self):
+        self.written = None
 
     def flush(self):
         """Write the wanted data if it is not written yet; kube_api.KubernetesError when that fails."""

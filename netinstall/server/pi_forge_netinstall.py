@@ -274,10 +274,12 @@ def watch(device_settings, rollouts, installs, view, cache, stopping, interval=W
     their view; drop the images nobody needs.
 
     The record is read again so that an edit of the ConfigMap, such as a
-    fixed or removed entry, takes effect without a restart. The rollouts are
-    read every round, so that a rollout arms within seconds; when they can't
-    be, the last ones read stay in use. A view that cannot be written is
-    tried again every round. Only a change is logged."""
+    fixed or removed entry, takes effect without a restart; the view is
+    compared with its ConfigMap then too, and written again when someone
+    else changed it. The rollouts are read every round, so that a rollout
+    arms within seconds; when they can't be, the last ones read stay in
+    use. A view that cannot be written is tried again every round. Only a
+    change is logged."""
     record_error = None
     rollouts_error = None
     view_error = None
@@ -290,6 +292,7 @@ def watch(device_settings, rollouts, installs, view, cache, stopping, interval=W
                 try:
                     installs.load_record()
                     record_read = now
+                    view.recheck()
                     record_error = None
                     seen = (installs.record.entries, installs.record.invalid)
                     if seen != record_seen:
