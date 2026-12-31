@@ -2,9 +2,10 @@ name: Network install server
 
 # The server of the Raspberry Pi 4 network install (pi-forge#30, #57): the
 # installer from the NixOS flake, the container image with dnsmasq and the
-# HTTP service, and the Helm chart that NNTin/lair.nntin.xyz deploys.
+# HTTP service, the control page's image (pi-forge#88), and the Helm chart
+# that NNTin/lair.nntin.xyz deploys, which pins both images by digest.
 #
-# Every run builds and tests all three. Only these runs publish them to
+# Every run builds and tests all four. Only these runs publish them to
 # GitHub Container Registry, and then move the chart's OCI tag `deploy`,
 # which the cluster's Flux HelmRelease follows (NNTin/lair.nntin.xyz#31):
 #   - a vX.Y.Z tag push, as version X.Y.Z;
@@ -45,6 +46,7 @@ concurrency:
 
 env:
   IMAGE: ghcr.io/nntin/pi-forge-netinstall
+  CONTROL_IMAGE: ghcr.io/nntin/pi-forge-control
   CHART_REPOSITORY: ghcr.io/nntin/charts
   CHART: pi-forge-netinstall
   HELM_VERSION: v4.2.4
@@ -163,6 +165,8 @@ jobs:
         run: |
           set -euo pipefail
           helm lint netinstall/chart --strict --set interface=enp89s0
+          helm lint netinstall/chart --strict --set interface=enp89s0 --set control.enabled=true \
+            --set control.publicHost=pi-forge.example.org --set control.group=pi-forge-admins
           helm package netinstall/chart --version "$VERSION" --app-version "$VERSION" --destination "$RUNNER_TEMP"
           helm show chart "$RUNNER_TEMP/$CHART-$VERSION.tgz"
 
@@ -552,7 +556,240 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # Pushes the tested image, then the chart with that image's digest. A
+  # Builds the control page's image (pi-forge#88) and starts it on the runner
+  # as the chart starts it (read-only, as nobody, no capability) against the
+  # fake Kubernetes API and GitHub over TLS: the Authentik headers and the
+  # group, the Origin and the CSRF token, a rollout that writes the Secret and
+  # its progress from the record, a cancel, an approval, and no secret on the
+  # page, in the objects it wrote back or in its log.
+  control:
+    name: Build and test the control page image
+    needs: source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build the image
+        env:
+          VERSION: ${{ needs.source.outputs.version }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          docker build netinstall/control --build-context server=netinstall/server --build-context shared=shared \
+            --tag "pi-forge-control:$VERSION" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --label "org.opencontainers.image.revision=$COMMIT"
+          docker image ls pi-forge-control
+
+      - name: Start the fakes of GitHub and the Kubernetes API, with a device
+        run: |
+          set -euo pipefail
+          iface=$(ip -4 route show default | awk '{print $5; exit}')
+          address=$(ip -4 -o addr show dev "$iface" | awk '{split($4, a, "/"); print a[1]; exit}')
+          echo "ADDRESS=$address" >>"$GITHUB_ENV"
+          fake=$RUNNER_TEMP/fake
+          mkdir -p "$fake/account"
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
+            -subj /CN=fake-ca -keyout "$fake/ca.key" -out "$fake/account/ca.crt"
+          openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj /CN=fake \
+            -keyout "$fake/key.pem" -out "$fake/csr.pem"
+          openssl x509 -req -in "$fake/csr.pem" -CA "$fake/account/ca.crt" -CAkey "$fake/ca.key" \
+            -CAcreateserial -days 1 -extfile <(echo "subjectAltName=IP:$address") -out "$fake/cert.pem"
+          echo fake-token >"$fake/account/token"
+          echo pi-forge >"$fake/account/namespace"
+          chmod 0644 "$fake"/account/*
+          python3 netinstall/server/fake_services.py "$address" 8443 "$fake/cert.pem" "$fake/key.pem" \
+            --release v0.9.0 --release nightly --configmap netinstall-installed \
+            --configmap netinstall-devices-view --configmap netinstall-agents --configmap netinstall-approvals \
+            >"$fake/fake.log" 2>&1 &
+          for _ in $(seq 30); do
+            curl -fsS --cacert "$fake/account/ca.crt" "https://$address:8443/repos/NNTin/pi-forge/releases" >/dev/null && break
+            sleep 1
+          done
+          # What the netinstall server would have written: a device in the
+          # view, its install in the record with a token's hash, its agent
+          # approved by a proof and reporting a Pi 4 on wired Ethernet with
+          # network boot first, and a pending key; and the chart's empty
+          # rollouts Secret. The hash and the keys must never show.
+          python3 - "$address" "$fake/account/ca.crt" <<'PYTHON'
+          import base64, hashlib, json, ssl, sys, urllib.error, urllib.request
+          address, ca = sys.argv[1:]
+          context = ssl.create_default_context(cafile=ca)
+          def put(kind, name, data):
+              base = f"https://{address}:8443/api/v1/namespaces/pi-forge/{kind}/{name}"
+              get = urllib.request.Request(base, headers={"Authorization": "Bearer fake-token"})
+              try:
+                  current = json.load(urllib.request.urlopen(get, context=context))
+              except urllib.error.HTTPError:
+                  current = {"apiVersion": "v1", "kind": "Secret", "type": "Opaque",
+                             "metadata": {"name": name, "namespace": "pi-forge"}}
+              if data is not None:
+                  current["data"] = data
+              request = urllib.request.Request(base, data=json.dumps(current).encode(), method="PUT", headers={
+                  "Authorization": "Bearer fake-token", "Content-Type": "application/json"})
+              urllib.request.urlopen(request, context=context).read()
+          def key(name):
+              raw = hashlib.sha256(name.encode()).digest()
+              return base64.b64encode(raw).decode(), hashlib.sha256(raw).hexdigest()
+          device_key, device_fingerprint = key("device key")
+          pending_key, pending_fingerprint = key("pending key")
+          put("configmaps", "netinstall-devices-view", {
+              "settings": json.dumps({"state": "valid", "devices": 1}),
+              "dc-a6-32-00-00-01": json.dumps({"hostname": "pi-forge-example-1", "image": "pi-forge-emeet",
+                  "channel": "nightly", "disk": "sd", "agent": True, "valid": True})})
+          put("configmaps", "netinstall-installed", {"dc-a6-32-00-00-01": json.dumps({
+              "token_sha256": hashlib.sha256(b"placeholder-token-000000000001").hexdigest(), "attempts": 1,
+              "done": True})})
+          agent = {"public_key": device_key, "macs": ["dc:a6:32:00:00:01"], "hostname": "pi-forge-example-1",
+                   "enrolled": "2026-12-31T10:00:00Z", "proof_device": "dc:a6:32:00:00:01", "reported": "2026-12-31T10:05:00Z",
+                   "report": {"model": "Raspberry Pi 4 Model B Rev 1.1", "boot_order": "0xf412",
+                              "image": {"name": "pi-forge-emeet", "release": "v0.9.0", "commit": "c" * 40},
+                              "links": [{"name": "eth0", "kind": "wired", "up": True}]}}
+          pending = {**agent, "public_key": pending_key, "macs": ["dc:a6:32:00:00:07"], "hostname": "pi-forge-new",
+                     "proof_device": None, "report": None, "reported": None}
+          put("configmaps", "netinstall-agents", {device_fingerprint: json.dumps(agent),
+                                                  pending_fingerprint: json.dumps(pending)})
+          put("secrets", "netinstall-rollouts", None)
+          PYTHON
+          python3 -c 'import hashlib; print("PENDING=" + hashlib.sha256(hashlib.sha256(b"pending key").digest()).hexdigest())' \
+            >>"$GITHUB_ENV"
+
+      - name: Start the page as the chart starts it
+        env:
+          VERSION: ${{ needs.source.outputs.version }}
+        run: |
+          set -euo pipefail
+          fake=$RUNNER_TEMP/fake
+          docker run --detach --name control --network host --read-only \
+            --user 65534:65534 --security-opt no-new-privileges --cap-drop ALL \
+            --volume "$fake/account:/var/run/secrets/kubernetes.io/serviceaccount:ro" \
+            --env PI_FORGE_PUBLIC_HOST=pi-forge.example.org --env PI_FORGE_GROUP=pi-forge-admins \
+            --env PI_FORGE_DEVICES_VIEW=netinstall-devices-view --env PI_FORGE_INSTALL_RECORD=netinstall-installed \
+            --env PI_FORGE_AGENTS=netinstall-agents --env PI_FORGE_APPROVALS=netinstall-approvals \
+            --env PI_FORGE_ROLLOUTS=netinstall-rollouts \
+            --env "KUBERNETES_SERVICE_HOST=$ADDRESS" --env KUBERNETES_SERVICE_PORT=8443 \
+            --env "PI_FORGE_GITHUB_API=https://$ADDRESS:8443" \
+            --env SSL_CERT_FILE=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt \
+            "pi-forge-control:$VERSION"
+          for _ in $(seq 30); do
+            docker exec control /usr/local/bin/pi-forge-control health && break
+            sleep 1
+          done
+          docker exec control /usr/local/bin/pi-forge-control health
+
+      - name: Check the identity, CSRF, a rollout and that no secret shows
+        run: |
+          set -euo pipefail
+          fake=$RUNNER_TEMP/fake
+          page=http://127.0.0.1:8080 origin=https://pi-forge.example.org one=dc:a6:32:00:00:01
+          who=(-H 'X-authentik-username: owner' -H 'X-authentik-groups: family|pi-forge-admins')
+          status() { curl -sS -o answer.html -w '%{http_code}' "$@"; cat answer.html >>answers.html; }
+          kube() {
+            curl -fsS --cacert "$fake/account/ca.crt" -H 'Authorization: Bearer fake-token' \
+              "https://$ADDRESS:8443/api/v1/namespaces/pi-forge/$1"
+          }
+          rollout() { kube secrets/netinstall-rollouts | jq -r '.data["dc-a6-32-00-00-01"] // empty | @base64d'; }
+          sha256() { printf '%s' "$1" | openssl dgst -sha256 -r | cut -d' ' -f1; }
+          settings_digest=$(sha256 placeholder-token-000000000001)
+
+          # Identity: Traefik's Authentik headers and the group, or nothing.
+          test "$(status "$page/")" = 403
+          test "$(status -H 'X-authentik-username: owner' "$page/")" = 403
+          test "$(status -H 'X-authentik-username: owner' -H 'X-authentik-groups: family' "$page/")" = 403
+          test "$(status -H 'X-authentik-username: admin' -H 'X-authentik-groups: authentik Admins' "$page/")" = 200
+          test "$(status "${who[@]}" "$page/")" = 200
+          grep -F 'pi-forge-example-1' answer.html
+          grep -F '<td>yes</td>' answer.html
+          grep -F "$PENDING" answer.html
+          grep -F '<option value="v0.9.0">v0.9.0</option>' answer.html
+          csrf=$(grep -oE 'name="csrf" value="[0-9a-f]{64}"' answer.html | head -n 1 | cut -d'"' -f4)
+          test -n "$csrf"
+
+          # The confirmation warns that the disk is wiped.
+          test "$(status "${who[@]}" "$page/rollout?device=$one&image=pi-forge-nixos-ao-rpi4&channel=v0.9.0")" = 200
+          grep -F "It wipes the device's disk" answer.html
+          grep -F '/var/lib/ao' answer.html
+
+          # CSRF: the Origin and the token, on every POST.
+          form=(--data-urlencode "device=$one" --data-urlencode image=pi-forge-emeet --data-urlencode channel=v0.9.0
+                --data-urlencode wipe=yes)
+          test "$(status "${who[@]}" "${form[@]}" --data-urlencode "csrf=$csrf" "$page/rollouts/start")" = 403
+          test "$(status "${who[@]}" -H 'Origin: https://evil.example.org' "${form[@]}" --data-urlencode "csrf=$csrf" \
+            "$page/rollouts/start")" = 403
+          test "$(status "${who[@]}" -H "Origin: $origin" "${form[@]}" --data-urlencode "csrf=$(printf '0%.0s' {1..64})" \
+            "$page/rollouts/start")" = 403
+          test -z "$(rollout)"
+
+          # The rollout: image, channel and a new install_token in the Secret.
+          test "$(status "${who[@]}" -H "Origin: $origin" "${form[@]}" --data-urlencode "csrf=$csrf" \
+            "$page/rollouts/start")" = 303
+          rollout | tee rollout.json | jq -e '(keys == ["channel", "image", "install_token"]) and
+            .image == "pi-forge-emeet" and .channel == "v0.9.0" and (.install_token | test("^[A-Za-z0-9._~-]{22,128}$"))'
+          token=$(jq -r .install_token rollout.json)
+          test "$(status "${who[@]}" "$page/")" = 200
+          grep -F '<span class="state">requested</span>' answer.html
+
+          # Its progress, from the record as the netinstall server writes it.
+          digest=$(sha256 "$token")
+          kube configmaps/netinstall-installed | jq --arg digest "$digest" --arg settings "$settings_digest" \
+              '.data["dc-a6-32-00-00-01.rollout"] = ({token_sha256: $digest, secret_token_sha256: $settings,
+                state: "armed", errors: [], agent: {result: "accepted", reason: null, time: "2026-12-31T10:06:00Z"}}
+                | tojson)' |
+            curl -fsS --cacert "$fake/account/ca.crt" -X PUT -H 'Authorization: Bearer fake-token' \
+              -H 'Content-Type: application/json' --data @- \
+              "https://$ADDRESS:8443/api/v1/namespaces/pi-forge/configmaps/netinstall-installed" >/dev/null
+          test "$(status "${who[@]}" "$page/")" = 200
+          grep -F '<span class="state">rebooting</span>' answer.html
+          grep -F 'action="/rollouts/cancel"' answer.html
+
+          # Cancelled before it installs: the Secret no longer holds it.
+          test "$(status "${who[@]}" -H "Origin: $origin" --data-urlencode "device=$one" --data-urlencode "csrf=$csrf" \
+            "$page/rollouts/cancel")" = 303
+          test -z "$(rollout)"
+
+          # A pending key, approved.
+          test "$(status "${who[@]}" -H "Origin: $origin" --data-urlencode "fingerprint=$PENDING" \
+            --data-urlencode "csrf=$csrf" "$page/keys/approve")" = 303
+          kube configmaps/netinstall-approvals | jq -e --arg key "$PENDING" '.data[$key] == "approved"'
+
+          # As nobody; no token, token hash or key on any page or in the log.
+          docker exec control grep -E '^Uid:\s+65534\s' /proc/1/status
+          docker logs control >control.log 2>&1
+          cat control.log
+          grep -F '"event": "rollout-requested"' control.log | grep -F '"user": "owner"'
+          grep -F '"event": "rollout-cancelled"' control.log
+          for secret in "$token" "$digest" placeholder-token- "$settings_digest" \
+              "$(python3 -c 'import base64, hashlib; print(base64.b64encode(hashlib.sha256(b"device key").digest()).decode())')"; do
+            if grep -F -- "$secret" answers.html control.log; then
+              echo "the page or its log holds a secret value" >&2
+              exit 1
+            fi
+          done
+
+      - name: Stop the page
+        if: always()
+        run: |
+          docker logs control || true
+          docker rm -f control || true
+          cat "$RUNNER_TEMP/fake/fake.log" || true
+
+      - name: Save the image
+        env:
+          VERSION: ${{ needs.source.outputs.version }}
+        run: |
+          set -euo pipefail
+          docker save "pi-forge-control:$VERSION" | gzip -1 >"$RUNNER_TEMP/control-image.tar.gz"
+          ls -l "$RUNNER_TEMP/control-image.tar.gz"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: control-image
+          path: ${{ runner.temp }}/control-image.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  # Pushes the tested images, then the chart with their digests. A
   # version already published is left as it is, and so is `deploy`: only a
   # version this job pushed moves it. This job has no group of its own: the
   # run's group serialises the publishes of one ref, and those of different
@@ -560,8 +797,8 @@ jobs:
   # replace a waiting tag publish with a later one of the default branch, and
   # the tag's chart would never be published.
   publish:
-    name: Publish the server image and chart
-    needs: [source, installer, chart, image]
+    name: Publish the server and control page images and the chart
+    needs: [source, installer, chart, image, control]
     if: needs.source.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -576,6 +813,11 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: netinstall-image
+          path: ${{ runner.temp }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: control-image
           path: ${{ runner.temp }}
 
       - name: Install helm
@@ -626,18 +868,41 @@ jobs:
           echo "digest=$digest" >>"$GITHUB_OUTPUT"
           echo "$IMAGE:$VERSION@$digest"
 
-      - name: Push the chart with the image's digest
+      - name: Push the control page image
+        id: control
+        if: steps.published.outputs.skip == 'false'
+        env:
+          VERSION: ${{ needs.source.outputs.version }}
+        run: |
+          set -euo pipefail
+          docker load --input "$RUNNER_TEMP/control-image.tar.gz"
+          docker tag "pi-forge-control:$VERSION" "$CONTROL_IMAGE:$VERSION"
+          docker push "$CONTROL_IMAGE:$VERSION"
+          digest=$(docker inspect --format '{{index .RepoDigests 0}}' "$CONTROL_IMAGE:$VERSION")
+          digest=${digest#*@}
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$digest" >>"$GITHUB_OUTPUT"
+          echo "$CONTROL_IMAGE:$VERSION@$digest"
+
+      - name: Push the chart with the images' digests
         if: steps.published.outputs.skip == 'false'
         env:
           VERSION: ${{ needs.source.outputs.version }}
           DIGEST: ${{ steps.image.outputs.digest }}
+          CONTROL_DIGEST: ${{ steps.control.outputs.digest }}
         run: |
           set -euo pipefail
           values=netinstall/chart/values.yaml
-          grep -qx '  tag: ""' "$values"
-          grep -qx '  digest: ""' "$values"
-          sed -i -e "s|^  tag: \"\"$|  tag: \"$VERSION\"|" -e "s|^  digest: \"\"$|  digest: \"$DIGEST\"|" "$values"
-          helm template netinstall netinstall/chart --set interface=enp89s0 | grep -F "image: \"$IMAGE@$DIGEST\""
+          # The server's image at two spaces, the page's (control.image) at four, once each.
+          for line in '  tag: ""' '  digest: ""' '    tag: ""' '    digest: ""'; do
+            test "$(grep -cxF -- "$line" "$values")" = 1
+          done
+          sed -i -e "s|^  tag: \"\"$|  tag: \"$VERSION\"|" -e "s|^  digest: \"\"$|  digest: \"$DIGEST\"|" \
+            -e "s|^    tag: \"\"$|    tag: \"$VERSION\"|" -e "s|^    digest: \"\"$|    digest: \"$CONTROL_DIGEST\"|" "$values"
+          helm template netinstall netinstall/chart --set interface=enp89s0 --set control.enabled=true \
+            --set control.publicHost=pi-forge.example.org --set control.group=pi-forge-admins >"$RUNNER_TEMP/chart.yaml"
+          grep -F "image: \"$IMAGE@$DIGEST\"" "$RUNNER_TEMP/chart.yaml"
+          grep -F "image: \"$CONTROL_IMAGE@$CONTROL_DIGEST\"" "$RUNNER_TEMP/chart.yaml"
           helm package netinstall/chart --version "$VERSION" --app-version "$VERSION" --destination "$RUNNER_TEMP"
           helm push "$RUNNER_TEMP/$CHART-$VERSION.tgz" "oci://$CHART_REPOSITORY"
 

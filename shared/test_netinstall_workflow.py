@@ -1,4 +1,5 @@
-""".github/workflows/netinstall.yml: which runs publish the server and chart.
+""".github/workflows/netinstall.yml: which runs publish the server, the control
+page and the chart.
 
 The selection, the skip of a published version and the move of `deploy` only
 matter on tag pushes, the schedule and dispatches, so these tests run those
@@ -336,7 +337,7 @@ class WorkflowTest(unittest.TestCase):
         # a waiting tag publish for a later one of the default branch.
         publish = job_block(WORKFLOW, "publish")
         self.assertIn("    if: needs.source.outputs.publish == 'true'\n", publish)
-        self.assertIn("    needs: [source, installer, chart, image]\n", publish)
+        self.assertIn("    needs: [source, installer, chart, image, control]\n", publish)
         self.assertNotIn("concurrency:", publish)
         self.assertIn("    outputs:\n      pushed: ${{ steps.published.outputs.skip == 'false' }}\n", publish)
 
@@ -360,7 +361,7 @@ class WorkflowTest(unittest.TestCase):
         for job in ("publish", "deploy"):
             with self.subTest(job=job):
                 self.assertEqual(job_block(WORKFLOW, job).count("packages: write"), 1)
-        for job in ("source", "installer", "chart", "image"):
+        for job in ("source", "installer", "chart", "image", "control"):
             with self.subTest(job=job):
                 self.assertNotIn("packages: write", job_block(WORKFLOW, job))
 
@@ -368,11 +369,31 @@ class WorkflowTest(unittest.TestCase):
         publish = job_block(WORKFLOW, "publish")
         names = [step.name for step in steps(WORKFLOW) if f"- name: {step.name}\n" in publish]
         after = names[names.index(SKIP_STEP) + 1:]
-        self.assertEqual(after, ["Push the image", "Push the chart with the image's digest"])
+        self.assertEqual(after, ["Push the image", "Push the control page image", "Push the chart with the images' digests"])
         for name in after:
             with self.subTest(step=name):
                 step = publish.split(f"- name: {name}\n", 1)[1]
                 self.assertRegex(step, r"^\s+(id: \w+\n\s+)?if: steps\.published\.outputs\.skip == 'false'\n")
+
+    def test_the_control_page_publishes_on_the_same_runs(self):
+        # Its image is built and tested on every run, and pushed only by the
+        # publish job, after the skip, with the server's image and the chart.
+        control = job_block(WORKFLOW, "control")
+        self.assertIn("    needs: source\n", control)
+        self.assertNotIn("docker push", control)
+        self.assertNotIn("if:", control.replace("if: always()", ""))
+        publish = job_block(WORKFLOW, "publish")
+        self.assertIn('docker push "$CONTROL_IMAGE:$VERSION"', publish)
+        self.assertIn("CONTROL_DIGEST: ${{ steps.control.outputs.digest }}", publish)
+        self.assertEqual(publish.count("docker push"), 2)
+
+    def test_the_chart_pins_both_digests(self):
+        values = (ROOT / "netinstall/chart/values.yaml").read_text(encoding="utf-8").splitlines()
+        # The publish job's sed finds each placeholder exactly once.
+        for line in ('  tag: ""', '  digest: ""', '    tag: ""', '    digest: ""'):
+            self.assertEqual(values.count(line), 1, line)
+        self.assertLess(values.index('  digest: ""'), values.index("control:"))
+        self.assertGreater(values.index('    digest: ""'), values.index("control:"))
 
     def test_every_published_version_comes_from_the_selection(self):
         # The publish and deploy jobs take their version from the source job only.

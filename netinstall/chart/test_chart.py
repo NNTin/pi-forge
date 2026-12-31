@@ -204,5 +204,133 @@ class ChartTest(unittest.TestCase):
         self.assertIn("httpPort", result.stderr)
 
 
+# The page as NNTin/lair.nntin.xyz#37 would enable it, with placeholders.
+CONTROL_VALUES = {**RELEASE_VALUES, "control": {"enabled": True, "publicHost": "pi-forge.example.org",
+                                                "group": "pi-forge-admins"}}
+CONTROL_OBJECTS = [
+    ("Deployment", "netinstall-control"), ("Role", "netinstall-control"), ("RoleBinding", "netinstall-control"),
+    ("Secret", "netinstall-rollouts"), ("Service", "netinstall-control"), ("ServiceAccount", "netinstall-control"),
+]
+
+
+@unittest.skipUnless(HELM or os.environ.get("PI_FORGE_REQUIRE_HELM"), "helm is not installed")
+class ControlTest(unittest.TestCase):
+    """The control page (pi-forge#88): off by default, and hardened."""
+
+    def setUp(self):
+        if not HELM:
+            self.fail("PI_FORGE_REQUIRE_HELM is set, but helm is not installed")
+        self.objects = objects(CONTROL_VALUES)
+        self.deployment = self.objects["Deployment", "netinstall-control"]
+        self.pod = self.deployment["spec"]["template"]["spec"]
+        self.container = self.pod["containers"][0]
+
+    def env(self):
+        return {item["name"]: item["value"] for item in self.container["env"]}
+
+    def test_off_by_default(self):
+        values = yaml.safe_load((CHART / "values.yaml").read_text(encoding="utf-8"))
+        self.assertIs(values["control"]["enabled"], False)
+        self.assertFalse(set(CONTROL_OBJECTS) & set(objects(RELEASE_VALUES)))
+
+    def test_its_objects_and_no_route(self):
+        # No Ingress, HTTPRoute, NetworkPolicy or other listener: those are lair's.
+        self.assertEqual(sorted(set(self.objects) - set(objects(RELEASE_VALUES))), CONTROL_OBJECTS)
+        kinds = {kind for kind, _ in self.objects}
+        self.assertFalse(kinds & {"Ingress", "IngressRoute", "HTTPRoute", "NetworkPolicy", "Gateway"})
+        # The server's pod stays as it is.
+        self.assertEqual(self.objects["Deployment", "netinstall"], objects(RELEASE_VALUES)["Deployment", "netinstall"])
+
+    def test_a_cluster_ip_service_only(self):
+        service = self.objects["Service", "netinstall-control"]["spec"]
+        self.assertEqual(service["type"], "ClusterIP")
+        self.assertEqual(service["ports"], [{"name": "http", "port": 8080, "targetPort": "http", "protocol": "TCP"}])
+        self.assertEqual(service["selector"], self.deployment["spec"]["selector"]["matchLabels"])
+        for key in ("externalIPs", "loadBalancerIP", "externalName", "nodePort"):
+            self.assertNotIn(key, service)
+        # Its selector picks the page's pod only, never the server's.
+        server_labels = objects(RELEASE_VALUES)["Deployment", "netinstall"]["spec"]["template"]["metadata"]["labels"]
+        self.assertFalse(set(service["selector"].items()) <= set(server_labels.items()))
+        self.assertFalse(set(server_labels.items()) <= set(self.deployment["spec"]["template"]["metadata"]["labels"]
+                                                             .items()))
+
+    def test_one_replica_without_host_network(self):
+        self.assertEqual(self.deployment["spec"]["replicas"], 1)
+        self.assertEqual(self.deployment["spec"]["strategy"], {"type": "Recreate"})
+        for key in ("hostNetwork", "hostPID", "hostIPC"):
+            self.assertFalse(self.pod.get(key, False))
+        for port in self.container["ports"]:
+            self.assertNotIn("hostPort", port)
+
+    def test_hardened(self):
+        self.assertTrue(self.pod["securityContext"]["runAsNonRoot"])
+        self.assertEqual((self.pod["securityContext"]["runAsUser"], self.pod["securityContext"]["runAsGroup"]),
+                         (65534, 65534))
+        self.assertEqual(self.pod["securityContext"]["seccompProfile"], {"type": "RuntimeDefault"})
+        context = self.container["securityContext"]
+        self.assertEqual(context["capabilities"], {"drop": ["ALL"]})
+        self.assertFalse(context["allowPrivilegeEscalation"])
+        self.assertTrue(context["readOnlyRootFilesystem"])
+        self.assertFalse(context.get("privileged", False))
+        # The admission policy's volume types only; the page needs none of its own.
+        self.assertNotIn("volumes", self.pod)
+        self.assertLessEqual(set(context.get("capabilities", {}).get("add", [])), ALLOWED_CAPABILITIES)
+
+    def test_its_own_service_account_with_the_least_rbac(self):
+        self.assertEqual(self.pod["serviceAccountName"], "netinstall-control")
+        self.assertTrue(self.pod["automountServiceAccountToken"])
+        self.assertEqual(self.objects["Role", "netinstall-control"]["rules"], [
+            {"apiGroups": [""], "resources": ["configmaps"],
+             "resourceNames": ["netinstall-devices-view", "netinstall-installed", "netinstall-agents"],
+             "verbs": ["get"]},
+            {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": ["netinstall-approvals"],
+             "verbs": ["get", "update"]},
+            {"apiGroups": [""], "resources": ["secrets"], "resourceNames": ["netinstall-rollouts"],
+             "verbs": ["get", "update"]},
+        ])
+        binding = self.objects["RoleBinding", "netinstall-control"]
+        self.assertEqual(binding["subjects"],
+                         [{"kind": "ServiceAccount", "name": "netinstall-control", "namespace": "pi-forge"}])
+        self.assertEqual(binding["roleRef"]["name"], "netinstall-control")
+        # Never the device Secret, by name or by any rule.
+        text = yaml.safe_dump(self.objects["Role", "netinstall-control"])
+        self.assertNotIn("pi-forge-devices", text)
+        self.assertNotIn("*", text)
+
+    def test_the_rollouts_secret_has_no_data_and_is_kept(self):
+        secret = self.objects["Secret", "netinstall-rollouts"]
+        self.assertNotIn("data", secret)
+        self.assertNotIn("stringData", secret)
+        self.assertEqual(secret["metadata"]["annotations"]["helm.sh/resource-policy"], "keep")
+
+    def test_the_settings(self):
+        self.assertEqual(self.env(), {
+            "PI_FORGE_PUBLIC_HOST": "pi-forge.example.org", "PI_FORGE_GROUP": "pi-forge-admins",
+            "PI_FORGE_PORT": "8080", "PI_FORGE_DEVICES_VIEW": "netinstall-devices-view",
+            "PI_FORGE_INSTALL_RECORD": "netinstall-installed", "PI_FORGE_AGENTS": "netinstall-agents",
+            "PI_FORGE_APPROVALS": "netinstall-approvals", "PI_FORGE_ROLLOUTS": "netinstall-rollouts",
+        })
+        self.assertEqual(self.pod["imagePullSecrets"], [{"name": "ghcr-read"}])
+        self.assertEqual(self.container["readinessProbe"]["exec"]["command"],
+                         ["/usr/local/bin/pi-forge-control", "health"])
+
+    def test_required_values(self):
+        for name in ("publicHost", "group"):
+            with self.subTest(name=name):
+                result = render({**CONTROL_VALUES, "control": {**CONTROL_VALUES["control"], name: ""}}, check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"control.{name}", result.stderr)
+        result = render({**CONTROL_VALUES, "control": {**CONTROL_VALUES["control"], "port": 80}}, check=False)
+        self.assertIn("control.port", result.stderr)
+
+    def test_the_image_is_pinned_by_digest_when_given(self):
+        self.assertEqual(self.container["image"], "ghcr.io/nntin/pi-forge-control:0.0.0-dev")
+        digest = "sha256:" + "b" * 64
+        pinned = objects({**CONTROL_VALUES, "control": {**CONTROL_VALUES["control"],
+                                                        "image": {"digest": digest, "tag": "1.2.3"}}})
+        container = pinned["Deployment", "netinstall-control"]["spec"]["template"]["spec"]["containers"][0]
+        self.assertEqual(container["image"], f"ghcr.io/nntin/pi-forge-control@{digest}")
+
+
 if __name__ == "__main__":
     unittest.main()

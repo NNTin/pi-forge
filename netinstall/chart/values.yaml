@@ -45,3 +45,35 @@ resources:
     memory: 32Mi
   limits:
     memory: 256Mi
+
+# The control page (pi-forge#88): every Pi and its rollouts, behind Traefik
+# and Authentik. Off by default. It gets its own Deployment, one replica,
+# with a ClusterIP Service only: the route, Authentik, the tunnel, DNS and
+# the NetworkPolicy that admits only Traefik are the cluster's
+# (NNTin/lair.nntin.xyz#37), never this chart's. It reads the device view,
+# the install record and the agents, writes the approvals and the rollouts
+# Secret, and never reads the device Secret.
+control:
+  enabled: false
+  # The page's public host name, such as pi-forge.example.org: every form
+  # it accepts has the Origin https://<publicHost>. Required when enabled.
+  publicHost: ""
+  # The Authentik group the page requires; members of authentik Admins may
+  # always. Required when enabled.
+  group: ""
+  # The page's image. CI pins the digest of the image it built when it
+  # publishes the chart; tag is then only informative.
+  image:
+    repository: ghcr.io/nntin/pi-forge-control
+    # Empty: the chart's appVersion.
+    tag: ""
+    digest: ""
+    pullPolicy: IfNotPresent
+  # The TCP port of the page and of its Service.
+  port: 8080
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      memory: 128Mi

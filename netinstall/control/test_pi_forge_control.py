@@ -1,8 +1,14 @@
-"""pi_forge_control: the settings of the environment and the health check."""
+"""pi_forge_control: the settings of the environment, the health check, and
+the image's Dockerfile."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import threading
 import unittest
 
-from test_control_state import NAMES  # sets the path
+from test_control_state import NAMES, ROOT  # sets the path
 
 import pi_forge_control  # noqa: E402
 from pi_forge_control import Settings  # noqa: E402
@@ -51,6 +57,50 @@ class HealthTest(unittest.TestCase):
     def test_usage(self):
         self.assertEqual(pi_forge_control.main(["pi-forge-control"]), 2)
         self.assertEqual(pi_forge_control.main(["pi-forge-control", "other"]), 2)
+
+
+# Imports the page from the directory argv[1] only, and prints the modules
+# it loaded from there.
+IMPORTED = """\
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import pi_forge_control
+print(json.dumps(sorted(name for name, module in sys.modules.items()
+                        if (getattr(module, "__file__", None) or "").startswith(sys.argv[1]))))
+"""
+
+
+class DockerfileTest(unittest.TestCase):
+    """The image holds every module the page imports, and nothing of the
+    server it doesn't: the Dockerfile copies them by name."""
+
+    CONTEXTS = {"server": ROOT / "netinstall" / "server", "shared": ROOT / "shared",
+                "": Path(__file__).resolve().parent}
+
+    def copied(self):
+        files = {}
+        text = (self.CONTEXTS[""] / "Dockerfile").read_text(encoding="utf-8").replace("\\\n", " ")
+        for line in text.splitlines():
+            if line.startswith("COPY "):
+                words = line.split()
+                context = next((word.split("=", 1)[1] for word in words if word.startswith("--from=")), "")
+                for word in words:
+                    if word.endswith(".py"):
+                        files[word] = self.CONTEXTS[context] / word
+        return files
+
+    def test_the_page_s_own_modules(self):
+        own = {path.name for path in self.CONTEXTS[""].glob("*.py") if not path.name.startswith("test_")}
+        self.assertEqual({name for name, path in self.copied().items() if path.parent == self.CONTEXTS[""]}, own)
+
+    def test_imports_with_the_copied_modules_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for name, path in self.copied().items():
+                (Path(directory) / name).write_bytes(path.read_bytes())
+            result = subprocess.run([sys.executable, "-I", "-c", IMPORTED, directory], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # Every copied module is used.
+        self.assertEqual(set(json.loads(result.stdout)), {name[:-3] for name in self.copied()})
 
 
 if __name__ == "__main__":

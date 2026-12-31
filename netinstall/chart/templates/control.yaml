@@ -1,0 +1,171 @@
+{{- /*
+The control page (pi-forge#88), when control.enabled: its own service
+account, Role, Deployment and ClusterIP Service, and the rollouts Secret
+that it writes. The chart makes no Ingress, HTTPRoute or NetworkPolicy:
+the route, Authentik, the tunnel, DNS and the NetworkPolicy that admits only
+Traefik to the pod are the cluster's (NNTin/lair.nntin.xyz#37).
+*/ -}}
+{{- if .Values.control.enabled }}
+{{- $port := int .Values.control.port }}
+{{- if or (lt $port 1024) (gt $port 65535) }}
+{{- fail "control.port must be an unprivileged TCP port: the page runs as nobody" }}
+{{- end }}
+{{- $host := required "control.publicHost: the page's public host name is required" .Values.control.publicHost }}
+{{- $group := required "control.group: the Authentik group the page requires is required" .Values.control.group }}
+# The rollouts: the page writes them, the server only reads them. The chart
+# ships the Secret without data, so an upgrade never changes them, and Helm
+# keeps it on uninstall: removing a rollout that is done would install its
+# device again with its older settings.
+apiVersion: v1
+kind: Secret
+type: Opaque
+metadata:
+  name: {{ include "netinstall.rollouts" . }}
+  labels:
+    {{- include "netinstall.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "netinstall.control" . }}
+  labels:
+    {{- include "netinstall.labels" . | nindent 4 }}
+---
+# The least the page needs, each object by name: read the device view, the
+# install record and the agents; read and write the approvals and the
+# rollouts. Never the device Secret.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "netinstall.control" . }}
+  labels:
+    {{- include "netinstall.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames:
+      - {{ include "netinstall.devicesView" . | quote }}
+      - {{ include "netinstall.record" . | quote }}
+      - {{ include "netinstall.agents" . | quote }}
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [{{ include "netinstall.approvals" . | quote }}]
+    verbs: [get, update]
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [{{ include "netinstall.rollouts" . | quote }}]
+    verbs: [get, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "netinstall.control" . }}
+  labels:
+    {{- include "netinstall.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "netinstall.control" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "netinstall.control" . }}
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "netinstall.control" . }}
+  labels:
+    {{- include "netinstall.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  # One pod at a time: its CSRF tokens are its own, and it is the one
+  # writer of the approvals and the rollouts.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "netinstall.controlSelector" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "netinstall.controlSelector" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "netinstall.control" . }}
+      # The page reads and writes its objects with this token.
+      automountServiceAccountToken: true
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 10
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: control
+          image: {{ include "netinstall.controlImage" . | quote }}
+          imagePullPolicy: {{ .Values.control.image.pullPolicy }}
+          args: [serve]
+          env:
+            - name: PI_FORGE_PUBLIC_HOST
+              value: {{ $host | quote }}
+            - name: PI_FORGE_GROUP
+              value: {{ $group | quote }}
+            - name: PI_FORGE_PORT
+              value: {{ $port | quote }}
+            - name: PI_FORGE_DEVICES_VIEW
+              value: {{ include "netinstall.devicesView" . | quote }}
+            - name: PI_FORGE_INSTALL_RECORD
+              value: {{ include "netinstall.record" . | quote }}
+            - name: PI_FORGE_AGENTS
+              value: {{ include "netinstall.agents" . | quote }}
+            - name: PI_FORGE_APPROVALS
+              value: {{ include "netinstall.approvals" . | quote }}
+            - name: PI_FORGE_ROLLOUTS
+              value: {{ include "netinstall.rollouts" . | quote }}
+          ports:
+            - {name: http, containerPort: {{ $port }}, protocol: TCP}
+          # The kubelet runs the probes in the pod: the NetworkPolicy admits
+          # only Traefik to the port.
+          readinessProbe:
+            exec:
+              command: [/usr/local/bin/pi-forge-control, health]
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command: [/usr/local/bin/pi-forge-control, health]
+            initialDelaySeconds: 10
+            periodSeconds: 30
+            timeoutSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          {{- with .Values.control.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "netinstall.control" . }}
+  labels:
+    {{- include "netinstall.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "netinstall.controlSelector" . | nindent 4 }}
+  ports:
+    - {name: http, port: {{ $port }}, targetPort: http, protocol: TCP}
+{{- end }}
