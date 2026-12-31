@@ -90,6 +90,42 @@ func TestLinksAreTheWiredAndWiFiHardwareOnly(t *testing.T) {
 	}
 }
 
+func TestALinkOfUnknownStateIsUpWithItsCarrier(t *testing.T) {
+	// A driver that doesn't track the operstate, as QEMU's USB Ethernet:
+	// the carrier says whether it carries traffic. Without a carrier file
+	// (the interface is down) or with carrier 0 it is not up.
+	for _, c := range []struct {
+		carrier string
+		up      bool
+	}{{"1", true}, {"0", false}, {"", false}} {
+		root := newFakeRoot(t)
+		root.link("eth0", "1", "52:54:00:12:34:57", "unknown", true, false)
+		if c.carrier != "" {
+			root.write("/sys/class/net/eth0/carrier", c.carrier+"\n")
+		}
+		links, err := root.system(map[string][]string{"eth0": {"10.0.2.15"}}, nil).Links()
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := Link{Name: "eth0", Kind: linkWired, MAC: "52:54:00:12:34:57"}
+		if c.up {
+			want.Up, want.Address = true, "10.0.2.15"
+		}
+		if !reflect.DeepEqual(links, []Link{want}) {
+			t.Errorf("carrier %q: links %+v, want %+v", c.carrier, links, want)
+		}
+	}
+	// Any other state is not up, whatever the carrier.
+	for _, state := range []string{"down", "dormant", "lowerlayerdown", "notpresent", "testing"} {
+		root := newFakeRoot(t)
+		root.link("eth0", "1", "52:54:00:12:34:57", state, true, false)
+		root.write("/sys/class/net/eth0/carrier", "1\n")
+		if links, _ := root.system(nil, nil).Links(); len(links) != 1 || links[0].Up {
+			t.Errorf("%s: links %+v", state, links)
+		}
+	}
+}
+
 func TestAWiFiLinkIsUpOnlyWhenAssociated(t *testing.T) {
 	root := newFakeRoot(t)
 	// wpa_supplicant leaves an interface that is not associated dormant.

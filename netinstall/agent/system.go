@@ -111,6 +111,23 @@ func (s *linuxSystem) Model() (string, error) {
 	return strings.TrimRight(text, "\x00"), nil
 }
 
+// linkUp is whether an interface carries traffic. Its operstate says so;
+// a driver that doesn't track that state, such as some USB Ethernet
+// adapters and QEMU's, leaves it "unknown", and then the carrier says it
+// (Documentation/networking/operstates.rst). A Wi-Fi link that is not
+// associated is "dormant" or "down", never up.
+func (s *linuxSystem) linkUp(base string) bool {
+	state, _ := s.read(base + "/operstate")
+	switch strings.TrimSpace(state) {
+	case "up":
+		return true
+	case "unknown":
+		carrier, err := s.read(base + "/carrier")
+		return err == nil && strings.TrimSpace(carrier) == "1"
+	}
+	return false
+}
+
 func (s *linuxSystem) Links() ([]Link, error) {
 	entries, err := os.ReadDir(s.file("/sys/class/net"))
 	if err != nil {
@@ -134,8 +151,7 @@ func (s *linuxSystem) Links() ([]Link, error) {
 		if mac, err := s.read(base + "/address"); err == nil {
 			link.MAC = strings.ToLower(strings.TrimSpace(mac))
 		}
-		state, _ := s.read(base + "/operstate")
-		link.Up = strings.TrimSpace(state) == "up"
+		link.Up = s.linkUp(base)
 		if link.Up {
 			addresses, err := s.Addresses(name)
 			if err == nil && len(addresses) > 0 {
