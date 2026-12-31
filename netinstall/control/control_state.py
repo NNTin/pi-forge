@@ -1,0 +1,632 @@
+"""What the control page knows and changes (pi-forge#88): the Kubernetes
+objects of the netinstall chart, read and written through the API.
+
+It reads
+
+    <release>-devices-view  ConfigMap  the device settings without secrets
+    <release>-installed     ConfigMap  the install record and rollout states
+    <release>-agents        ConfigMap  the agents' keys and last reports
+
+and reads and writes
+
+    <release>-approvals     ConfigMap  {fingerprint: approved or rejected}
+    <release>-rollouts      Secret     {MAC with - for :: {image, channel,
+                                       install_token}}
+
+and nothing else: never the device Secret pi-forge-devices, which holds
+password hashes, Wi-Fi settings, SSH keys and install tokens. The formats are
+those of the netinstall server (netinstall/README.md), whose modules this
+one uses to read them.
+
+Nothing this module returns holds a secret: no install token or its hash,
+no enrollment proof or its hash, no public key (the page shows keys by
+fingerprint), no password hash and no Wi-Fi setting. A rollout's
+install_token is made here, written to the Secret and never read back into
+anything the page shows: the page tells rollouts apart by the record's
+state only.
+
+A rollout, as the page shows it, is
+
+    requested    in the Secret, but the record has no state of it yet
+    armed        the server answers the device's network boot
+    rebooting    armed, and the device's agent accepted "reboot for install"
+    installing   the installer got its install
+    done, failed, superseded, invalid   as the record says
+
+It can be cancelled until it is installing, never after: removing a rollout
+returns the device to its settings, which would install it again with its
+older settings once the rollout started installing (README, Rollouts). A new
+rollout replaces one that is done, failed, superseded or invalid; one that is
+requested, armed or rebooting is cancelled first.
+"""
+import base64
+from dataclasses import dataclass
+from http import HTTPStatus
+import json
+import re
+import secrets
+import threading
+import time
+
+import agents
+from agents import APPROVED, PENDING, REJECTED, AgentRecord, Approvals, agent_device, key_status
+import devices_view
+from install_state import InstallRecord, Refused, record_key
+from kube_api import Conflict, KubernetesError
+import netinstall_devices
+from releases import ReleaseError, list_releases
+import rollouts
+
+# The images a rollout may install: the four Pi 4 images of the device
+# settings. The AO images keep AO's data in /var/lib/ao, which a rollout wipes.
+IMAGES = tuple(netinstall_devices.IMAGES)
+AO_IMAGES = ("pi-forge-ao", "pi-forge-nixos-ao-rpi4")
+AO_DATA = "/var/lib/ao"
+CHANNELS = ("latest", "nightly")
+
+REQUESTED = "requested"
+REBOOTING = "rebooting"
+CANCELLABLE = (REQUESTED, rollouts.ARMED, REBOOTING, rollouts.INVALID)
+REPLACEABLE = (rollouts.DONE, rollouts.FAILED, rollouts.SUPERSEDED, rollouts.INVALID)
+
+# A token as the device settings require it (#56): token_urlsafe(32) gives
+# 43 characters, 256 random bits.
+TOKEN_BYTES = 32
+
+# The bootloader's BOOT_ORDER, read from the right: 2 is network boot.
+BOOT_ORDER = re.compile(r"0x[0-9a-fA-F]{1,8}")
+NETWORK_BOOT = 0x2
+WIRED, WIFI = "wired", "wifi"
+PI4_MODEL = "Raspberry Pi 4 "
+PI3_MODEL = "Raspberry Pi 3 "
+
+
+@dataclass(frozen=True)
+class Names:
+    """The names of the chart's objects."""
+
+    devices_view: str
+    install_record: str
+    agents: str
+    approvals: str
+    rollouts: str
+
+
+@dataclass(frozen=True)
+class ViewDevice:
+    """A device of the device view; empty strings are unknown (null)."""
+
+    hostname: str
+    image: str
+    channel: str
+    disk: str
+    agent: bool
+    valid: bool
+
+    FIELDS = ("hostname", "image", "channel", "disk", "agent", "valid")
+
+    @classmethod
+    def from_text(cls, text):
+        value = json.loads(text)
+        if not isinstance(value, dict) or set(value) != set(cls.FIELDS):
+            raise ValueError("not a device of the view")
+        texts = ("hostname", "image", "channel", "disk")
+        for name in texts:
+            if value[name] is not None and not isinstance(value[name], str):
+                raise ValueError(f"{name} is not a text or null")
+        for name in ("agent", "valid"):
+            if not isinstance(value[name], bool):
+                raise ValueError(f"{name} is not true or false")
+        return cls(**{name: value[name] or "" for name in texts}, agent=value["agent"], valid=value["valid"])
+
+
+def parse_view(configmap, log):
+    """(settings state, {MAC: ViewDevice}) of the device view's ConfigMap.
+    The state is missing, invalid or valid, or unknown while the server has
+    not written the view."""
+    state, devices = "unknown", {}
+    for key, text in (configmap.get("data") or {}).items():
+        try:
+            if key == devices_view.SETTINGS_KEY:
+                value = json.loads(text)
+                if isinstance(value, dict) and value.get("state") in (devices_view.MISSING, devices_view.INVALID,
+                                                                     devices_view.VALID):
+                    state = value["state"]
+                continue
+            mac = key.replace("-", ":")
+            if not netinstall_devices.MAC.fullmatch(mac):
+                continue
+            devices[mac] = ViewDevice.from_text(text)
+        except ValueError as error:
+            log("view-invalid", key=key[:64], error=str(error))
+    return state, devices
+
+
+@dataclass(frozen=True)
+class Report:
+    """What the control page reads of an agent's last report.
+
+    A report (netinstall/README.md, The device API) has, each optional:
+    image {name, release, commit}, the image identity; model, the board as
+    /proc/device-tree/model names it; links [{kind: wired or wifi, up}];
+    boot_order, the EEPROM's BOOT_ORDER such as 0xf412; uptime and
+    agent_version. Anything else in it is ignored.
+    """
+
+    time: str
+    image: str = ""
+    release: str = ""
+    commit: str = ""
+    model: str = ""
+    wired: bool = False
+    wifi: bool = False
+    boot_order: str = ""
+
+    @classmethod
+    def of(cls, report, reported):
+        image = report.get("image") if isinstance(report.get("image"), dict) else {}
+        links = [link for link in report.get("links") or [] if isinstance(link, dict)] \
+            if isinstance(report.get("links"), list) else []
+
+        def text(value):
+            return value if isinstance(value, str) else ""
+
+        def up(kind):
+            return any(link.get("kind") == kind and link.get("up") is True for link in links)
+
+        return cls(time=reported, image=text(image.get("name")), release=text(image.get("release")),
+                   commit=text(image.get("commit")), model=text(report.get("model")), wired=up(WIRED), wifi=up(WIFI),
+                   boot_order=text(report.get("boot_order")))
+
+    @property
+    def network_first(self):
+        """Whether the boot order starts with network boot; None when unknown."""
+        if not BOOT_ORDER.fullmatch(self.boot_order):
+            return None
+        return int(self.boot_order, 16) & 0xF == NETWORK_BOOT
+
+    @property
+    def pi3(self):
+        return self.model.startswith(PI3_MODEL) or self.image in netinstall_devices.PI3_IMAGES
+
+    @property
+    def links(self):
+        """LAN, Wi-Fi, both or none."""
+        return {(True, True): "LAN and Wi-Fi", (True, False): "LAN", (False, True): "Wi-Fi"}.get(
+            (self.wired, self.wifi), "none")
+
+
+@dataclass(frozen=True)
+class Key:
+    """An agent's key, by its fingerprint; never the key itself."""
+
+    fingerprint: str
+    hostname: str
+    macs: tuple
+    enrolled: str
+    status: str
+    reported: str
+
+
+@dataclass(frozen=True)
+class Running:
+    """What a device runs, and where the page learned it: agent or install record."""
+
+    image: str
+    release: str
+    commit: str
+    source: str
+
+
+@dataclass(frozen=True)
+class RolloutView:
+    """A rollout as the page shows it: never its token. reason is the
+    agent's refusal of "reboot for install", errors those of an invalid
+    rollout (which hold no value of it)."""
+
+    state: str
+    image: str
+    channel: str
+    errors: tuple = ()
+    reason: str = ""
+
+    @property
+    def cancellable(self):
+        return self.state in CANCELLABLE
+
+    @property
+    def replaceable(self):
+        return self.state in REPLACEABLE
+
+
+def rollout_view(rollout, recorded):
+    """The RolloutView of the Secret's rollouts.Rollout and the record's
+    rollouts.RolloutState for the device (each may be None); None without a
+    rollout in the Secret."""
+    if rollout is None:
+        return None
+    values = rollout.values if isinstance(rollout.values, dict) else {}
+    image = values.get("image") if isinstance(values.get("image"), str) else ""
+    channel = values.get("channel") if isinstance(values.get("channel"), str) else ""
+    if recorded is None or recorded.token_sha256 != rollout.identity:
+        # The server has not applied this rollout yet.
+        return RolloutView(REQUESTED, image, channel)
+    if recorded.state == rollouts.ARMED and recorded.agent is not None:
+        if recorded.agent.result == rollouts.ACCEPTED:
+            return RolloutView(REBOOTING, image, channel)
+        return RolloutView(rollouts.ARMED, image, channel, reason=recorded.agent.reason or "no reason given")
+    errors = recorded.errors if recorded.state == rollouts.INVALID else ()
+    return RolloutView(recorded.state, image, channel, errors=tuple(errors))
+
+
+@dataclass(frozen=True)
+class Device:
+    """A Pi as the page lists it. mac is its key in the device settings, or
+    empty for a Pi that only an agent knows, such as one flashed with Imager.
+    id names it on the page: its MAC with - for :, or agent- and its
+    smallest MAC so."""
+
+    id: str
+    mac: str
+    macs: tuple
+    hostname: str
+    view: ViewDevice
+    keys: tuple
+    report: Report
+    running: Running
+    reasons: tuple
+    rollout: RolloutView
+
+    @property
+    def installable(self):
+        """Whether it can be network installed."""
+        return not self.reasons
+
+    @property
+    def can_roll_out(self):
+        return self.installable and (self.rollout is None or self.rollout.replaceable)
+
+    def wipes_ao(self, image):
+        """Whether a rollout of image wipes AO's data: image is an AO image,
+        or the device runs one, by the agent, the install record or the
+        device settings."""
+        return (image in AO_IMAGES or (self.view is not None and self.view.image in AO_IMAGES)
+                or (self.running is not None and self.running.image in AO_IMAGES))
+
+
+def install_reasons(settings_state, view, report):
+    """Why a device can't be network installed; empty when it can. It can
+    when the device view lists it with valid settings, and the agent's last
+    report shows a Pi 4 with its wired link up and its boot order network
+    first."""
+    reasons = []
+    if view is None:
+        reasons.append("not in the device settings")
+    elif not view.valid or settings_state != devices_view.VALID:
+        reasons.append("its device settings are not valid")
+    if report is None:
+        reasons.append("no agent report")
+        return tuple(reasons)
+    if report.pi3:
+        reasons.append("a Raspberry Pi 3: network install is for the Pi 4 only")
+    elif report.model and not report.model.startswith(PI4_MODEL):
+        reasons.append("not a Raspberry Pi 4")
+    if not report.wired:
+        reasons.append("Wi-Fi only" if report.wifi else "no wired link up")
+    if report.network_first is None:
+        reasons.append("boot order unknown")
+    elif not report.network_first:
+        reasons.append("boot order not network first")
+    return tuple(reasons)
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    """Everything the page shows, read at one time."""
+
+    settings_state: str
+    devices: tuple
+    pending: tuple
+
+    def device(self, mac):
+        return next((device for device in self.devices if device.mac == mac), None)
+
+    def key(self, fingerprint):
+        return next((key for device in self.devices for key in device.keys if key.fingerprint == fingerprint),
+                    None) or next((key for key in self.pending if key.fingerprint == fingerprint), None)
+
+
+def _running(report, entry):
+    if report is not None and report.image:
+        return Running(report.image, report.release, report.commit, "agent")
+    if entry is not None and entry.done and entry.install is not None and entry.install.image:
+        install = entry.install
+        return Running(install.image, install.release, install.commit, "install record")
+    return None
+
+
+def build(settings_state, view, record, agent_map, decisions, rollout_map):
+    """The Snapshot of what the objects hold: view {MAC: ViewDevice}, the
+    InstallRecord read, agent_map {fingerprint: agents.Agent}, decisions
+    {fingerprint: approved or rejected}, rollout_map {MAC: rollouts.Rollout}."""
+    keys = {}
+    for fingerprint, agent in agent_map.items():
+        status = key_status(decisions.get(fingerprint), agent)
+        if status == REJECTED:
+            # The server drops it at its next round.
+            continue
+        keys[fingerprint] = Key(fingerprint, agent.hostname, tuple(agent.macs), agent.enrolled, status,
+                                agent.reported)
+
+    # The approved keys of each device of the settings, and of every other
+    # Pi, which only its agents know: keys that share a MAC are one Pi.
+    by_mac = {mac: [] for mac in view}
+    others = []
+    for fingerprint, key in sorted(keys.items()):
+        if key.status != APPROVED:
+            continue
+        mac = agent_device(agent_map[fingerprint], view)
+        if mac in by_mac:
+            by_mac[mac].append(key)
+            continue
+        group = next((group for group in others if set(group[0]) & set(key.macs)), None)
+        if group is None:
+            others.append((set(key.macs), [key]))
+        else:
+            group[0].update(key.macs)
+            group[1].append(key)
+
+    def report_of(device_keys):
+        latest = max((key for key in device_keys if agent_map[key.fingerprint].report is not None and key.reported),
+                     key=lambda key: key.reported, default=None)
+        return Report.of(agent_map[latest.fingerprint].report, latest.reported) if latest else None
+
+    devices = []
+    for mac, device_view in sorted(view.items(), key=lambda item: (item[1].hostname, item[0])):
+        device_keys = by_mac[mac]
+        report = report_of(device_keys)
+        macs = sorted({mac, *(m for key in device_keys for m in key.macs)})
+        recorded = record.rollouts.get(mac)
+        devices.append(Device(
+            id=record_key(mac), mac=mac, macs=tuple(macs), hostname=device_view.hostname, view=device_view,
+            keys=tuple(device_keys), report=report, running=_running(report, record.entries.get(mac)),
+            reasons=install_reasons(settings_state, device_view, report),
+            rollout=rollout_view(rollout_map.get(mac), recorded)))
+    for macs, device_keys in sorted(others, key=lambda group: min(group[0])):
+        report = report_of(device_keys)
+        hostname = max(device_keys, key=lambda key: key.enrolled).hostname
+        devices.append(Device(
+            id="agent-" + min(macs).replace(":", "-"), mac="", macs=tuple(sorted(macs)), hostname=hostname,
+            view=None, keys=tuple(device_keys), report=report, running=_running(report, None),
+            reasons=install_reasons(settings_state, None, report), rollout=None))
+    pending = tuple(sorted((key for key in keys.values() if key.status == PENDING),
+                           key=lambda key: (key.enrolled, key.fingerprint)))
+    return Snapshot(settings_state, tuple(devices), pending)
+
+
+class OnceLog:
+    """The log, but a line that repeats one already logged is left out: the
+    page reads the objects for every request, and a broken entry would
+    otherwise be logged each time."""
+
+    def __init__(self, log, limit=1024):
+        self.log, self.limit = log, limit
+        self.seen = set()
+        self.lock = threading.Lock()
+
+    def __call__(self, event, **fields):
+        line = json.dumps({"event": event, **fields}, sort_keys=True, default=str)
+        with self.lock:
+            if line in self.seen:
+                return
+            if len(self.seen) >= self.limit:
+                self.seen.clear()
+            self.seen.add(line)
+        self.log(event, **fields)
+
+
+class ReleaseList:
+    """The v* tags of the published releases, newest first, from GitHub
+    without credentials, kept for ttl seconds: {tag: image asset names}.
+    None when GitHub can't be reached and nothing was read before."""
+
+    def __init__(self, github, ttl=300, clock=time.monotonic, log=None):
+        self.github, self.ttl, self.clock, self.log = github, ttl, clock, log
+        self.tags, self.expires = None, None
+        self.lock = threading.Lock()
+
+    def get(self):
+        with self.lock:
+            now = self.clock()
+            if self.expires is not None and now < self.expires:
+                return self.tags
+            try:
+                releases = list_releases(self.github)
+            except ReleaseError as error:
+                if self.log:
+                    self.log("releases-unavailable", error=str(error))
+                # Try again in a minute; the last list read stays in use.
+                self.expires = now + min(self.ttl, 60)
+                return self.tags
+            published = [release for release in releases
+                         if not release.get("draft") and release.get("published_at")
+                         and netinstall_devices.CHANNEL.fullmatch(str(release.get("tag_name", "")))
+                         and str(release["tag_name"]).startswith("v")]
+            published.sort(key=lambda release: (release["published_at"], release.get("id", 0)), reverse=True)
+            self.tags = {
+                release["tag_name"]: frozenset(
+                    asset["name"] for asset in release.get("assets") or []
+                    if isinstance(asset, dict) and isinstance(asset.get("name"), str))
+                for release in published
+            }
+            self.expires = now + self.ttl
+            return self.tags
+
+
+class Control:
+    """Reads the objects and carries out the page's actions. user, in each
+    action, is the person's Authentik username, for the log."""
+
+    def __init__(self, kube, names, releases, log):
+        self.kube, self.names, self.releases = kube, names, releases
+        self.log = log
+        self.read_log = OnceLog(log)
+        self.record = InstallRecord(kube, names.install_record, self.read_log)
+        self.agents = AgentRecord(kube, names.agents, self.read_log)
+        self.approvals = Approvals(kube, names.approvals, self.read_log)
+        # One action at a time: the page has one replica.
+        self.lock = threading.Lock()
+
+    # -------------------------------------------------------------- reading
+
+    def snapshot(self):
+        """The Snapshot of the objects now; KubernetesError when the API
+        can't tell."""
+        return self._read()[0]
+
+    def _read(self):
+        """The Snapshot, and the rollouts Secret's object for a write (None
+        when it is missing). The Secret holds the install tokens: it never
+        leaves this class."""
+        settings_state, view = parse_view(self.kube.get_configmap(self.names.devices_view), self.read_log)
+        self.record.load()
+        self.agents.load()
+        decisions = self.approvals.read()
+        try:
+            secret = self.kube.get_secret(self.names.rollouts)
+        except KubernetesError as error:
+            if error.status != 404:
+                raise
+            secret = None
+        rollout_map = rollouts.parse(secret, self.read_log) if secret is not None else {}
+        return build(settings_state, view, self.record, self.agents.agents, decisions, rollout_map), secret
+
+    def channels(self):
+        """The channels a rollout may choose: latest, nightly and the v* tags
+        GitHub lists, newest first; and whether GitHub's list is known."""
+        tags = self.releases.get()
+        return CHANNELS + tuple(tags or ()), tags is not None
+
+    # ---------------------------------------------------------------- keys
+
+    def approve(self, fingerprint, user):
+        self._decide(fingerprint, APPROVED, (PENDING,), "approved", user)
+
+    def reject(self, fingerprint, user):
+        self._decide(fingerprint, REJECTED, (PENDING,), "rejected", user)
+
+    def forget(self, fingerprint, user):
+        """Forget an approved key: the server drops it and refuses it from
+        then on, so the device enrolls with a new key."""
+        self._decide(fingerprint, REJECTED, (APPROVED,), "forgotten", user)
+
+    def _decide(self, fingerprint, decision, from_status, what, user):
+        if not isinstance(fingerprint, str) or not agents.FINGERPRINT.fullmatch(fingerprint):
+            raise Refused(HTTPStatus.BAD_REQUEST, "that is not a key fingerprint")
+        with self.lock:
+            key = self.snapshot().key(fingerprint)
+            if key is None or key.status not in from_status:
+                raise Refused(HTTPStatus.CONFLICT, f"the key is not {' or '.join(from_status)} any more; reload the page")
+            for _ in range(3):
+                configmap = self._get(self.kube.get_configmap, self.names.approvals, "ConfigMap")
+                configmap["data"] = {**(configmap.get("data") or {}), fingerprint: decision}
+                try:
+                    self.kube.replace_configmap(configmap)
+                except Conflict:
+                    continue
+                self.log("key", fingerprint=fingerprint, decision=what, user=user, macs=list(key.macs))
+                return
+            raise Refused(HTTPStatus.CONFLICT, "the approvals kept changing; try again")
+
+    # ------------------------------------------------------------ rollouts
+
+    def check_rollout(self, snapshot, mac, image, channel):
+        """The Device that may get a rollout of image from channel; Refused
+        with the reason otherwise."""
+        device = snapshot.device(mac) if isinstance(mac, str) else None
+        if device is None:
+            raise Refused(HTTPStatus.NOT_FOUND, "no such device in the device settings")
+        if not device.installable:
+            raise Refused(HTTPStatus.CONFLICT, f"{device.hostname} can't be network installed: "
+                                               f"{'; '.join(device.reasons)}")
+        if device.rollout is not None and not device.rollout.replaceable:
+            if device.rollout.cancellable:
+                raise Refused(HTTPStatus.CONFLICT, f"{device.hostname} has a rollout {device.rollout.state}; "
+                                                   "cancel it first")
+            raise Refused(HTTPStatus.CONFLICT, f"{device.hostname} is installing; wait until it is done or failed")
+        if image not in IMAGES:
+            raise Refused(HTTPStatus.BAD_REQUEST, f"choose one of the images {', '.join(IMAGES)}")
+        if not isinstance(channel, str) or not netinstall_devices.CHANNEL.fullmatch(channel):
+            raise Refused(HTTPStatus.BAD_REQUEST, "choose a channel: a v* tag, latest or nightly")
+        if channel not in CHANNELS:
+            tags = self.releases.get()
+            if tags is None:
+                raise Refused(HTTPStatus.SERVICE_UNAVAILABLE, "GitHub's list of releases can't be read; "
+                                                              "choose latest or nightly, or try again later")
+            if channel not in tags:
+                raise Refused(HTTPStatus.BAD_REQUEST, f"there is no published release {channel}")
+            if f"{image}.img.xz" not in tags[channel]:
+                raise Refused(HTTPStatus.BAD_REQUEST, f"release {channel} has no {image}")
+        return device
+
+    def start_rollout(self, mac, image, channel, wiped, hostname, user):
+        """Write a new rollout for the device: image, channel and a new
+        install_token, which nothing returns. wiped is the person's
+        confirmation that the disk is wiped; hostname, for the AO images,
+        the device's host name as they typed it."""
+        with self.lock:
+            snapshot, secret = self._read()
+            device = self.check_rollout(snapshot, mac, image, channel)
+            if not wiped:
+                raise Refused(HTTPStatus.BAD_REQUEST, "confirm that the rollout wipes the disk")
+            if device.wipes_ao(image) and hostname != device.hostname:
+                raise Refused(HTTPStatus.BAD_REQUEST, f"type the device's host name to confirm that {AO_DATA} "
+                                                      "is wiped")
+            token = secrets.token_urlsafe(TOKEN_BYTES)
+            if not netinstall_devices.INSTALL_TOKEN.fullmatch(token):
+                raise RuntimeError("the new install_token does not meet the device settings' rules")
+            value = json.dumps({"image": image, "channel": channel, "install_token": token}, sort_keys=True)
+            self._write_rollout(secret, mac, base64.b64encode(value.encode()).decode())
+            self.log("rollout-requested", device=mac, hostname=device.hostname, image=image, channel=channel,
+                     user=user)
+
+    def cancel_rollout(self, mac, user):
+        with self.lock:
+            snapshot, secret = self._read()
+            device = snapshot.device(mac) if isinstance(mac, str) else None
+            if device is None or device.rollout is None:
+                raise Refused(HTTPStatus.CONFLICT, "the device has no rollout; reload the page")
+            if not device.rollout.cancellable:
+                raise Refused(HTTPStatus.CONFLICT, f"the rollout is {device.rollout.state}: a rollout can't be "
+                                                   "cancelled once it is installing")
+            self._write_rollout(secret, mac, None)
+            self.log("rollout-cancelled", device=mac, hostname=device.hostname, state=device.rollout.state,
+                     user=user)
+
+    def _write_rollout(self, secret, mac, value):
+        """Set the device's value in the rollouts Secret's object as it was
+        read (None removes it); Refused when someone changed it since."""
+        if secret is None:
+            raise Refused(HTTPStatus.SERVICE_UNAVAILABLE, f"the Secret {self.names.rollouts} is missing; "
+                                                          "the chart creates it")
+        secret = dict(secret)
+        data = dict(secret.get("data") or {})
+        if value is None:
+            data.pop(record_key(mac), None)
+        else:
+            data[record_key(mac)] = value
+        secret["data"] = data
+        try:
+            self.kube.replace_secret(secret)
+        except Conflict:
+            raise Refused(HTTPStatus.CONFLICT, "the rollouts changed meanwhile; reload the page and try again") \
+                from None
+
+    def _get(self, get, name, kind):
+        try:
+            return get(name)
+        except KubernetesError as error:
+            if error.status == 404:
+                raise Refused(HTTPStatus.SERVICE_UNAVAILABLE, f"the {kind} {name} is missing; the chart creates it") \
+                    from None
+            raise

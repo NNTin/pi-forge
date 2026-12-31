@@ -92,7 +92,7 @@ class RepositoryTest(unittest.TestCase):
         directories = run_tests.test_directories()
         self.assertEqual(
             [str(d.relative_to(ROOT)) for d in directories],
-            ["netinstall/chart", "netinstall/server", "os/nixos/tests", "os/raspios/tests", "shared"],
+            ["netinstall/chart", "netinstall/control", "netinstall/server", "os/nixos/tests", "os/raspios/tests", "shared"],
         )
         tests = [*ROOT.glob("shared/**/test_*.py"), *ROOT.glob("os/**/test_*.py"), *ROOT.glob("netinstall/**/test_*.py")]
         self.assertTrue(tests)

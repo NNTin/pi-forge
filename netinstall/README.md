@@ -574,7 +574,7 @@ request but the challenge is signed with the device's ed25519 key:
 | --- | --- | --- |
 | `GET /agent/challenge` | none | `200`, a challenge |
 | `POST /agent/enroll` | `{"public_key": "…", "macs": ["dc:a6:32:…"], "hostname": "…", "proof": "…"}`, `proof` optional, at most 4 KiB | `200` `{"status": "approved"}` or `{"status": "pending"}`; `403` `{"status": "rejected"}`; `409` when an enrolled key names other MACs; `429` when 20 keys are pending, or too many enrollments without a proof come at once: new keys, and changes of pending keys (a burst of 5, then one per 10 s) |
-| `POST /agent/report` | Any of `image` and each of `links` (objects of up to 16 short values), `boot_order`, `uptime` (seconds) and `agent_version`, at most 8 KiB | `204`; `429` for more than one report per 10 s |
+| `POST /agent/report` | Any of `image` and each of `links` (objects of up to 16 short values), `model`, `boot_order`, `uptime` (seconds) and `agent_version`, at most 8 KiB | `204`; `429` for more than one report per 10 s |
 | `GET /agent/commands` | none | `200` `{"commands": [{"id": "…", "command": "reboot-for-install"}]}`, or no commands |
 | `POST /agent/commands` | `{"id": "…", "result": "accepted"}`, or `"refused"` with a `reason`, at most 1 KiB | `204`; `409` when the id is not the command of the device's rollout |
 
@@ -602,6 +602,10 @@ answers are JSON and unsigned. Nothing secret goes either way but the proof, whi
 - **Commands.** The only command is "reboot for install", for an approved key whose device has an `armed`
   [rollout](#rollouts); its id is the SHA-256 of the rollout's token. The agent's answer goes into the rollout's state
   in the record, `"agent": {"result": "accepted", "reason": null, "time": "…"}`, and a refusal with its reason.
+- **What the control page reads of a report.** `image`: `name`, `release` (a `v*` tag or `nightly`) and `commit`;
+  `model`, the board as `/proc/device-tree/model` names it, such as `Raspberry Pi 4 Model B Rev 1.1`; `links`, each with
+  `kind` (`wired` or `wifi`) and `up` (`true` or `false`), and no network name; `boot_order`, the EEPROM's
+  `BOOT_ORDER` such as `0xf412`. Network first is a lowest digit of 2. The page ignores everything else in a report.
 - **Logs.** One line per request, with the key's fingerprint and status, the MACs and host name of an enrollment,
   whether it carried a valid proof, and the device and result of a command; never the proof.
 

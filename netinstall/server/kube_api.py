@@ -1,7 +1,8 @@
-"""A minimal Kubernetes API client: get and replace a ConfigMap, get a Secret.
+"""A minimal Kubernetes API client: get and replace a ConfigMap or a Secret.
 
-The server needs nothing else of the API (the chart's Role allows exactly
-these, on its own objects by name), so this is the standard library over
+The server and the control page need nothing else of the API (the chart's
+Roles allow exactly what each uses, on its objects by name), so this is the
+standard library over
 HTTPS with the pod's service account, not a client library. The token is
 read for every request: the kubelet rotates it. Errors never hold an
 object's data.
@@ -61,6 +62,11 @@ class Kubernetes:
 
     def get_secret(self, name):
         return self._request("GET", self._path("secrets", name))
+
+    def replace_secret(self, secret):
+        """PUT the Secret; with metadata.resourceVersion, Conflict when
+        someone else changed it in between."""
+        return self._request("PUT", self._path("secrets", secret["metadata"]["name"]), secret)
 
     def get_configmap(self, name):
         return self._request("GET", self._configmap_path(name))

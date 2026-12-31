@@ -13,8 +13,9 @@ for the repository NNTin/pi-forge and the namespace pi-forge:
     GET /download/TAG/NAME                        a release asset
     GET, PUT /api/v1/namespaces/pi-forge/configmaps/NAME
     GET, PUT /api/v1/namespaces/pi-forge/secrets/NAME   PUT creates or replaces
-                                                        it, as the control page
-                                                        writes the rollouts
+                                                        it; with a resourceVersion
+                                                        that is not the current
+                                                        one, 409
 
 --release adds a release with small stand-ins for the four Pi 4 images, its
 SHA256SUMS and its two Imager manifests; --configmap adds an empty one.
@@ -238,6 +239,14 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if secret:
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                current = fakes.secrets.get(secret.group(1))
+                version = (body.get("metadata") or {}).get("resourceVersion")
+                if current is not None and version is not None and version != current["metadata"]["resourceVersion"]:
+                    self.json(HTTPStatus.CONFLICT, {"kind": "Status", "message": "the object has been modified"})
+                    return
+                # Without a resourceVersion, PUT replaces it whatever it holds.
+                previous = int(current["metadata"].get("resourceVersion", "0")) if current else 0
+                body.setdefault("metadata", {})["resourceVersion"] = str(previous + 1)
                 fakes.secrets[secret.group(1)] = body
                 self.json(HTTPStatus.OK, body)
                 return
