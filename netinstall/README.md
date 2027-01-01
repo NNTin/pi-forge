@@ -21,10 +21,12 @@ To set it up:
 3. Install [the chart](#the-chart) on a node of the Pi's LAN segment, and keep it [LAN only](#trust).
 4. Add the device to [the device settings](#the-device-settings) and reboot it.
 
+To see the Pis and roll out new images from a browser, add [the control page](control/README.md).
+
 | Path | What it is |
 | --- | --- |
 | `server/` | The container image: Alpine with dnsmasq 2.91, Python with PyYAML, the server and the installer |
-| `control/` | The [control page](#the-control-page)'s image: Alpine with Python, the page and the server's modules it reads the objects with |
+| `control/` | The [control page](control/README.md)'s image: Alpine with Python, the page and the server's modules it reads the objects with |
 | `agent/` | [The agent](#the-agent) `pi-forge-agent`, in every image: Go, standard library only |
 | `chart/` | The Helm chart `pi-forge-netinstall` |
 | `devices.example.yaml` | The device settings of the Secret, with placeholders only: [The device settings](#the-device-settings) |
@@ -251,78 +253,10 @@ device Secret comes from pi-forge: [`apply`](#the-device-settings) creates and u
 ## The control page
 
 The control page ([#88](https://github.com/NNTin/pi-forge/issues/88)) lists every Pi and starts
-[rollouts](#rollouts). It runs in its own pod when the chart's `control.enabled` is set, and is the only part of
-pi-forge reachable from the internet: it reads no device secret and talks to no Pi. Devices use the LAN
-[device API](#the-device-api); the page and the netinstall server share only the Kubernetes objects below.
-
-- **Where it runs.** One replica, `strategy: Recreate`, as `nobody` (65534) with a read-only root file system, no
-  privilege escalation, every capability dropped, the `RuntimeDefault` seccomp profile and no volume of its own. No
-  `hostNetwork`: the Service `<release>-control` is `ClusterIP` on `control.port`. The chart makes no Ingress,
-  HTTPRoute or NetworkPolicy. On NNTin's cluster the route `pi-forge.nntin.xyz`, Authentik's forward-auth, the
-  tunnel, DNS and the NetworkPolicy that admits only Traefik to the pod are lair's
-  ([NNTin/lair.nntin.xyz#37](https://github.com/NNTin/lair.nntin.xyz/issues/37)).
-- **Its objects.** Its service account `<release>-control` may get the [device view](#the-device-view), the install
-  record and the agents, and get and update the approvals and the Secret `<release>-rollouts`, each by name, and
-  nothing else: never the device Secret, which holds password hashes, Wi-Fi settings, SSH keys and install tokens. It
-  reads the release list from the GitHub API without credentials, as the server does, and keeps it for 5 minutes.
-- **People.** The page trusts only the headers `X-authentik-username` and `X-authentik-groups` (groups separated by
-  `|`) that Traefik adds after Authentik's forward-auth, and requires the group `control.group` or `authentik Admins`.
-  It refuses a request without them, with either twice, or without the group. Only `GET /healthz`, for the probes, needs
-  no identity.
-- **CSRF.** Every form it accepts, the only requests that change anything, needs the `Origin`
-  `https://<control.publicHost>` and the form's token, an HMAC of the username with a key that the pod makes at start:
-  after a restart, reload the page. Every answer has a Content-Security-Policy without scripts, and `Referrer-Policy: same-origin`: under `no-referrer` a browser sends the page's own forms with `Origin: null`, which the page refuses ([#90](https://github.com/NNTin/pi-forge/issues/90)).
-- **Each Pi** shows its host name and MACs, its links (LAN, Wi-Fi, both) and boot order (such as `0xf412, network
-  first`) from its agent's last report, the image, release and commit it runs from the agent or else from the install
-  record, the last check-in, and whether it can be network installed. It can when the device view lists it with valid
-  settings and the agent's last report shows a Raspberry Pi 4 by its `model` (`Raspberry Pi 4 …`), a wired link up and
-  the boot order network first. Otherwise the page says why: not in the device settings, its settings not valid, no
-  agent report, no agent report since its last install, a Pi 3, not a Pi 4 or the board model unknown (a report
-  without `model`), Wi-Fi only or no wired link up, boot order unknown or not network first. Pis that only an agent
-  knows, such as one flashed with Imager, are listed too; keys that share a MAC are one Pi.
-- **A report from before the last install** describes the system that the install wiped, such as after a rollout to
-  an image without the agent, or with it off. The page then takes the image from the install record, shows the links
-  and the boot order as unknown and the last check-in as "before its last install", and offers no rollout until the new
-  system's agent reports ([measured](#control-page-test-on-the-spare-pi-4)).
-- **Keys.** Pending keys show their fingerprints, to approve or reject: compare it with the one the agent printed.
-  Forgetting an approved key rejects it, so the server drops it and refuses it from then on; the device enrolls again
-  with a new key.
-- **Rollouts.** For a device that can be network installed, choose one of the four Pi 4 images and a channel: `latest`,
-  `nightly` or a published `v*` release that has the image. The page warns that the disk is wiped and asks to confirm;
-  when the image is an AO image or the device runs one, the warning names `/var/lib/ao` and the page asks for the
-  device's host name. It then writes the image, the channel and a new random `install_token` (`token_urlsafe(32)`,
-  43 characters) into the rollouts Secret, and never shows, returns or logs the token. The rollout shows as
-  *requested* until the server applies it, then *armed*, *rebooting* once the agent accepted "reboot for install"
-  (or armed with the agent's reason for a refusal), *installing*, and *done*, *failed*, *superseded* or *invalid*
-  with its errors.
-- **Wi-Fi with a rollout** ([#104](https://github.com/NNTin/pi-forge/issues/104)). The confirmation has optional
-  fields for the device's Wi-Fi for this install: the network name, the passphrase (empty for an open network) and
-  the country, as Imager asks for them. Left empty, the install keeps the Wi-Fi of the device settings. They go in
-  the form's POST body only, never in a URL, and are checked as the device settings check `wifi`. The page writes
-  them into the rollout, as `wifi`, and never shows, returns or logs them: the device shows only "Wi-Fi: set with
-  this rollout", without the network name, and the log only `"wifi": true`. This is the one device secret the page
-  handles: it writes it into the rollouts Secret, which it also reads for the rollouts' state, and never renders it.
-  It still never reads the device Secret.
-- **Cancel** removes a rollout that is requested, armed, rebooting or invalid, never one that is installing or later:
-  removing a rollout returns the device to its settings. The page decides that from the record it reads; an install
-  that the server hands out between that read and the write is cancelled all the same. A new rollout replaces one that
-  is done, failed, superseded or invalid; one that is requested, armed or rebooting is cancelled first.
-- **Logs.** One JSON line per request with the method, path, status and user, and one per change: the key and its
-  decision, or the device, image and channel of a rollout. No token, password hash, Wi-Fi setting or key.
-
-Enable it in the values, here with placeholders:
-
-```yaml
-control:
-  enabled: true
-  publicHost: pi-forge.example.org
-  group: pi-forge-admins
-```
-
-`control/pi_forge_control.py serve` runs the page; `control_state.py` reads and writes the objects with the server's
-`kube_api.py`, `install_state.py`, `agents.py`, `rollouts.py`, `devices_view.py` and `releases.py`, and
-`control_web.py` serves it. The image build copies them: `docker build --build-context server=netinstall/server
---build-context shared=shared netinstall/control`.
+[rollouts](#rollouts) from the browser. It runs in its own pod when the chart's `control.enabled` is set, and is the
+only part of pi-forge reachable from the internet: it reads no device secret and talks to no Pi. Devices use the LAN
+[device API](#the-device-api). How to use it, provision and enroll devices, which Pis can get a rollout, the agent's
+opt-in and the security model: [control/README.md](control/README.md).
 
 ## The device settings
 
@@ -438,6 +372,9 @@ Keep the device settings like any credential: the Secret, the file it comes from
 hash is readable by the whole LAN, so leave `password_hash` out, and sign in with an SSH key, unless the account needs a
 password. The images and the installer hold no secrets and no device identity; every install gets its own SSH host
 keys at first boot.
+
+The control page, the device API and the Kubernetes objects between them: [security
+model](control/README.md#security-model).
 
 ## Tested hardware
 
@@ -1127,7 +1064,7 @@ Every install took one attempt. L2 and L4 ran with the Pi's internet blocked.
   `pi-forge-nixos-emeet-rpi4 nightly`. After L2, whose v0.3.1 image has no agent, the page kept showing the wiped
   system's image from its last report, with network install "yes" and a rollout form. The install record had the
   right image, release and commit. Fixed: a report from before the last install is now
-  [stale](#the-control-page).
+  [stale](control/README.md#using-the-page).
 - **Settings win.** L3's new `install_token` in the device settings marked L2's finished rollout *superseded* within
   the server's next read, as [rollouts](#rollouts) describe.
 

@@ -42,7 +42,7 @@ when the control page asks. It is **off** until you enable it, with a network
 install that sets `agent: {enabled: true}` or with
 `sudo pi-forge-agent enroll http://<server>:8067`: until then nothing of it
 runs, and the image holds no key or setting of it. Each device makes its own
-key. See [The agent](netinstall/README.md#the-agent).
+key. See [The agent](netinstall/control/README.md#the-agent).
 
 The images contain no device credentials, Wi-Fi configuration, SSH private
 keys or tunnel credentials. Configure a unique username, Wi-Fi and SSH public
@@ -89,6 +89,14 @@ write, to the Pi's SD card or USB drive. It was tested on one Pi 4, onto its SD
 card; Raspberry Pi 3 is not supported. Requirements, the boot order, the device
 settings, the Helm chart and the known limitations are in
 [netinstall/README.md](netinstall/README.md).
+
+The [control page](netinstall/control/README.md), behind Authentik, lists the
+pi-forge Pis on the LAN, with the image each runs, its links and its last
+check-in, and rolls out new images to the Pi 4s that can be network installed.
+A rollout wipes the disk, AO's data in `/var/lib/ao` included. Its guide covers
+provisioning the device settings, enrolling Pis, rollouts, the agent and the
+security model; it was tested on one Pi 4, over LAN, on Wi-Fi only and without
+internet access.
 
 ## Website
 
