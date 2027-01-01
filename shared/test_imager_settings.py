@@ -407,10 +407,22 @@ class RegistryTest(unittest.TestCase):
     def test_the_secrets_are_write_only_and_the_keys_a_fact(self):
         secrecy = {name: s.secrecy for name, s in registry.SETTINGS.items()}
         self.assertEqual({n for n, s in secrecy.items() if s == registry.WRITE_ONLY}, {"password", "wifi_password"})
-        self.assertEqual({n for n, s in secrecy.items() if s == registry.FACT}, {"ssh_authorized_keys"})
+        self.assertEqual({n for n, s in secrecy.items() if s == registry.FACT}, {"ssh_authorized_keys", "wifi_open"})
         for setting in registry.SETTINGS.values():
             with self.subTest(setting=setting.name):
                 self.assertEqual(setting.field.kind == registry.SECRET, setting.secrecy == registry.WRITE_ONLY)
+
+    def test_no_field_of_a_secret_is_shown(self):
+        # A consumer that shows each SHOWN setting's value by its field must
+        # never show a write-only one: a setting that shares a secret's field
+        # says only whether it is set.
+        secret_fields = {field for s in registry.SETTINGS.values() if s.secrecy == registry.WRITE_ONLY
+                         for field in (s.devices_field, s.rollout_field)}
+        self.assertEqual(secret_fields, {"user.password_hash", "wifi.password"})
+        for setting in registry.SETTINGS.values():
+            with self.subTest(setting=setting.name):
+                if {setting.devices_field, setting.rollout_field} & secret_fields:
+                    self.assertIn(setting.secrecy, (registry.WRITE_ONLY, registry.FACT))
 
     def test_the_interfaces_are_for_raspberry_pi_os_only(self):
         for name in INTERFACES:

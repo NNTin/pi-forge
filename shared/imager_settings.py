@@ -43,7 +43,8 @@ STATUSES = (SUPPORTED, EXCLUDED, UNPORTED)
 
 # Secrecy: what the page and the device view may show of a setting's value.
 SHOWN = "shown"
-# Only whether it is set, or for SSH keys their fingerprints.
+# Only whether it is set, or for SSH keys their fingerprints. A setting whose
+# field is a secret's (the open network, of wifi.password) is a fact too.
 FACT = "fact"
 # Never shown, pre-filled, returned or logged: it is only ever written.
 WRITE_ONLY = "write_only"
@@ -380,7 +381,8 @@ _SETTINGS = (
         name="wifi_open", label="Open Wi-Fi network", page="WifiCustomizationStep",
         imager_keys=("wifiMode",), gate=EVERY, init_formats=BOTH,
         field=Field(BOOLEAN, ("a network without a passphrase: wifi.password left out",)),
-        secrecy=SHOWN, devices_field="wifi.password", rollout_field="wifi.password",
+        # Only whether wifi.password is set: the field is the passphrase's.
+        secrecy=FACT, devices_field="wifi.password", rollout_field="wifi.password",
         explanation="The network has no passphrase (Imager's wifiMode open).",
         default="off: the network has a passphrase",
         raspberry_pi_os="NetworkManager joins the network without a passphrase",
