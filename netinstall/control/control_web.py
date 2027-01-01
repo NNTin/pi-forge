@@ -167,7 +167,7 @@ class App:
         if snapshot.devices:
             rows = "".join(self.device_row(user, device, channels) for device in snapshot.devices)
             parts.append("<table><thead><tr><th>Host name</th><th>MACs</th><th>Links</th><th>Running</th>"
-                         "<th>Last check-in</th><th>Network install</th><th>Rollout</th><th>Keys</th></tr></thead>"
+                         "<th>Boot order</th><th>Last check-in</th><th>Network install</th><th>Rollout</th><th>Keys</th></tr></thead>"
                          f"<tbody>{rows}</tbody></table>")
         else:
             parts.append('<p class="muted">No devices: none in the device settings, and no approved agent.</p>')
@@ -188,7 +188,11 @@ class App:
 
     def device_row(self, user, device, channels):
         report = device.report
-        links = report.links if report else "unknown"
+        links = report.links if report and not device.stale else "unknown"
+        boot_order = "unknown"
+        if report and not device.stale and report.network_first is not None:
+            boot_order = report.boot_order + (", network first" if report.network_first else ", not network first")
+        checked_in = report.time + (" (before its last install)" if device.stale else "") if report else "never"
         running = "unknown"
         if device.running:
             commit = f", <code>{h(device.running.commit[:12])}</code>" if device.running.commit else ""
@@ -200,7 +204,7 @@ class App:
             + self.form(user, "/keys/forget", {"fingerprint": key.fingerprint}, "Forget") + "</div>"
             for key in device.keys) or '<span class="muted">none</span>'
         return (f'<tr id="{h(device.id)}"><td>{h(device.hostname or "unknown")}</td><td>{h(", ".join(device.macs))}</td>'
-                f"<td>{h(links)}</td><td>{running}</td><td>{h(report.time if report else 'never')}</td>"
+                f"<td>{h(links)}</td><td>{running}</td><td>{h(boot_order)}</td><td>{h(checked_in)}</td>"
                 f"<td>{install}</td><td>{self.rollout_cell(user, device, channels)}</td><td>{keys}</td></tr>")
 
     def rollout_cell(self, user, device, channels):

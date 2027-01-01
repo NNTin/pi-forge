@@ -785,6 +785,26 @@ jobs:
             fi
           done
 
+      # pi-forge#90: the steps above set Origin by hand, as no browser does. Under
+      # Referrer-Policy no-referrer a browser sends "Origin: null" and the page
+      # refused every form (pi-forge#107). Post the forms from Chrome itself.
+      - name: Post the page's forms from a browser
+        run: |
+          set -euo pipefail
+          fake=$RUNNER_TEMP/fake
+          python3 -m venv "$RUNNER_TEMP/browser"
+          "$RUNNER_TEMP/browser/bin/pip" install --quiet --require-hashes --only-binary :all: \
+            -r netinstall/control/browser/requirements.txt
+          google-chrome --version
+          "$RUNNER_TEMP/browser/bin/python" netinstall/control/browser/check.py --channel chrome \
+            http://127.0.0.1:8080 pi-forge.example.org dc:a6:32:00:00:01
+          curl -fsS --cacert "$fake/account/ca.crt" -H 'Authorization: Bearer fake-token' \
+              "https://$ADDRESS:8443/api/v1/namespaces/pi-forge/secrets/netinstall-rollouts" |
+            jq -e '(.data // {}) | has("dc-a6-32-00-00-01") | not'
+          docker logs control >control.log 2>&1
+          test "$(grep -F '"event": "rollout-requested"' control.log | grep -cF '"image": "pi-forge-nixos-ao-rpi4"')" = 1
+          test "$(grep -cF '"event": "rollout-cancelled"' control.log)" = 3
+
       - name: Stop the page
         if: always()
         run: |

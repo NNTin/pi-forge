@@ -72,10 +72,13 @@ type linuxSystem struct {
 	Addresses func(name string) ([]string, error)
 	// Run runs a program and returns what it printed.
 	Run func(ctx context.Context, name string, args ...string) ([]byte, error)
+	// PermanentMAC is the hardware's own address of an interface; nil
+	// where it can't be read.
+	PermanentMAC func(name string) (string, error)
 }
 
 func newLinuxSystem() *linuxSystem {
-	return &linuxSystem{Root: "/", Addresses: interfaceAddresses, Run: runProgram}
+	return &linuxSystem{Root: "/", Addresses: interfaceAddresses, Run: runProgram, PermanentMAC: permanentMAC}
 }
 
 func (s *linuxSystem) file(path string) string { return filepath.Join(s.Root, path) }
@@ -148,9 +151,7 @@ func (s *linuxSystem) Links() ([]Link, error) {
 		if s.exists(base+"/wireless") || s.exists(base+"/phy80211") {
 			link.Kind = linkWiFi
 		}
-		if mac, err := s.read(base + "/address"); err == nil {
-			link.MAC = strings.ToLower(strings.TrimSpace(mac))
-		}
+		link.MAC = s.mac(name)
 		link.Up = s.linkUp(base)
 		if link.Up {
 			addresses, err := s.Addresses(name)
@@ -168,6 +169,37 @@ func (s *linuxSystem) Links() ([]Link, error) {
 		return links[i].Name < links[j].Name
 	})
 	return links, nil
+}
+
+// mac is the hardware's own MAC of an interface, or "" without one. The
+// address in use is that one unless addr_assign_type says that it was set
+// or is random: NetworkManager gives Wi-Fi a random address while it scans
+// (pi-forge#90). A key keeps the MACs of its first enrollment, so a passing
+// address would name the device by a MAC that is gone after the next boot.
+func (s *linuxSystem) mac(name string) string {
+	base := "/sys/class/net/" + name
+	address, err := s.read(base + "/address")
+	if err != nil {
+		return ""
+	}
+	address = strings.ToLower(strings.TrimSpace(address))
+	kind, _ := s.read(base + "/addr_assign_type")
+	switch strings.TrimSpace(kind) {
+	case "1", "3":
+		// NET_ADDR_RANDOM, NET_ADDR_SET: not the hardware's.
+	default:
+		// NET_ADDR_PERM, NET_ADDR_STOLEN, or a kernel that doesn't say.
+		return address
+	}
+	if s.PermanentMAC == nil {
+		return ""
+	}
+	permanent, err := s.PermanentMAC(name)
+	permanent = strings.ToLower(permanent)
+	if err != nil || !macPattern.MatchString(permanent) || permanent == "00:00:00:00:00:00" {
+		return ""
+	}
+	return permanent
 }
 
 func (s *linuxSystem) exists(path string) bool {

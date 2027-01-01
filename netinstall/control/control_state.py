@@ -269,7 +269,9 @@ class Device:
     """A Pi as the page lists it. mac is its key in the device settings, or
     empty for a Pi that only an agent knows, such as one flashed with Imager.
     id names it on the page: its MAC with - for :, or agent- and its
-    smallest MAC so."""
+    smallest MAC so. stale says that report, the agent's last, came before
+    the device's last install finished: it describes the system that the
+    install replaced, so neither running nor reasons use it."""
 
     id: str
     mac: str
@@ -281,6 +283,7 @@ class Device:
     running: Running
     reasons: tuple
     rollout: RolloutView
+    stale: bool = False
 
     @property
     def installable(self):
@@ -318,18 +321,20 @@ def check_wifi(wifi):
     return value
 
 
-def install_reasons(settings_state, view, report):
+def install_reasons(settings_state, view, report, stale=False):
     """Why a device can't be network installed; empty when it can. It can
     when the device view lists it with valid settings, and the agent's last
     report shows a Pi 4 by its model, with its wired link up and its boot
-    order network first. A report without a model can't show a Pi 4."""
+    order network first. A report without a model can't show a Pi 4. stale:
+    the agent's last report came before the device's last install, and
+    report is None."""
     reasons = []
     if view is None:
         reasons.append("not in the device settings")
     elif not view.valid or settings_state != devices_view.VALID:
         reasons.append("its device settings are not valid")
     if report is None:
-        reasons.append("no agent report")
+        reasons.append("no agent report since its last install" if stale else "no agent report")
         return tuple(reasons)
     if report.pi3:
         reasons.append("a Raspberry Pi 3: network install is for the Pi 4 only")
@@ -361,6 +366,14 @@ class Snapshot:
     def key(self, fingerprint):
         return next((key for device in self.devices for key in device.keys if key.fingerprint == fingerprint),
                     None) or next((key for key in self.pending if key.fingerprint == fingerprint), None)
+
+
+def _stale(report, entry):
+    """Whether report came before the last install that the record holds as
+    done: from the system that install wiped. Both are the server's times,
+    in the same format."""
+    finished = entry.install.finished if entry is not None and entry.done and entry.install is not None else ""
+    return bool(report is not None and finished and report.time and report.time < finished)
 
 
 def _running(report, entry):
@@ -414,11 +427,14 @@ def build(settings_state, view, record, agent_map, decisions, rollout_map):
         report = report_of(device_keys)
         macs = sorted({mac, *(m for key in device_keys for m in key.macs)})
         recorded = record.rollouts.get(mac)
+        entry = record.entries.get(mac)
+        stale = _stale(report, entry)
+        current = None if stale else report
         devices.append(Device(
             id=record_key(mac), mac=mac, macs=tuple(macs), hostname=device_view.hostname, view=device_view,
-            keys=tuple(device_keys), report=report, running=_running(report, record.entries.get(mac)),
-            reasons=install_reasons(settings_state, device_view, report),
-            rollout=rollout_view(rollout_map.get(mac), recorded)))
+            keys=tuple(device_keys), report=report, running=_running(current, entry),
+            reasons=install_reasons(settings_state, device_view, current, stale),
+            rollout=rollout_view(rollout_map.get(mac), recorded), stale=stale))
     for macs, device_keys in sorted(others, key=lambda group: min(group[0])):
         report = report_of(device_keys)
         hostname = max(device_keys, key=lambda key: key.enrolled).hostname
