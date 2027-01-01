@@ -1190,6 +1190,12 @@ client above send `Origin` themselves. Measured with Chromium 161 against a page
 sends `Origin: null`, `same-origin` the page's origin. Fixed in
 [#107](https://github.com/NNTin/pi-forge/pull/107): `Referrer-Policy: same-origin`.
 
+The control page's container test in `netinstall.yml` now also posts the forms from Chrome
+([`control/browser_check.py`](control/browser_check.py)): the browser loads `https://pi-forge.example.org/`, a route
+hands each request to the page with the browser's own headers plus Authentik's identity headers, and nothing but
+the browser sets `Origin`. It rolls out an image and cancels it, and then shows that it catches this bug: with the
+page's answers rewritten to `no-referrer`, the browser sends `Origin: null` and the page refuses the rollout.
+
 ### The agent's MACs
 
 On both NixOS images, NetworkManager had given `wlan0` a random address for its scans (`addr_assign_type` 3), and the
