@@ -4,12 +4,14 @@
 The Secret has one key per device, its MAC with - for : as in the install
 record, whose value is a JSON object:
 
-    {"image": "pi-forge-nixos-ao-rpi4", "channel": "v0.3.1", "install_token": "..."}
+    {"image": "pi-forge-nixos-ao-rpi4", "channel": "v0.3.1", "install_token": "...",
+     "wifi": {"ssid": "...", "password": "...", "country": "DE"}}
 
 The server reads it through the Kubernetes API, as it reads the record, so
 that a rollout arms within seconds; a missing Secret is no rollouts. For a
-device of the device settings, the rollout's three fields replace those of
-the settings, and every other field comes from the settings only
+device of the device settings, the rollout's three fields, and its optional
+wifi (pi-forge#104), replace those of the settings, and every other field
+comes from the settings only
 (netinstall_devices.merge_rollout). A rollout for any other MAC is ignored
 and logged. Install_state applies them; this module only reads them.
 

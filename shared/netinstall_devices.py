@@ -619,6 +619,10 @@ def _duplicates(devices, name, value, show):
 # What a rollout of the control page sets over a device's settings
 # (pi-forge#87); every other field comes from the device settings only.
 ROLLOUT_FIELDS = ("image", "channel", "install_token")
+# What a rollout may also set (pi-forge#104): without it, the device
+# settings' own value stays.
+ROLLOUT_OPTIONAL_FIELDS = ("wifi",)
+WIFI_FIELDS = ("ssid", "password", "country")
 # What is wrong with a rollout's text field, without its value: the errors go
 # into the install record and the log, and a token put into the wrong field
 # must not.
@@ -629,17 +633,27 @@ ROLLOUT_PROBLEMS = {
 
 
 def merge_rollout(device, values):
-    """The Device with a rollout's image, channel and install_token; SchemaError
-    when the rollout is not valid. Errors never hold a value of the rollout,
+    """The Device with a rollout's image, channel and install_token, and its
+    wifi if it has one; SchemaError when the rollout is not valid. Errors never hold a value of the rollout,
     nor the name of a field it should not have."""
     if not isinstance(values, dict):
         raise SchemaError([f"rollout {device.key}: must be a mapping of {', '.join(ROLLOUT_FIELDS)}, "
                            f"read {_kind(values)}"])
     errors, checked = [], {}
-    unknown = sum(1 for name in values if name not in ROLLOUT_FIELDS)
+    fields = ROLLOUT_FIELDS + ROLLOUT_OPTIONAL_FIELDS
+    unknown = sum(1 for name in values if name not in fields)
     if unknown:
         errors.append(f"rollout {device.key}: {unknown} unknown field{'s' if unknown > 1 else ''}; "
-                      f"the fields are {', '.join(ROLLOUT_FIELDS)}")
+                      f"the fields are {', '.join(fields)}")
+    if "wifi" in values:
+        try:
+            checked["wifi"] = _wifi(values["wifi"])
+        except Invalid as error:
+            # Its errors name wifi's own fields only, never another key.
+            if error.path in {f"wifi.{name}" for name in WIFI_FIELDS}:
+                errors.append(f"rollout {device.key}: {error.path}: {error}")
+            else:
+                errors.append(f"rollout {device.key}: wifi: must be a mapping of {', '.join(WIFI_FIELDS)}")
     for name in ROLLOUT_FIELDS:
         if name not in values:
             errors.append(f"rollout {device.key}: {name}: missing")
@@ -651,7 +665,8 @@ def merge_rollout(device, values):
             errors.append(f"rollout {device.key}: {name}: {problem or error}")
     if errors:
         raise SchemaError(errors)
-    return replace(device, image=checked["image"], channel=checked["channel"], install_token=checked["install_token"])
+    return replace(device, image=checked["image"], channel=checked["channel"], install_token=checked["install_token"],
+                   wifi=checked.get("wifi", device.wifi))
 
 
 def load_file(path):

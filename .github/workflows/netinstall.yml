@@ -353,12 +353,14 @@ jobs:
           test "$code" = 404
 
           # A rollout, as the control page writes it: device 1 gets
-          # pi-forge-emeet from nightly with the rollout's token, within
-          # seconds, and every other setting from the device Secret.
+          # pi-forge-emeet from nightly with the rollout's token and Wi-Fi
+          # (#104), within seconds, and every other setting from the device
+          # Secret.
           rollout_token=rollout-token-test-0000000001
           rollout() { kube netinstall-installed | jq -r '.data["dc-a6-32-00-00-01.rollout"] | fromjson | .state'; }
           value=$(jq -cn --arg token "$rollout_token" \
-            '{image: "pi-forge-emeet", channel: "nightly", install_token: $token}' | base64 -w0)
+            '{image: "pi-forge-emeet", channel: "nightly", install_token: $token,
+              wifi: {ssid: "Rollout network", password: "rollout-passphrase", country: "NL"}}' | base64 -w0)
           jq -n --arg value "$value" '{apiVersion: "v1", kind: "Secret", type: "Opaque",
               metadata: {name: "netinstall-rollouts", namespace: "pi-forge"}, data: {"dc-a6-32-00-00-01": $value}}' |
             curl -fsS --cacert "$fake/account/ca.crt" -X PUT -H 'Authorization: Bearer fake-token' \
@@ -374,7 +376,9 @@ jobs:
           curl -fsS "$server/install?mac=$one" -o rollout.json
           jq -e --arg token "$rollout_token" '.token == $token and .disk == "sd" and
             (.image.url | test("/pi-forge-emeet[.]img[.]xz[?]")) and
-            (.cloud_init["user-data"] | contains("pi-forge-example-1"))' rollout.json
+            (.cloud_init["user-data"] | contains("pi-forge-example-1")) and
+            (.cloud_init["network-config"] | contains("Rollout network") and contains("rollout-passphrase")
+              and (contains("Example network") | not))' rollout.json
           test "$(rollout)" = installing
           code=$(curl -sS -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' \
             --data "{\"mac\": \"$one\", \"token\": \"$token\"}" "$server/install/done")
@@ -520,7 +524,8 @@ jobs:
           # No secret value of the device settings, and no enrollment proof,
           # is in the log, and none of them, nor a token's hash, in the
           # record, the view or the agents.
-          for secret in placeholder-token- rollout-token- example-passphrase "Example network" AAAAC3NzaC1lZDI1NTE5 "$proof"; do
+          for secret in placeholder-token- rollout-token- example-passphrase "Example network" rollout-passphrase \
+              "Rollout network" AAAAC3NzaC1lZDI1NTE5 "$proof"; do
             if grep -F -- "$secret" server.log record.json view.json agents.json; then
               echo "the log, the record, the view or the agents hold a secret value" >&2
               exit 1
@@ -748,6 +753,18 @@ jobs:
             "$page/rollouts/cancel")" = 303
           test -z "$(rollout)"
 
+          # A rollout with Wi-Fi (#104): the Secret holds it, the page shows only that it is set.
+          test "$(status "${who[@]}" -H "Origin: $origin" "${form[@]}" --data-urlencode "csrf=$csrf" \
+            --data-urlencode "wifi_ssid=Page network" --data-urlencode "wifi_passphrase=page-passphrase" \
+            --data-urlencode wifi_country=de "$page/rollouts/start")" = 303
+          rollout | jq -e '.wifi == {ssid: "Page network", password: "page-passphrase", country: "DE"}' >/dev/null
+          wifi_token=$(rollout | jq -r .install_token)
+          test "$(status "${who[@]}" "$page/")" = 200
+          grep -F 'Wi-Fi: set with this rollout' answer.html
+          test "$(status "${who[@]}" -H "Origin: $origin" --data-urlencode "device=$one" --data-urlencode "csrf=$csrf" \
+            "$page/rollouts/cancel")" = 303
+          test -z "$(rollout)"
+
           # A pending key, approved.
           test "$(status "${who[@]}" -H "Origin: $origin" --data-urlencode "fingerprint=$PENDING" \
             --data-urlencode "csrf=$csrf" "$page/keys/approve")" = 303
@@ -759,7 +776,8 @@ jobs:
           cat control.log
           grep -F '"event": "rollout-requested"' control.log | grep -F '"user": "owner"'
           grep -F '"event": "rollout-cancelled"' control.log
-          for secret in "$token" "$digest" placeholder-token- "$settings_digest" \
+          for secret in "$token" "$digest" placeholder-token- "$settings_digest" "$wifi_token" "Page network" \
+              page-passphrase \
               "$(python3 -c 'import base64, hashlib; print(base64.b64encode(hashlib.sha256(b"device key").digest()).decode())')"; do
             if grep -F -- "$secret" answers.html control.log; then
               echo "the page or its log holds a secret value" >&2
