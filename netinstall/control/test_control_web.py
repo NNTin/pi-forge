@@ -223,6 +223,10 @@ class HttpTest(unittest.TestCase, WebFixture):
             self.assertNotIn("script-src", headers["Content-Security-Policy"])
             self.assertEqual(headers["X-Frame-Options"], "DENY")
             self.assertEqual(headers["Cache-Control"], "no-store")
+            # Not no-referrer: with it, browsers send the page's own form
+            # POSTs with "Origin: null", and check_origin refuses every
+            # form (pi-forge#90, measured with Chromium).
+            self.assertEqual(headers["Referrer-Policy"], "same-origin")
 
     def test_the_devices(self):
         status, _, text = self.request("GET", "/")

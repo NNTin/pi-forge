@@ -55,7 +55,10 @@ HEADERS = {
                                 "base-uri 'none'"),
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
-    "Referrer-Policy": "no-referrer",
+    # same-origin, not no-referrer: under no-referrer a browser sends the
+    # page's own form POSTs with "Origin: null", which check_origin refuses
+    # (pi-forge#90). Other sites still get no referrer.
+    "Referrer-Policy": "same-origin",
     "Cache-Control": "no-store",
 }
 
