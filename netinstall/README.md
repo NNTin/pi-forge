@@ -1105,6 +1105,7 @@ image in the pod, so the pod downloaded it from GitHub while it served it.
 | L2 | page | `pi-forge-emeet` | `v0.3.1` | none in v0.3.1 | 5 s, 28 s | 1 min 01 s | 9 min 24 s | – | Pass; the page's image was stale, fixed below |
 | L3 | settings, new token | `pi-forge-ao` | `nightly` | off | – | 29 s | 7 min 40 s | by hand, see below | Pass; L2's rollout *superseded* |
 | L4 | page | `pi-forge-nixos-emeet-rpi4` | `nightly` | on | 5 s, 30 s | 1 min 00 s | 11 min 00 s | 12 min 08 s, by the proof | Pass |
+| W1 | page, with Wi-Fi, from a browser | `pi-forge-ao` | `nightly` | on | 5 s, 31 s | 1 min 00 s | 8 min 10 s | 9 min 23 s, by the proof | Pass |
 
 Every install took one attempt. L2 and L4 ran with the Pi's internet blocked.
 
@@ -1156,7 +1157,31 @@ wasn't tested: the block can't be in place before a new system's first boot.
 
 ### Wi-Fi only
 
-Pending: it needs [#104](https://github.com/NNTin/pi-forge/issues/104), the Wi-Fi of a rollout from the page.
+The device settings hold a Wi-Fi network that doesn't exist (`pi-forge-test-58`, from #58). The owner gave the Pi
+their real Wi-Fi with W1, a rollout from their browser with the page's Wi-Fi fields
+([#104](https://github.com/NNTin/pi-forge/issues/104)), after [#107](https://github.com/NNTin/pi-forge/pull/107) was
+deployed: the rollout log says only `"wifi": true`, and the values went to the rollouts Secret and the Pi's
+network-config only. W1's system came up on both links, eth0 `192.168.0.58` and wlan0 `192.168.0.59`, and the page
+showed "LAN and Wi-Fi", network install "yes".
+
+Then the owner unplugged the Ethernet cable once, at about 19:48 UTC, with the Pi on:
+
+- **Reports over Wi-Fi.** The route to the netinstall server (`192.168.0.152`) moved to wlan0, and the agent's next
+  report, at 19:50:45, reached the LAN address over Wi-Fi. The page showed the links as "Wi-Fi", network install
+  "no: Wi-Fi only", and no rollout form.
+- **No rollout from the page.** A `POST /rollouts/start` with a valid form and token got `409` "pi-forge-netinstall
+  can't be network installed: Wi-Fi only", and the Secret kept its entry.
+- **A forced command, refused by the agent.** A rollout with a new token written straight into the rollouts Secret, as
+  if the page had not checked, armed, and the agent refused the reboot 2 min 16 s later: "the Pi is on Wi-Fi only: a
+  network install needs wired Ethernet". The page showed it under the armed rollout, and the Pi kept running (up 20
+  min). W1's exact entry then went back into the Secret, and the rollout was done again, so no token was left pending.
+- **A boot from the installed system.** `systemctl reboot` with the cable out: the Pi booted its installed system
+  from the SD card (root `/dev/mmcblk0p2`, bootloader boot mode 1, SD card), with eth0 down. SSH answered over Wi-Fi
+  43 s after the reboot command; `systemd-analyze` gave 2.4 s for the kernel and 17.8 s for userspace. The agent reported
+  5 s later, still Wi-Fi only. The network-first boot order (`0xf412`) didn't hold it up noticeably without a link.
+
+The owner plugged the cable back in at about 20:39 UTC. eth0 took `192.168.0.58` again, the route to the server went
+back to eth0, and the next report (20:42:06) showed "LAN and Wi-Fi", network install "yes", with the rollout form.
 
 ### Security
 
@@ -1207,7 +1232,17 @@ the Pi, read `dc:a6:32:04:aa:0e` and `dc:a6:32:04:aa:0f`.
 
 ### State after the test
 
-PENDING: filled in after the Wi-Fi run.
+- **Image.** `pi-forge-ao` from `nightly` (5f0902e132b4), Raspberry Pi OS with AO, on the SD card, installed by W1.
+  LAN on eth0 (`192.168.0.58`) and the owner's Wi-Fi on wlan0 (`192.168.0.59`).
+  The page lists it with its hardware MACs only, `dc:a6:32:04:aa:0e` and `dc:a6:32:04:aa:0f`, and one key.
+- **Boot order.** `BOOT_ORDER=0xf412`, network first, unchanged by the test.
+- **Agent.** Key `da446f588e3641cd…`, approved by its enrollment proof, reporting every 5 minutes. The keys of the
+  wiped systems (`273e6954…`, `0edf010d…`, `47c7cb1c…`) and the probe key (`83614129…`) are rejected.
+- **SSH host key.** ED25519 `SHA256:29mRwTls1JKwBfX2vxlpgbDKml+SGKFD8EGKBM6gEgo`.
+- **Settings.** The device settings file outside Git stays the source of truth: `pi-forge-ao`, `nightly`, the agent
+  on, with L3's token, which is done. The rollouts Secret holds W1's done entry, Wi-Fi included, which supersedes that
+  token. Don't remove the entry by hand: the settings' older token would be pending again and reinstall the Pi.
+- **Nothing else left.** No nftables block on the Pi, and the HelmRelease was never paused.
 
 ## Publishing
 
