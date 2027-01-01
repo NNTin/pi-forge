@@ -126,7 +126,25 @@ class RolloutsTest(InstallsFixture):
         self.roll(**{ONE: rollout(hostname="other", disk="usb")})
         self.assertEqual(self.recorded()["state"], "invalid")
         self.assertEqual(self.recorded()["errors"], [
-            f"rollout {ONE}: 2 unknown fields; the fields are image, channel, install_token"])
+            f"rollout {ONE}: 2 unknown fields; the fields are image, channel, install_token, wifi"])
+
+    def test_a_rollout_s_wifi(self):
+        # pi-forge#104: the page's Wi-Fi replaces the settings' for the install.
+        wifi = {"ssid": "SECRET-network", "password": "SECRET-passphrase", "country": "DE"}
+        self.roll(**{ONE: rollout(wifi=wifi)})
+        merged = self.installs.begin(ONE)
+        self.assertEqual((merged.wifi.ssid, merged.wifi.password, merged.wifi.country),
+                         ("SECRET-network", "SECRET-passphrase", "DE"))
+        self.assertIn("SECRET-network", merged.cloud_init()["network-config"])
+        self.assertEqual(merged.hostname, devices()[ONE].hostname)
+        self.assertEqual(self.recorded()["state"], "armed")
+        # Not valid: invalid, with an error that holds no value.
+        self.roll(**{ONE: rollout(token=ROLLOUT_TOKEN_2, wifi={**wifi, "password": "SECRET"})})
+        self.assertEqual(self.recorded()["state"], "invalid")
+        self.assertEqual(len(self.recorded()["errors"]), 1)
+        self.assertIn("wifi.password", self.recorded()["errors"][0])
+        for text in (json.dumps(self.kube.configmaps), json.dumps(self.logs)):
+            self.assertNotIn("SECRET", text)
 
     def test_a_rollout_for_an_unknown_mac_is_ignored_and_logged(self):
         self.roll(**{UNKNOWN: rollout()})
