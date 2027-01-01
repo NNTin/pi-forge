@@ -1091,7 +1091,8 @@ installing onto its SD card. `nightly` was the nightly release of 5f0902e, the o
   field manager, `pi-forge-devices` (server-side apply), and no `kubectl.kubernetes.io/last-applied-configuration`.
 - **Page actions** were signed in through Authentik as a service account that agents get with their GitHub token
   (NNTin/lair.nntin.xyz#38): first in no group, then in `pi-forge` (NNTin/lair.nntin.xyz#39). No request reached the
-  page any other way.
+  page any other way. That client sends `Origin` itself; the owner's first form from a browser was refused, see
+  [the browser's Origin](#the-browsers-origin).
 
 ### Runs
 
@@ -1179,6 +1180,15 @@ Pending: it needs [#104](https://github.com/NNTin/pi-forge/issues/104), the Wi-F
   the test, or the view, the agents and the approvals: the settings' install token and its hash, the rollouts' tokens
   and their hashes, the record's token and proof hashes, the SSH key, the Wi-Fi settings, and the agents' public keys
   (absent from the page; the agents ConfigMap holds them by design).
+
+### The browser's Origin
+
+The owner's first form from a browser, a rollout, got `403` "the request does not come from this page". The page
+answered with `Referrer-Policy: no-referrer`, under which a browser sends a form's POST with `Origin: null`, and the
+page accepts only its own origin. So no form of the page had worked from a browser since #88; the tests and the agent
+client above send `Origin` themselves. Measured with Chromium 161 against a page with the same CSP: `no-referrer`
+sends `Origin: null`, `same-origin` the page's origin. Fixed in
+[#107](https://github.com/NNTin/pi-forge/pull/107): `Referrer-Policy: same-origin`.
 
 ### The agent's MACs
 
