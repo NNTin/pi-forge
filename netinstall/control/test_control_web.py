@@ -234,6 +234,7 @@ class HttpTest(unittest.TestCase, WebFixture):
                                         "dc-a6-32-00-00-03"])
         one = rows["dc-a6-32-00-00-01"]
         for shown in ("pi-one", ONE, "<td>LAN</td>", "pi-forge-emeet v0.3.1", "c" * 12, "(from the agent)",
+                      "<td>0xf412, network first</td>",
                       "2026-12-31T10:00:00Z", "<td>yes</td>", "Roll out…", fingerprint("one")[:16]):
             self.assertIn(shown, one)
         three = rows["dc-a6-32-00-00-03"]
@@ -241,6 +242,7 @@ class HttpTest(unittest.TestCase, WebFixture):
         self.assertNotIn("Roll out", three)
         imager = rows["agent-dc-a6-32-00-00-09"]
         self.assertIn("no: not in the device settings; boot order unknown", imager)
+        self.assertIn("<td>unknown</td>", imager)
         self.assertIn(IMAGER, imager)
         self.assertNotIn("Roll out", imager)
         # The pending key, to approve or reject.
@@ -255,7 +257,8 @@ class HttpTest(unittest.TestCase, WebFixture):
             entry.install, image="pi-forge-ao", release="nightly", finished="2026-12-31T10:30:00Z")).to_text()
         _, _, text = self.request("GET", "/")
         one = dict(re.findall(r'<tr id="([^"]+)">(.*?)</tr>', text))["dc-a6-32-00-00-01"]
-        for shown in ("pi-forge-ao nightly", "(from the install record)", "<td>unknown</td>",
+        for shown in ("pi-forge-ao nightly", "(from the install record)", "<td>unknown</td><td>pi-forge-ao",
+                      "</span></td><td>unknown</td>",
                       "2026-12-31T10:00:00Z (before its last install)", "no: no agent report since its last install"):
             self.assertIn(shown, one)
         for hidden in ("pi-forge-emeet v0.3.1", "<td>LAN</td>", "Roll out"):
