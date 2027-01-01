@@ -370,7 +370,8 @@ class Evaluate(unittest.TestCase):
 
 
 class MergeRollout(unittest.TestCase):
-    """merge_rollout: a rollout sets image, channel and install_token only."""
+    """merge_rollout: a rollout sets image, channel and install_token, and
+    optionally wifi (pi-forge#104)."""
 
     def test_merges_the_three_fields(self):
         device = nd.load(document())[MAC]
@@ -384,9 +385,9 @@ class MergeRollout(unittest.TestCase):
     def test_errors_hold_no_token(self):
         device = nd.load(document())[MAC]
         with self.assertRaises(nd.SchemaError) as raised:
-            nd.merge_rollout(device, {"image": "pi-forge-emeet", "install_token": TOKEN[:10], "wifi": None})
+            nd.merge_rollout(device, {"image": "pi-forge-emeet", "install_token": TOKEN[:10], "user": None})
         self.assertEqual(raised.exception.errors, [
-            f"rollout {MAC}: 1 unknown field; the fields are image, channel, install_token",
+            f"rollout {MAC}: 1 unknown field; the fields are image, channel, install_token, wifi",
             f"rollout {MAC}: channel: missing",
             f"rollout {MAC}: install_token: must be 22 to 128 letters, digits and . _ ~ -, such as "
             "`python3 -c 'import secrets; print(secrets.token_urlsafe(16))'` prints",
@@ -408,13 +409,53 @@ class MergeRollout(unittest.TestCase):
             ({"image": "pi-forge-emeet", "channel": 3, "install_token": "rollout-" + TOKEN},
              f"rollout {MAC}: channel: must be a string, YAML read a number; quote it"),
             ({"image": "pi-forge-emeet", "channel": "nightly", "install_token": "rollout-" + TOKEN, TOKEN: 1,
-              "wifi": None}, f"rollout {MAC}: 2 unknown fields; the fields are image, channel, install_token"),
+              "disk": None}, f"rollout {MAC}: 2 unknown fields; the fields are image, channel, install_token, wifi"),
+            ({"image": "pi-forge-emeet", "channel": "nightly", "install_token": "rollout-" + TOKEN,
+              "wifi": {"ssid": "n", "country": "DE", TOKEN: "x"}},
+             f"rollout {MAC}: wifi: must be a mapping of ssid, password, country"),
+            ({"image": "pi-forge-emeet", "channel": "nightly", "install_token": "rollout-" + TOKEN, "wifi": None},
+             f"rollout {MAC}: wifi: must be a mapping of ssid, password, country"),
+            ({"image": "pi-forge-emeet", "channel": "nightly", "install_token": "rollout-" + TOKEN,
+              "wifi": {"ssid": "n", "country": "DE", "password": "short-" + TOKEN[:1]}},
+             f"rollout {MAC}: wifi.password: must be 8 to 63 printable ASCII characters or 64 hex digits; "
+             "leave it out for an open network"),
         ):
             with self.subTest(error=error), self.assertRaises(nd.SchemaError) as raised:
                 nd.merge_rollout(device, values)
             self.assertEqual(raised.exception.errors, [error])
             self.assertNotIn(TOKEN, str(raised.exception))
             self.assertNotIn("rpi3", str(raised.exception))
+
+
+    def test_a_rollout_s_wifi_replaces_the_settings(self):
+        device = nd.load(document())[MAC]
+        values = {"image": "pi-forge-emeet", "channel": "nightly", "install_token": "rollout-" + TOKEN,
+                  "wifi": {"ssid": "Rollout network", "password": "rollout-passphrase", "country": "nl"}}
+        merged = nd.merge_rollout(device, values)
+        self.assertEqual(merged.wifi, nd.Wifi(ssid="Rollout network", country="NL", password="rollout-passphrase"))
+        self.assertNotEqual(merged.wifi, device.wifi)
+        self.assertIn("Rollout network", merged.cloud_init()["network-config"])
+        self.assertNotIn("Rollout network", repr(merged))
+        self.assertNotIn("rollout-passphrase", repr(merged))
+        # An open network: no password.
+        values["wifi"] = {"ssid": "Open", "country": "DE"}
+        self.assertEqual(nd.merge_rollout(device, values).wifi, nd.Wifi(ssid="Open", country="DE"))
+        # Without wifi, the settings' own stays, none included.
+        del values["wifi"]
+        self.assertEqual(nd.merge_rollout(device, values).wifi, device.wifi)
+        no_wifi = dataclasses.replace(device, wifi=None)
+        self.assertIsNone(nd.merge_rollout(no_wifi, values).wifi)
+
+    def test_wifi_errors_hold_no_value(self):
+        device = nd.load(document())[MAC]
+        base = {"image": "pi-forge-emeet", "channel": "nightly", "install_token": "rollout-" + TOKEN}
+        for wifi in ({"ssid": "secret-net-" + "x" * 30, "country": "DE"}, {"ssid": "secret-net", "country": "secret"},
+                     {"ssid": "secret-net", "country": "DE", "password": "secret\n-passphrase"},
+                     {"country": "DE", "password": "secret-passphrase"}, "secret-net"):
+            with self.subTest(wifi=wifi), self.assertRaises(nd.SchemaError) as raised:
+                nd.merge_rollout(device, {**base, "wifi": wifi})
+            self.assertNotIn("secret", str(raised.exception))
+            self.assertEqual(len(raised.exception.errors), 1)
 
 
 class Example(unittest.TestCase):

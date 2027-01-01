@@ -330,6 +330,33 @@ class HttpTest(unittest.TestCase, WebFixture):
         self.assertEqual(self.post("/rollouts/cancel", {"device": ONE})[0], 409)
         self.assertIn(ONE, self.kube.rollouts())
 
+    def test_a_rollout_with_wifi(self):
+        # pi-forge#104: the fields are in the confirmation's POST form only, empty.
+        _, _, text = self.request("GET", "/rollout?" + urlencode({"device": ONE, "image": "pi-forge-emeet",
+                                                                  "channel": "nightly"}))
+        form = re.search(r'<form method="post" action="/rollouts/start">(.*?)</form>', text, re.S).group(1)
+        for name in ("wifi_ssid", "wifi_passphrase", "wifi_country"):
+            self.assertIn(f'name="{name}"', form)
+            self.assertNotRegex(form, rf'name="{name}"[^>]*value=')
+        self.assertIn('type="password" name="wifi_passphrase"', form)
+        # Half the fields: refused, nothing written.
+        for fields in ({"wifi_ssid": "net"}, {"wifi_passphrase": "a-passphrase"}, {"wifi_country": "DE"}):
+            with self.subTest(fields=fields):
+                self.assertEqual(self.post("/rollouts/start", {"device": ONE, "image": "pi-forge-emeet",
+                                                               "channel": "nightly", "wipe": "yes", **fields})[0], 400)
+        self.assertEqual(self.kube.rollouts(), {})
+        status, _, _ = self.post("/rollouts/start", {"device": ONE, "image": "pi-forge-emeet", "channel": "nightly",
+                                                     "wipe": "yes", "wifi_ssid": "Home net",
+                                                     "wifi_passphrase": "a-passphrase", "wifi_country": " de "})
+        self.assertEqual(status, 303)
+        self.assertEqual(self.kube.rollouts()[ONE]["wifi"],
+                         {"ssid": "Home net", "password": "a-passphrase", "country": "DE"})
+        _, _, text = self.request("GET", "/")
+        row = re.search(r'<tr id="dc-a6-32-00-00-01">(.*?)</tr>', text).group(1)
+        self.assertIn("Wi-Fi: set with this rollout", row)
+        self.assertNotIn("Home net", text)
+        self.assertNotIn("a-passphrase", text)
+
     def test_cancel(self):
         self.set_rollout(ONE, OLD_ROLLOUT_TOKEN, rollouts.ARMED)
         status, headers, _ = self.post("/rollouts/cancel", {"device": ONE})
@@ -369,6 +396,10 @@ class HttpTest(unittest.TestCase, WebFixture):
         self.assertEqual(requests[1]["reason"], "this page is reached through Authentik only")
 
 
+WIFI_SSID = "wifi-SECRET-network"
+WIFI_PASSPHRASE = "wifi-SECRET-passphrase"
+
+
 class NoSecretTest(unittest.TestCase, WebFixture):
     """The page never shows, returns or logs a token, a token's hash, a
     proof, a password hash, a Wi-Fi setting or a key, and never reads the
@@ -388,6 +419,18 @@ class NoSecretTest(unittest.TestCase, WebFixture):
         self.request("GET", "/")
         self.confirm_pages()
         self.post("/rollouts/start", {"device": ONE, "image": "pi-forge-emeet", "channel": "nightly", "wipe": "yes"})
+        # pi-forge#104: a rollout with Wi-Fi, one whose Wi-Fi is refused, and the page after them.
+        self.kube.data("Secret", NAMES.rollouts).pop("dc-a6-32-00-00-01", None)
+        self.post("/rollouts/start", {"device": ONE, "image": "pi-forge-emeet", "channel": "nightly", "wipe": "yes",
+                                      "wifi_ssid": WIFI_SSID, "wifi_passphrase": WIFI_PASSPHRASE,
+                                      "wifi_country": "de"})
+        self.assertEqual(self.kube.rollouts()[ONE]["wifi"],
+                         {"ssid": WIFI_SSID, "password": WIFI_PASSPHRASE, "country": "DE"})
+        wifi_token = self.kube.rollouts()[ONE]["install_token"]
+        self.request("GET", "/")
+        self.post("/rollouts/start", {"device": ONE, "image": "pi-forge-emeet", "channel": "nightly", "wipe": "yes",
+                                      "wifi_ssid": WIFI_SSID, "wifi_passphrase": WIFI_PASSPHRASE[:5],
+                                      "wifi_country": "DE"})
         self.post("/rollouts/cancel", {"device": TWO})
         self.post("/keys/approve", {"fingerprint": fingerprint("pending")})
         self.post("/keys/approve", {"fingerprint": "f" * 64})
@@ -396,7 +439,7 @@ class NoSecretTest(unittest.TestCase, WebFixture):
         self.request("GET", "/")
         self.kube.failing = False
 
-        secrets = self.secret_values() | {new_token}
+        secrets = self.secret_values() | {new_token, wifi_token, WIFI_SSID, WIFI_PASSPHRASE, WIFI_PASSPHRASE[:5]}
         texts = self.answers + [json.dumps(line) for line in self.logs]
         for value in secrets:
             for text in texts:
@@ -404,7 +447,8 @@ class NoSecretTest(unittest.TestCase, WebFixture):
         # The page shows keys by fingerprint only, and nothing of the device Secret.
         for text in texts:
             self.assertNotIn("public_key", text)
-            self.assertNotIn("password", text)
+            # The only password is the passphrase field's type, which masks it.
+            self.assertNotIn("password", text.replace('type="password"', ""))
         self.assertNotIn("pi-forge-devices", self.kube.reads)
         self.assertLessEqual(set(self.kube.reads), {NAMES.devices_view, NAMES.install_record, NAMES.agents,
                                                     NAMES.approvals, NAMES.rollouts})

@@ -210,6 +210,8 @@ class App:
         if rollout is not None:
             parts.append(f'<div><span class="state">{h(rollout.state)}</span>: {h(rollout.image or "?")} from '
                          f'{h(rollout.channel or "?")}</div>')
+            if rollout.wifi:
+                parts.append("<div>Wi-Fi: set with this rollout</div>")
             if rollout.reason:
                 parts.append(f"<div>The agent refused to reboot: {h(rollout.reason)}</div>")
             for error in rollout.errors:
@@ -241,6 +243,15 @@ class App:
         if device.wipes_ao(image):
             extra += (f'<p><label>Type the host name <code>{h(device.hostname)}</code> to confirm: '
                       '<input type="text" name="hostname" autocomplete="off" required></label></p>')
+        # pi-forge#104: write-only, in the POST form only; never filled in.
+        extra += ('<fieldset><legend>Wi-Fi for this install (optional)</legend>'
+                  '<p class="muted">Leave it empty to keep the Wi-Fi of the device settings. The page never shows '
+                  "these values again.</p>"
+                  '<p><label>Network name <input type="text" name="wifi_ssid" maxlength="32" autocomplete="off">'
+                  '</label> <label>Passphrase <input type="password" name="wifi_passphrase" maxlength="64" '
+                  'autocomplete="off"></label> <label>Country <input type="text" name="wifi_country" '
+                  'maxlength="2" size="2" placeholder="DE" autocomplete="off"></label></p>'
+                  '<p class="muted">Leave the passphrase empty for an open network.</p></fieldset>')
         body = (f'<div class="warning">{warning}</div>'
                 + self.form(user, "/rollouts/start", {"device": device.mac, "image": image, "channel": channel},
                             "Wipe and install", extra)
@@ -268,8 +279,16 @@ class App:
         if mac and not netinstall_devices.MAC.fullmatch(mac):
             raise Refused(HTTPStatus.BAD_REQUEST, "device must be the MAC of a device")
         if path == "/rollouts/start":
+            wifi = {"ssid": field("wifi_ssid"), "password": field("wifi_passphrase"), "country": field("wifi_country")}
+            if not any(wifi.values()):
+                wifi = None
+            elif not wifi["ssid"] or not wifi["country"]:
+                raise Refused(HTTPStatus.BAD_REQUEST, "Wi-Fi: give the network name and the country, or leave "
+                                                      "all three fields empty")
+            else:
+                wifi["country"] = wifi["country"].strip()
             self.control.start_rollout(mac, field("image"), field("channel"), field("wipe") == "yes",
-                                       field("hostname").strip(), user.name)
+                                       field("hostname").strip(), user.name, wifi=wifi)
             return device_key(mac)
         if path == "/rollouts/cancel":
             self.control.cancel_rollout(mac, user.name)

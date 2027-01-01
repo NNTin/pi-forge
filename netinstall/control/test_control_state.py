@@ -533,8 +533,8 @@ class RolloutWriteTest(unittest.TestCase, Fixture):
     def setUp(self):
         self.setup()
 
-    def start(self, mac=ONE, image="pi-forge-emeet", channel="nightly", wiped=True, hostname=""):
-        self.control.start_rollout(mac, image, channel, wiped, hostname, "owner")
+    def start(self, mac=ONE, image="pi-forge-emeet", channel="nightly", wiped=True, hostname="", wifi=None):
+        self.control.start_rollout(mac, image, channel, wiped, hostname, "owner", wifi=wifi)
 
     def refused(self, status, action, *args, **kwargs):
         with self.assertRaises(Refused) as refusal:
@@ -552,8 +552,47 @@ class RolloutWriteTest(unittest.TestCase, Fixture):
         self.assertGreaterEqual(len(written["install_token"]), 22)
         self.assertEqual(self.kube.writes, [NAMES.rollouts])
         self.assertEqual(self.logs, [{"event": "rollout-requested", "device": ONE, "hostname": "pi-one",
-                                      "image": "pi-forge-emeet", "channel": "v0.3.1", "user": "owner"}])
+                                      "image": "pi-forge-emeet", "channel": "v0.3.1", "wifi": False,
+                                      "user": "owner"}])
         self.assertEqual(self.control.snapshot().device(ONE).rollout.state, REQUESTED)
+        self.assertFalse(self.control.snapshot().device(ONE).rollout.wifi)
+
+    def test_writes_the_wifi_of_the_form(self):
+        # pi-forge#104: written as the device settings have it, never shown or logged.
+        self.start(wifi={"ssid": "SECRET-net", "password": "SECRET-passphrase", "country": "nl"})
+        written = self.kube.rollouts()[ONE]
+        self.assertEqual(written["wifi"], {"ssid": "SECRET-net", "password": "SECRET-passphrase", "country": "NL"})
+        device = self.control.snapshot().device(ONE)
+        self.assertTrue(device.rollout.wifi)
+        self.assertNotIn("SECRET", repr(device))
+        self.assertEqual(self.logs[-1]["wifi"], True)
+        self.assertNotIn("SECRET", json.dumps(self.logs))
+        # What the server merges from it.
+        settings = netinstall_devices.load(
+            "devices:\n  'dc:a6:32:00:00:01':\n    hostname: pi-one\n    image: pi-forge-ao\n    channel: nightly\n"
+            "    disk: sd\n    user: {name: pi}\n    ssh_authorized_keys: [ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAA"
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA k]\n    install_token: settings-token-0000000000001\n")[ONE]
+        merged = netinstall_devices.merge_rollout(settings, written)
+        self.assertEqual((merged.wifi.ssid, merged.wifi.password, merged.wifi.country),
+                         ("SECRET-net", "SECRET-passphrase", "NL"))
+
+    def test_an_open_network_has_no_password(self):
+        self.start(wifi={"ssid": "Open network", "password": "", "country": "DE"})
+        self.assertEqual(self.kube.rollouts()[ONE]["wifi"], {"ssid": "Open network", "country": "DE"})
+
+    def test_wifi_that_is_not_valid_is_refused_without_its_value(self):
+        for wifi, named in (({"ssid": "SECRET-" + "x" * 30, "password": "", "country": "DE"}, "the network name"),
+                            ({"ssid": "SECRET-net", "password": "SECRET", "country": "DE"}, "the passphrase"),
+                            ({"ssid": "SECRET-net", "password": "", "country": "SECRET"}, "the country"),
+                            ({"ssid": "SECRET-net", "password": "", "country": "DE", "more": "x"},
+                             "the Wi-Fi fields"),
+                            ({"ssid": "SECRET-net\n", "password": "", "country": "DE"}, "the network name")):
+            with self.subTest(named=named):
+                text = self.refused(400, self.start, wifi=wifi)
+                self.assertIn(named, text)
+                self.assertNotIn("SECRET", text)
+        self.assertEqual(self.kube.rollouts(), {})
+        self.assertEqual(self.logs, [])
 
     def test_every_rollout_gets_its_own_token(self):
         self.start()

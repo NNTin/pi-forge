@@ -229,6 +229,9 @@ class RolloutView:
     channel: str
     errors: tuple = ()
     reason: str = ""
+    # Whether the rollout sets the device's Wi-Fi (pi-forge#104): never
+    # its values.
+    wifi: bool = False
 
     @property
     def cancellable(self):
@@ -248,15 +251,17 @@ def rollout_view(rollout, recorded):
     values = rollout.values if isinstance(rollout.values, dict) else {}
     image = values.get("image") if isinstance(values.get("image"), str) else ""
     channel = values.get("channel") if isinstance(values.get("channel"), str) else ""
+    wifi = "wifi" in values
     if recorded is None or recorded.token_sha256 != rollout.identity:
         # The server has not applied this rollout yet.
-        return RolloutView(REQUESTED, image, channel)
+        return RolloutView(REQUESTED, image, channel, wifi=wifi)
     if recorded.state == rollouts.ARMED and recorded.agent is not None:
         if recorded.agent.result == rollouts.ACCEPTED:
-            return RolloutView(REBOOTING, image, channel)
-        return RolloutView(rollouts.ARMED, image, channel, reason=recorded.agent.reason or "no reason given")
+            return RolloutView(REBOOTING, image, channel, wifi=wifi)
+        return RolloutView(rollouts.ARMED, image, channel, reason=recorded.agent.reason or "no reason given",
+                           wifi=wifi)
     errors = recorded.errors if recorded.state == rollouts.INVALID else ()
-    return RolloutView(recorded.state, image, channel, errors=tuple(errors))
+    return RolloutView(recorded.state, image, channel, errors=tuple(errors), wifi=wifi)
 
 
 @dataclass(frozen=True)
@@ -295,6 +300,25 @@ class Device:
         device settings."""
         return (image in AO_IMAGES or (self.view is not None and self.view.image in AO_IMAGES)
                 or (self.running is not None and self.running.image in AO_IMAGES))
+
+
+def check_wifi(wifi):
+    """The rollout's wifi value of the page's fields {"ssid", "password",
+    "country"}, as the device settings check it; Refused, without the
+    value, otherwise."""
+    if not isinstance(wifi, dict) or set(wifi) != {"ssid", "password", "country"} \
+            or not all(isinstance(value, str) for value in wifi.values()):
+        raise Refused(HTTPStatus.BAD_REQUEST, "the Wi-Fi fields are not valid")
+    value = {"ssid": wifi["ssid"], "country": wifi["country"].upper()}
+    if wifi["password"]:
+        value["password"] = wifi["password"]
+    try:
+        netinstall_devices.CHECKS["wifi"](value)
+    except netinstall_devices.Invalid as error:
+        name = {"wifi.ssid": "the network name", "wifi.password": "the passphrase",
+                "wifi.country": "the country"}.get(error.path, "the Wi-Fi")
+        raise Refused(HTTPStatus.BAD_REQUEST, f"Wi-Fi: {name} {error}") from None
+    return value
 
 
 def install_reasons(settings_state, view, report, stale=False):
@@ -602,11 +626,14 @@ class Control:
                 raise Refused(HTTPStatus.BAD_REQUEST, f"release {channel} has no {image}")
         return device
 
-    def start_rollout(self, mac, image, channel, wiped, hostname, user):
+    def start_rollout(self, mac, image, channel, wiped, hostname, user, wifi=None):
         """Write a new rollout for the device: image, channel and a new
         install_token, which nothing returns. wiped is the person's
         confirmation that the disk is wiped; hostname, for the AO images,
-        the device's host name as they typed it."""
+        the device's host name as they typed it. wifi, when given, is the
+        device's Wi-Fi for this install, {"ssid", "password", "country"}
+        with password "" for an open network (pi-forge#104): the page
+        writes it and never shows, returns or logs it."""
         with self.lock:
             snapshot, secret = self._read()
             device = self.check_rollout(snapshot, mac, image, channel)
@@ -615,13 +642,16 @@ class Control:
             if device.wipes_ao(image) and hostname != device.hostname:
                 raise Refused(HTTPStatus.BAD_REQUEST, f"type the device's host name to confirm that {AO_DATA} "
                                                       "is wiped")
+            values = {"image": image, "channel": channel}
+            if wifi is not None:
+                values["wifi"] = check_wifi(wifi)
             token = secrets.token_urlsafe(TOKEN_BYTES)
             if not netinstall_devices.INSTALL_TOKEN.fullmatch(token):
                 raise RuntimeError("the new install_token does not meet the device settings' rules")
-            value = json.dumps({"image": image, "channel": channel, "install_token": token}, sort_keys=True)
+            value = json.dumps({**values, "install_token": token}, sort_keys=True)
             self._write_rollout(secret, mac, base64.b64encode(value.encode()).decode())
             self.log("rollout-requested", device=mac, hostname=device.hostname, image=image, channel=channel,
-                     user=user)
+                     wifi=wifi is not None, user=user)
 
     def cancel_rollout(self, mac, user):
         with self.lock:

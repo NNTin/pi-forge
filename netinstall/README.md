@@ -252,7 +252,7 @@ device Secret comes from pi-forge: [`apply`](#the-device-settings) creates and u
 
 The control page ([#88](https://github.com/NNTin/pi-forge/issues/88)) lists every Pi and starts
 [rollouts](#rollouts). It runs in its own pod when the chart's `control.enabled` is set, and is the only part of
-pi-forge reachable from the internet: it holds no device secret and talks to no Pi. Devices use the LAN
+pi-forge reachable from the internet: it reads no device secret and talks to no Pi. Devices use the LAN
 [device API](#the-device-api); the page and the netinstall server share only the Kubernetes objects below.
 
 - **Where it runs.** One replica, `strategy: Recreate`, as `nobody` (65534) with a read-only root file system, no
@@ -295,6 +295,14 @@ pi-forge reachable from the internet: it holds no device secret and talks to no 
   *requested* until the server applies it, then *armed*, *rebooting* once the agent accepted "reboot for install"
   (or armed with the agent's reason for a refusal), *installing*, and *done*, *failed*, *superseded* or *invalid*
   with its errors.
+- **Wi-Fi with a rollout** ([#104](https://github.com/NNTin/pi-forge/issues/104)). The confirmation has optional
+  fields for the device's Wi-Fi for this install: the network name, the passphrase (empty for an open network) and
+  the country, as Imager asks for them. Left empty, the install keeps the Wi-Fi of the device settings. They go in
+  the form's POST body only, never in a URL, and are checked as the device settings check `wifi`. The page writes
+  them into the rollout, as `wifi`, and never shows, returns or logs them: the device shows only "Wi-Fi: set with
+  this rollout", without the network name, and the log only `"wifi": true`. This is the one device secret the page
+  handles: it writes it into the rollouts Secret, which it also reads for the rollouts' state, and never renders it.
+  It still never reads the device Secret.
 - **Cancel** removes a rollout that is requested, armed, rebooting or invalid, never one that is installing or later:
   removing a rollout returns the device to its settings. The page decides that from the record it reads; an install
   that the server hands out between that read and the write is cancelled all the same. A new rollout replaces one that
@@ -562,18 +570,23 @@ The control page rolls out an image by writing the Secret `<release>-rollouts`, 
 per device, its MAC with `-` for `:`, holding JSON:
 
 ```json
-{"image": "pi-forge-emeet", "channel": "nightly", "install_token": "…"}
+{"image": "pi-forge-emeet", "channel": "nightly", "install_token": "…",
+ "wifi": {"ssid": "…", "password": "…", "country": "DE"}}
 ```
+
+`wifi` is optional ([#104](https://github.com/NNTin/pi-forge/issues/104)): without it, the device keeps the Wi-Fi of
+its settings.
 
 The server reads it through the Kubernetes API every 5 s, as it reads the record, so a rollout arms within seconds; a
 missing Secret is no rollouts. Until it has read the record and the rollouts once, the server answers nobody: without
 the rollouts, a device that a rollout installed would look pending with its older settings. When a read fails, the
 rollouts read last stay in use.
 
-- **Merge.** For a device of the device settings, the rollout's `image`, `channel` and `install_token` replace the
-  settings' values. Every other field, the hostname, user, keys, Wi-Fi and `disk` included, comes from the device
-  settings only. A rollout for any other MAC is ignored and logged. The merged settings must pass the
-  [device settings' checks](#the-device-settings): exactly these three fields, a Pi 4 image, a channel, and a token
+- **Merge.** For a device of the device settings, the rollout's `image`, `channel` and `install_token`, and its
+  `wifi` if it has one, replace the settings' values. Every other field, the hostname, user, keys and `disk`
+  included, comes from the device settings only. A rollout for any other MAC is ignored and logged. The merged
+  settings must pass the [device settings' checks](#the-device-settings): these three fields and at most `wifi`, a
+  `wifi` as the settings' own, a Pi 4 image, a channel, and a token
   that no other device's settings or rollout has, nor the device's own settings: their install would count as the
   rollout's. A rollout that fails them is `invalid`, with its errors in the record, and the device gets no answer until
   the rollout is fixed or removed: neither its rollout's nor its older settings. The errors say what is wrong without
