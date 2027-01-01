@@ -10,7 +10,7 @@ back, headers included. Chromium reaches it through --host-resolver-rules, so
 the page's origin is https://<public host> and everything else is the
 browser's own: nothing here sets Origin.
 
-    python3 browser_check.py http://127.0.0.1:8080 pi-forge.example.org dc:a6:32:00:00:01
+    python3 check.py http://127.0.0.1:8080 pi-forge.example.org dc:a6:32:00:00:01
 
 It rolls out an image to the device, sees the rollout requested, cancels it,
 and then shows that the check catches the bug: with the proxy turning the

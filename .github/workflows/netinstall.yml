@@ -794,9 +794,9 @@ jobs:
           fake=$RUNNER_TEMP/fake
           python3 -m venv "$RUNNER_TEMP/browser"
           "$RUNNER_TEMP/browser/bin/pip" install --quiet --require-hashes --only-binary :all: \
-            -r netinstall/control/browser-requirements.txt
+            -r netinstall/control/browser/requirements.txt
           google-chrome --version
-          "$RUNNER_TEMP/browser/bin/python" netinstall/control/browser_check.py --channel chrome \
+          "$RUNNER_TEMP/browser/bin/python" netinstall/control/browser/check.py --channel chrome \
             http://127.0.0.1:8080 pi-forge.example.org dc:a6:32:00:00:01
           curl -fsS --cacert "$fake/account/ca.crt" -H 'Authorization: Bearer fake-token' \
               "https://$ADDRESS:8443/api/v1/namespaces/pi-forge/secrets/netinstall-rollouts" |

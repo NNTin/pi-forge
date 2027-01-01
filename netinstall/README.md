@@ -1191,7 +1191,7 @@ sends `Origin: null`, `same-origin` the page's origin. Fixed in
 [#107](https://github.com/NNTin/pi-forge/pull/107): `Referrer-Policy: same-origin`.
 
 The control page's container test in `netinstall.yml` now also posts the forms from Chrome
-([`control/browser_check.py`](control/browser_check.py)): Chrome loads `https://pi-forge.example.org/` from a small
+([`control/browser/check.py`](control/browser/check.py)): Chrome loads `https://pi-forge.example.org/` from a small
 TLS proxy in the place of Traefik and Authentik, which adds the identity headers and passes everything else through,
 so nothing but the browser sets `Origin`. It rolls out an image and cancels it, and then shows that it catches this
 bug: with the page's `Referrer-Policy` turned into `no-referrer`, the browser sends `Origin: null` and the page
