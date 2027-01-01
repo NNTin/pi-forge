@@ -3,6 +3,7 @@ rules of a network install, the rollout state machine and the writes,
 against fake Kubernetes objects."""
 import base64
 import copy
+from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
@@ -453,6 +454,47 @@ class SnapshotTest(unittest.TestCase, Fixture):
         value["report"] = {"uptime": 1}
         data[fingerprint("two")] = json.dumps(value)
         self.assertIsNone(self.control.snapshot().device(TWO).running)
+
+    def test_a_report_from_before_the_last_install_is_stale(self):
+        # As in pi-forge#90: a rollout installed an image whose agent is off
+        # (or absent, as in v0.3.1). The agent of the wiped system reported
+        # last, before the install finished: it no longer says what the
+        # device runs, nor its links.
+        data = self.kube.data("ConfigMap", NAMES.install_record)
+        entry = Entry.from_text(data["dc-a6-32-00-00-01"])
+        data["dc-a6-32-00-00-01"] = replace(entry, install=replace(
+            entry.install, image="pi-forge-ao", channel="nightly", release="nightly", commit="d" * 40,
+            finished="2026-12-31T10:30:00Z")).to_text()
+        device = self.control.snapshot().device(ONE)
+        self.assertTrue(device.stale)
+        self.assertEqual(device.report.time, "2026-12-31T10:00:00Z")
+        self.assertEqual((device.running.image, device.running.release, device.running.commit, device.running.source),
+                         ("pi-forge-ao", "nightly", "d" * 40, "install record"))
+        self.assertEqual(device.reasons, ("no agent report since its last install",))
+        self.assertFalse(device.can_roll_out)
+
+        # The new system's agent reports after the install: current again.
+        agents = self.kube.data("ConfigMap", NAMES.agents)
+        value = json.loads(agents[fingerprint("one")])
+        value["reported"] = "2026-12-31T10:31:00Z"
+        agents[fingerprint("one")] = json.dumps(value)
+        device = self.control.snapshot().device(ONE)
+        self.assertFalse(device.stale)
+        self.assertEqual((device.running.source, device.reasons), ("agent", ()))
+
+        # A report at the very second the install finished is not older.
+        value["reported"] = "2026-12-31T10:30:00Z"
+        agents[fingerprint("one")] = json.dumps(value)
+        self.assertFalse(self.control.snapshot().device(ONE).stale)
+
+    def test_an_install_that_has_not_finished_leaves_the_report_current(self):
+        data = self.kube.data("ConfigMap", NAMES.install_record)
+        entry = Entry.from_text(data["dc-a6-32-00-00-01"])
+        data["dc-a6-32-00-00-01"] = replace(entry, done=False, attempts=1, install=replace(
+            entry.install, finished="")).to_text()
+        device = self.control.snapshot().device(ONE)
+        self.assertFalse(device.stale)
+        self.assertEqual(device.running.source, "agent")
 
     def test_pending_rejected_and_approved_keys(self):
         self.assertEqual([key.fingerprint for key in self.snapshot.pending], [fingerprint("pending")])

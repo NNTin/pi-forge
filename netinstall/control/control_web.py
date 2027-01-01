@@ -185,7 +185,8 @@ class App:
 
     def device_row(self, user, device, channels):
         report = device.report
-        links = report.links if report else "unknown"
+        links = report.links if report and not device.stale else "unknown"
+        checked_in = report.time + (" (before its last install)" if device.stale else "") if report else "never"
         running = "unknown"
         if device.running:
             commit = f", <code>{h(device.running.commit[:12])}</code>" if device.running.commit else ""
@@ -197,7 +198,7 @@ class App:
             + self.form(user, "/keys/forget", {"fingerprint": key.fingerprint}, "Forget") + "</div>"
             for key in device.keys) or '<span class="muted">none</span>'
         return (f'<tr id="{h(device.id)}"><td>{h(device.hostname or "unknown")}</td><td>{h(", ".join(device.macs))}</td>'
-                f"<td>{h(links)}</td><td>{running}</td><td>{h(report.time if report else 'never')}</td>"
+                f"<td>{h(links)}</td><td>{running}</td><td>{h(checked_in)}</td>"
                 f"<td>{install}</td><td>{self.rollout_cell(user, device, channels)}</td><td>{keys}</td></tr>")
 
     def rollout_cell(self, user, device, channels):
