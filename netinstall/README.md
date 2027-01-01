@@ -272,13 +272,18 @@ pi-forge reachable from the internet: it holds no device secret and talks to no 
 - **CSRF.** Every form it accepts, the only requests that change anything, needs the `Origin`
   `https://<control.publicHost>` and the form's token, an HMAC of the username with a key that the pod makes at start:
   after a restart, reload the page. Every answer has a Content-Security-Policy without scripts.
-- **Each Pi** shows its host name and MACs, its links (LAN, Wi-Fi, both) from its agent's last report, the image,
-  release and commit it runs from the agent or else from the install record, the last check-in, and whether it can be
-  network installed. It can when the device view lists it with valid settings and the agent's last report shows a
-  Raspberry Pi 4 by its `model` (`Raspberry Pi 4 …`), a wired link up and the boot order network first. Otherwise the
-  page says why: not in the device settings, its settings not valid, no agent report, a Pi 3, not a Pi 4 or the board
-  model unknown (a report without `model`), Wi-Fi only or no wired link up, boot order unknown or not network first. Pis that only an agent knows, such as one flashed
-  with Imager, are listed too; keys that share a MAC are one Pi.
+- **Each Pi** shows its host name and MACs, its links (LAN, Wi-Fi, both) and boot order (such as `0xf412, network
+  first`) from its agent's last report, the image, release and commit it runs from the agent or else from the install
+  record, the last check-in, and whether it can be network installed. It can when the device view lists it with valid
+  settings and the agent's last report shows a Raspberry Pi 4 by its `model` (`Raspberry Pi 4 …`), a wired link up and
+  the boot order network first. Otherwise the page says why: not in the device settings, its settings not valid, no
+  agent report, no agent report since its last install, a Pi 3, not a Pi 4 or the board model unknown (a report
+  without `model`), Wi-Fi only or no wired link up, boot order unknown or not network first. Pis that only an agent
+  knows, such as one flashed with Imager, are listed too; keys that share a MAC are one Pi.
+- **A report from before the last install** describes the system that the install wiped, such as after a rollout to
+  an image without the agent, or with it off. The page then takes the image from the install record, shows the links
+  and the boot order as unknown and the last check-in as "before its last install", and offers no rollout until the new
+  system's agent reports ([measured](#control-page-test-on-the-spare-pi-4)).
 - **Keys.** Pending keys show their fingerprints, to approve or reject: compare it with the one the agent printed.
   Forgetting an approved key rejects it, so the server drops it and refuses it from then on; the device enrolls again
   with a new key.
@@ -717,7 +722,10 @@ Enable it in one of two ways:
 What it does once enabled:
 
 - **Its key** is ed25519, made on the device at the first enroll, `/var/lib/pi-forge-agent/key.pem`, root's alone
-  (`0600`, in a `0700` directory). The MACs of its first enrollment never change for that key.
+  (`0600`, in a `0700` directory). The MACs of its first enrollment never change for that key. They are the hardware's
+  own addresses: when `addr_assign_type` says that the address in use was set or is random, as NetworkManager sets
+  Wi-Fi's while it scans on NixOS, the agent takes the interface's permanent address (`ETHTOOL_GPERMADDR`, the
+  `permaddr` of `ip link`), and without one leaves that link's MAC out.
 - **Reports** at boot and then every 5 minutes: the image identity `/etc/pi-forge/image.json`, `model` exactly as
   `/proc/device-tree/model` has it, the links (each wired and Wi-Fi interface, whether it is up and its IPv4 address,
   never a network name), the Pi 4's EEPROM `BOOT_ORDER` from `vcgencmd bootloader_config`, the uptime and the agent's
@@ -748,9 +756,8 @@ What it does once enabled:
   report has the guest's model, identity and wired link. Both `verify-image.sh` check the static ARM64 program, that it
   is off, its units and that the image has no state of it.
 
-**On a Pi.** Not tested on real hardware yet: the end-to-end test on the spare Pi 4 is
-[#90](https://github.com/NNTin/pi-forge/issues/90). The boot order, Wi-Fi and a reboot for install were tested
-against fakes only, and the reports in VMs and in QEMU.
+**On a Pi.** Tested on the spare Pi 4 with the control page: see
+[Control page test on the spare Pi 4](#control-page-test-on-the-spare-pi-4).
 
 ## The installer
 
@@ -1057,6 +1064,120 @@ version, as [above](#measured-on-the-spare-pi-4).
 
 **Not tested:** a cold power-on (no physical access), `reboot -f`, turning off Energy Efficient Ethernet (on, and
 active, on `eth0`), another switch or router, a 100 Mbit/s link, and another Pi: the link time depends on both ends.
+
+## Control page test on the spare Pi 4
+
+[#90](https://github.com/NNTin/pi-forge/issues/90), on 2027-01-01, by an agent, against the live deployment: the
+published chart `0.0.0-nightly.g5f0902e132b4`, deployed by Flux in namespace `pi-forge`, and the page at
+`https://pi-forge.nntin.xyz` behind Authentik (NNTin/lair.nntin.xyz#37). The Pi was the same Raspberry Pi 4 Model B
+Rev 1.1 as above, with bootloader 2025-12-08, `BOOT_ORDER=0xf412`, `DHCP_TIMEOUT=10000` and `DHCP_REQ_TIMEOUT=500`,
+installing onto its SD card. `nightly` was the nightly release of 5f0902e, the only release with the agent.
+
+- **The device settings** came from pi-forge for the first time: `apply` of a private
+  `~/.config/pi-forge/devices.yaml` (mode 0600) replaced the Secret that lair's tool had made. The Secret then had one
+  field manager, `pi-forge-devices` (server-side apply), and no `kubectl.kubernetes.io/last-applied-configuration`.
+- **Page actions** were signed in through Authentik as a service account that agents get with their GitHub token
+  (NNTin/lair.nntin.xyz#38): first in no group, then in `pi-forge` (NNTin/lair.nntin.xyz#39). No request reached the
+  page any other way.
+
+### Runs
+
+Times are from the reboot (settings) or from the page's "Wipe and install" (page). Each run was the first of its
+image in the pod, so the pod downloaded it from GitHub while it served it.
+
+| Run | From | Image | Channel | Agent | Armed, accepted | `GET /install` | Done | Agent enrolled | Result |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| L1 | settings, new token | `pi-forge-nixos-ao-rpi4` | `nightly` | on | – | 30 s | 10 min 02 s | 11 min 16 s, by the proof | Pass |
+| L2 | page | `pi-forge-emeet` | `v0.3.1` | none in v0.3.1 | 5 s, 28 s | 1 min 01 s | 9 min 24 s | – | Pass; the page's image was stale, fixed below |
+| L3 | settings, new token | `pi-forge-ao` | `nightly` | off | – | 29 s | 7 min 40 s | by hand, see below | Pass; L2's rollout *superseded* |
+| L4 | page | `pi-forge-nixos-emeet-rpi4` | `nightly` | on | 5 s, 30 s | 1 min 00 s | 11 min 00 s | 12 min 08 s, by the proof | Pass |
+
+Every install took one attempt. L2 and L4 ran with the Pi's internet blocked.
+
+### LAN
+
+- **Network install with the agent.** L1 installed with `agent: {enabled: true}`. At the first boot the agent enrolled
+  with the install's proof and was approved without the page (`"proof_valid": true`, nothing in the approvals). Its
+  report had the image identity, `model` `Raspberry Pi 4 Model B Rev 1.1`, `eth0` wired and up, `wlan0` down and
+  `boot_order` `0xf412`, read with `vcgencmd` on NixOS. The Pi's clock read 2026-03-17 at that boot, and the agent
+  didn't need it.
+- **On the page** the device showed `pi-forge-nixos-ao-rpi4 nightly, 5f0902e132b4 (from the agent)`, links LAN,
+  network install "yes", its approved key under the device and no pending key. The boot order wasn't shown; the page
+  now shows it.
+- **Rollouts from the page.** L2 chose another image and channel. The confirmation named the wipe and `/var/lib/ao`
+  and asked for the host name. The page then showed, every 10 s: *requested*, *armed* (5 s), *rebooting* once the
+  agent accepted "reboot for install" at its next poll (28 s), *installing* (1 min 09 s, without Cancel), and *done*
+  (9 min 28 s).
+- **The new image afterwards.** L4's new system reported 1 min 08 s after "done", and the page switched to
+  `pi-forge-nixos-emeet-rpi4 nightly`. After L2, whose v0.3.1 image has no agent, the page kept showing the wiped
+  system's image from its last report, with network install "yes" and a rollout form. The install record had the
+  right image, release and commit. Fixed: a report from before the last install is now
+  [stale](#the-control-page).
+- **Settings win.** L3's new `install_token` in the device settings marked L2's finished rollout *superseded* within
+  the server's next read, as [rollouts](#rollouts) describe.
+
+### Imager-flashed Pi
+
+L3 installed `pi-forge-ao` with the agent off, so its cloud-init files were exactly Imager's and the agent was off,
+as on a Pi flashed with Imager: `pi-forge-agent.path` active, the service inactive, and no `/var/lib/pi-forge-agent`.
+Over SSH, `sudo pi-forge-agent enroll http://192.168.0.152:8067` printed the key's fingerprint and "pending". The page
+listed one pending key with the same fingerprint, host name and MACs. Approved on the page, the key was approved at
+the agent's next try, 43 s later, and it reported. The Pi wasn't actually flashed with Imager: there was no physical
+access.
+
+### Without internet access
+
+An nftables table on the Pi itself, never on the router, dropped all its output except to the LAN (`192.168.0.0/24`,
+broadcast and multicast) and to IPv6 link-local and multicast addresses, and dropped forwarding. GitHub over IPv4 and
+IPv6 and `1.1.1.1` were then unreachable, while the netinstall server and the router answered.
+
+- On L1's system, from 13:09 UTC: the agent kept reporting every 5 minutes, and L2's rollout armed, rebooted and
+  installed.
+- On L3's system, from 15:51 UTC: the agent enrolled by hand, reported, accepted L4's rollout, and L4 installed. Its
+  `nftables` package came from Debian before the block, as the image has no `nft`.
+
+The installer and a new system's first boot talk to the netinstall server only, so the block wasn't needed there.
+Each block went with the system that the next rollout wiped, so none is left. Enrolling with a proof without internet
+wasn't tested: the block can't be in place before a new system's first boot.
+
+### Wi-Fi only
+
+Pending: it needs [#104](https://github.com/NNTin/pi-forge/issues/104), the Wi-Fi of a rollout from the page.
+
+### Security
+
+- **The device API,** from the Pi's LAN address, with a throwaway key and a made-up MAC:
+  - no headers: `401`;
+  - a wrong signature, or a signature for another path: `401`;
+  - a new key with a made-up proof: `200` `pending` (`"proof_valid": false` in the log, not the proof);
+  - the same request again: `401`, the challenge used;
+  - report and both commands with the pending key: `403`;
+  - a report after its challenge expired (62 s): `401`.
+
+  The key was then rejected on the page, and the server dropped it.
+- **Not through `pi-forge.nntin.xyz`.** Signed out, every path, `/agent/*`, `/install` and `/images/…` included,
+  redirected to Authentik, also with client-sent `X-authentik-*` headers. Signed in, the page answered `404` to the
+  device API's and the installer's paths, `GET` and `POST`. From a pod, neither the page's `ClusterIP` nor the node's port 8067 answered, and the node's
+  8067 didn't answer over IPv6 from the LAN. A test from outside the home network wasn't possible from here.
+- **Authentik.** Signed out: `302` to `auth.nntin.xyz`. Signed in without the group: `403` "nntin-bot-pi-forge is not
+  in the group pi-forge", also with `X-authentik-groups: pi-forge|authentik Admins` sent along. In the group: `200`,
+  and the page's log named the account for every approval, rejection, forgotten key and rollout.
+- **No secret.** None of 12 values appeared in the page's HTML, its confirmation, the server's and the page's logs of
+  the test, or the view, the agents and the approvals: the settings' install token and its hash, the rollouts' tokens
+  and their hashes, the record's token and proof hashes, the SSH key, the Wi-Fi settings, and the agents' public keys
+  (absent from the page; the agents ConfigMap holds them by design).
+
+### The agent's MACs
+
+On both NixOS images, NetworkManager had given `wlan0` a random address for its scans (`addr_assign_type` 3), and the
+agent enrolled with it: `fa:59:2b:fb:fe:11` on L1, `96:b3:38:28:a6:88` on L4, while the hardware's was
+`dc:a6:32:04:aa:0f`. A key keeps its first MACs, so the page listed passing MACs for the Pi. Raspberry Pi OS (L3) used
+the hardware's. Fixed: the agent now takes the [permanent address](#the-agent). Its ioctl, built for ARM64 and run on
+the Pi, read `dc:a6:32:04:aa:0e` and `dc:a6:32:04:aa:0f`.
+
+### State after the test
+
+PENDING: filled in after the Wi-Fi run.
 
 ## Publishing
 
