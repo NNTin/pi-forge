@@ -90,6 +90,102 @@ func TestLinksAreTheWiredAndWiFiHardwareOnly(t *testing.T) {
 	}
 }
 
+// As on the spare Pi 4 of pi-forge#90: NetworkManager had set wlan0 a random
+// address for its scans, addr_assign_type 3, while the hardware's was
+// dc:a6:32:04:aa:0f.
+func TestAnAddressThatIsNotTheHardwaresGivesWayToThePermanentOne(t *testing.T) {
+	root := newFakeRoot(t)
+	root.link("eth0", "1", "dc:a6:32:00:00:01", "up", true, false)
+	root.write("/sys/class/net/eth0/addr_assign_type", "0\n")
+	root.link("wlan0", "1", "fa:59:2b:fb:fe:11", "down", true, true)
+	root.write("/sys/class/net/wlan0/addr_assign_type", "3\n")
+	// NET_ADDR_RANDOM, from a driver without an address of its own.
+	root.link("eth1", "1", "2e:00:00:00:00:03", "down", true, false)
+	root.write("/sys/class/net/eth1/addr_assign_type", "1\n")
+	// NET_ADDR_STOLEN: another device's, which is hardware all the same.
+	root.link("eth2", "1", "00:e0:4c:00:00:04", "down", true, false)
+	root.write("/sys/class/net/eth2/addr_assign_type", "2\n")
+	system := root.system(map[string][]string{"eth0": {"192.168.1.40"}}, nil)
+	var asked []string
+	system.PermanentMAC = func(name string) (string, error) {
+		asked = append(asked, name)
+		switch name {
+		case "wlan0":
+			return "DC:A6:32:00:00:02", nil
+		case "eth1":
+			return "00:00:00:00:00:00", nil
+		}
+		return "", errors.New("unexpected")
+	}
+
+	links, err := system.Links()
+	if err != nil {
+		t.Fatal(err)
+	}
+	macs := map[string]string{}
+	for _, link := range links {
+		macs[link.Name] = link.MAC
+	}
+	want := map[string]string{"eth0": "dc:a6:32:00:00:01", "eth1": "", "eth2": "00:e0:4c:00:00:04",
+		"wlan0": "dc:a6:32:00:00:02"}
+	if !reflect.DeepEqual(macs, want) {
+		t.Errorf("MACs %v, want %v", macs, want)
+	}
+	if !reflect.DeepEqual(asked, []string{"eth1", "wlan0"}) {
+		t.Errorf("asked for the permanent address of %v", asked)
+	}
+	if got := macsOf(links); !reflect.DeepEqual(got, []string{"dc:a6:32:00:00:01", "00:e0:4c:00:00:04", "dc:a6:32:00:00:02"}) {
+		t.Errorf("the key's MACs %v", got)
+	}
+
+	// Without the permanent address, the link has no MAC rather than a
+	// passing one.
+	system.PermanentMAC = func(string) (string, error) { return "", errors.New("not supported") }
+	links, _ = system.Links()
+	for _, link := range links {
+		if link.Name == "wlan0" && link.MAC != "" {
+			t.Errorf("wlan0's MAC %q without its permanent address", link.MAC)
+		}
+	}
+	system.PermanentMAC = nil
+	if got := macsOf(mustLinks(t, system)); !reflect.DeepEqual(got, []string{"dc:a6:32:00:00:01", "00:e0:4c:00:00:04"}) {
+		t.Errorf("the key's MACs %v without permanent addresses", got)
+	}
+}
+
+func mustLinks(t *testing.T, system *linuxSystem) []Link {
+	t.Helper()
+	links, err := system.Links()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return links
+}
+
+// On the machine that runs the tests: loopback has no permanent address
+// but zeros, a missing interface none, and every hardware interface that
+// has one a MAC.
+func TestThePermanentAddressOfThisMachine(t *testing.T) {
+	if mac, err := permanentMAC("lo"); err == nil && mac != "00:00:00:00:00:00" {
+		t.Errorf("loopback's permanent address %q", mac)
+	}
+	if _, err := permanentMAC("pf90-none0"); err == nil {
+		t.Error("a missing interface has a permanent address")
+	}
+	if _, err := permanentMAC(strings.Repeat("x", 16)); err == nil {
+		t.Error("a name longer than IFNAMSIZ has a permanent address")
+	}
+	entries, _ := os.ReadDir("/sys/class/net")
+	for _, entry := range entries {
+		if _, err := os.Stat("/sys/class/net/" + entry.Name() + "/device"); err != nil {
+			continue
+		}
+		if mac, err := permanentMAC(entry.Name()); err == nil && !macPattern.MatchString(mac) {
+			t.Errorf("%s: permanent address %q", entry.Name(), mac)
+		}
+	}
+}
+
 func TestALinkOfUnknownStateIsUpWithItsCarrier(t *testing.T) {
 	// A driver that doesn't track the operstate, as QEMU's USB Ethernet:
 	// the carrier says whether it carries traffic. Without a carrier file
