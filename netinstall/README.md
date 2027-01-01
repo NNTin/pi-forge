@@ -271,7 +271,7 @@ pi-forge reachable from the internet: it reads no device secret and talks to no 
   no identity.
 - **CSRF.** Every form it accepts, the only requests that change anything, needs the `Origin`
   `https://<control.publicHost>` and the form's token, an HMAC of the username with a key that the pod makes at start:
-  after a restart, reload the page. Every answer has a Content-Security-Policy without scripts.
+  after a restart, reload the page. Every answer has a Content-Security-Policy without scripts, and `Referrer-Policy: same-origin`: under `no-referrer` a browser sends the page's own forms with `Origin: null`, which the page refuses ([#90](https://github.com/NNTin/pi-forge/issues/90)).
 - **Each Pi** shows its host name and MACs, its links (LAN, Wi-Fi, both) and boot order (such as `0xf412, network
   first`) from its agent's last report, the image, release and commit it runs from the agent or else from the install
   record, the last check-in, and whether it can be network installed. It can when the device view lists it with valid
