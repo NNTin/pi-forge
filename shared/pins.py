@@ -37,11 +37,14 @@ ROOT = Path(__file__).resolve().parent.parent
 PINS = ROOT / "shared/pins.json"
 FLAKE = ROOT / "os/nixos/flake.nix"
 EMEET_PIXYD = "NNTin/emeet-pixyd"
+RPI_IMAGER = "raspberrypi/rpi-imager"
 
 COMMIT = r"[0-9a-f]{40}"
 # git describe --tags --always: a tag, a tag with the commits since it and the
 # abbreviated commit, or, without any tag, the abbreviated commit alone.
 LABEL = r"v\d+\.\d+\.\d+(?:-\d+-g[0-9a-f]{7,40})?|[0-9a-f]{7,40}"
+# A release tag, not a prerelease.
+RELEASE_TAG = r"v\d+\.\d+\.\d+"
 # Every pin and what its value looks like.
 FIELDS = {
     "ao": {"revision": COMMIT},
@@ -50,6 +53,11 @@ FIELDS = {
         "repository": re.escape(EMEET_PIXYD),
         "commit": COMMIT,
         "version": LABEL,
+    },
+    "rpi-imager": {
+        "repository": re.escape(RPI_IMAGER),
+        "tag": RELEASE_TAG,
+        "commit": COMMIT,
     },
 }
 # The one emeet-pixyd.url line of flake.nix.

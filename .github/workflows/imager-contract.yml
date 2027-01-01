@@ -1,0 +1,70 @@
+name: Check the Imager contract
+
+# The settings registry (shared/imager_settings.py) follows the Raspberry Pi
+# Imager that shared/pins.json pins as rpi-imager (pi-forge#109). This job
+# checks out that commit and compares its contract, as
+# shared/imager_contract.py extracts it, with the committed snapshot
+# shared/imager-contract.json. The unit tests (shared/test_imager_settings.py)
+# check that the registry accounts for everything in the snapshot.
+#
+# The Imager checkout is untrusted data. It gets a directory of its own,
+# next to pi-forge's and without credentials, and is only read: nothing in it
+# is built, run or imported. The script runs from pi-forge's checkout with
+# python3 -I, so no file of the Imager checkout can be imported in its place.
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  contract:
+    name: Compare the pinned Imager with the contract snapshot
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: pi-forge
+
+      - name: Read the Imager pin
+        id: pins
+        working-directory: pi-forge
+        run: |
+          set -euo pipefail
+          {
+            echo "repository=$(python3 shared/pins.py get rpi-imager.repository)"
+            echo "tag=$(python3 shared/pins.py get rpi-imager.tag)"
+            echo "commit=$(python3 shared/pins.py get rpi-imager.commit)"
+          } >>"$GITHUB_OUTPUT"
+
+      # The pinned tag must still name the pinned commit.
+      - name: Check that the tag names the commit
+        env:
+          REPOSITORY: ${{ steps.pins.outputs.repository }}
+          TAG: ${{ steps.pins.outputs.tag }}
+          COMMIT: ${{ steps.pins.outputs.commit }}
+        run: |
+          set -euo pipefail
+          tagged=$(git ls-remote "https://github.com/$REPOSITORY.git" "refs/tags/$TAG^{}" | cut -f1)
+          if [[ -z $tagged ]]; then
+            tagged=$(git ls-remote "https://github.com/$REPOSITORY.git" "refs/tags/$TAG" | cut -f1)
+          fi
+          if [[ $tagged != "$COMMIT" ]]; then
+            echo "::error::$REPOSITORY $TAG names ${tagged:-no commit}, shared/pins.json pins $COMMIT"
+            exit 1
+          fi
+          echo "$REPOSITORY $TAG is $COMMIT"
+
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ steps.pins.outputs.repository }}
+          ref: ${{ steps.pins.outputs.commit }}
+          path: rpi-imager
+          persist-credentials: false
+
+      - name: Compare the contract with the snapshot
+        run: python3 -I pi-forge/shared/imager_contract.py check rpi-imager

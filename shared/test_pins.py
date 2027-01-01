@@ -17,6 +17,7 @@ PINS = {
     "ao": {"revision": "a" * 40},
     "pi-gen": {"revision": "b" * 40},
     "emeet-pixyd": {"repository": "NNTin/emeet-pixyd", "commit": "c" * 40, "version": "v1.2.3-4-gccccccc"},
+    "rpi-imager": {"repository": "raspberrypi/rpi-imager", "tag": "v2.1.0", "commit": "f" * 40},
 }
 FLAKE = '{\n  inputs = {\n    emeet-pixyd.url = "github:NNTin/emeet-pixyd/%s";\n  };\n}\n'
 
@@ -58,6 +59,9 @@ class LoadTest(TempDirTest):
         self.assertEqual(pins.get(loaded, "emeet-pixyd.repository"), "NNTin/emeet-pixyd")
         self.assertEqual(pins.get(loaded, "emeet-pixyd.commit"), "c" * 40)
         self.assertEqual(pins.get(loaded, "emeet-pixyd.version"), "v1.2.3-4-gccccccc")
+        self.assertEqual(pins.get(loaded, "rpi-imager.repository"), "raspberrypi/rpi-imager")
+        self.assertEqual(pins.get(loaded, "rpi-imager.tag"), "v2.1.0")
+        self.assertEqual(pins.get(loaded, "rpi-imager.commit"), "f" * 40)
 
     def test_accepts_every_form_of_git_describe(self):
         for version in ("v0.7.0", "v0.7.0-721-gccccccc", "v0.7.0-1-g" + "c" * 12, "ccccccc", "c" * 40):
@@ -105,6 +109,12 @@ class LoadTest(TempDirTest):
             "an empty label": changed(lambda p: p["emeet-pixyd"].update(version="")),
             "a number": changed(lambda p: p["ao"].update(revision=1)),
             "a trailing newline": changed(lambda p: p["ao"].update(revision="a" * 40 + "\n")),
+            "no Imager pin": changed(lambda p: p.pop("rpi-imager")),
+            "an Imager fork": changed(lambda p: p["rpi-imager"].update(repository="NNTin/rpi-imager")),
+            "an Imager branch as the commit": changed(lambda p: p["rpi-imager"].update(commit="qml")),
+            "an Imager prerelease": changed(lambda p: p["rpi-imager"].update(tag="v2.1.0-rc3")),
+            "an Imager tag without v": changed(lambda p: p["rpi-imager"].update(tag="2.1.0")),
+            "an Imager pin without its tag": changed(lambda p: p["rpi-imager"].pop("tag")),
         }
         for name, content in cases.items():
             with self.subTest(case=name), self.assertRaises(pins.PinError):
@@ -284,6 +294,29 @@ class RepositoryTest(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(result.stdout, loaded[name][field] + "\n")
 
+    def test_imager_is_pinned_to_v2_1_0(self):
+        # The Imager whose contract the settings registry follows (#109):
+        # v2.1.0, the tag's commit. Bumping it is a change of its own, with
+        # a new contract snapshot (shared/imager_contract.py).
+        self.assertEqual(
+            pins.load()["rpi-imager"],
+            {
+                "repository": "raspberrypi/rpi-imager",
+                "tag": "v2.1.0",
+                "commit": "59702384339f6096b9b84c98935384564a705fd1",
+            },
+        )
+
+    def test_the_cloud_init_port_names_the_imager_pin(self):
+        # Its header says which Imager it ports: the pinned one, by
+        # repository, tag and abbreviated commit, as pins.json has them.
+        import imager_cloudinit
+
+        pin = pins.load()["rpi-imager"]
+        header = " ".join(imager_cloudinit.__doc__.split())
+        self.assertIn("shared/pins.json pins as rpi-imager", header)
+        self.assertIn(f"{pin['repository']} {pin['tag']} at {pin['commit'][:8]}.", header)
+
     def test_get_fails_for_an_unknown_pin(self):
         result = run_script("get", "ao.branch")
         self.assertEqual(result.returncode, 1)
@@ -307,7 +340,8 @@ class RepositoryTest(unittest.TestCase):
                 ("RPi-Distro/pi-gen", "${{ steps.pins.outputs.revision }}"),
             ],
         )
-        for pin in ("ao.revision", "pi-gen.revision", "emeet-pixyd.repository", "emeet-pixyd.commit", "emeet-pixyd.version"):
+        for pin in ("ao.revision", "pi-gen.revision", "emeet-pixyd.repository", "emeet-pixyd.commit", "emeet-pixyd.version",
+                    "rpi-imager.repository", "rpi-imager.tag", "rpi-imager.commit"):
             with self.subTest(pin=pin):
                 self.assertIn(f"$(python3 shared/pins.py get {pin})", text)
         # images.yml builds the pinned commit of the pinned repository.
@@ -318,6 +352,26 @@ class RepositoryTest(unittest.TestCase):
         )
         self.assertNotIn("linux_arm64_sha256", text)
         self.assertNotIn("LarsArtmann", text)
+
+    def test_ci_compares_the_pinned_imager_with_the_contract_snapshot(self):
+        text = (pins.ROOT / ".github/workflows/imager-contract.yml").read_text(encoding="utf-8")
+        self.assertIn("on:\n  pull_request:\n", text)
+        # The pinned commit of the pinned repository, in a directory of its
+        # own next to pi-forge's, without credentials.
+        self.assertIn(
+            "      - uses: actions/checkout@v7\n"
+            "        with:\n"
+            "          repository: ${{ steps.pins.outputs.repository }}\n"
+            "          ref: ${{ steps.pins.outputs.commit }}\n"
+            "          path: rpi-imager\n"
+            "          persist-credentials: false\n",
+            text,
+        )
+        self.assertIn("      - uses: actions/checkout@v7\n        with:\n          path: pi-forge\n", text)
+        # Read by pi-forge's script, isolated from the checkout's files.
+        self.assertIn("run: python3 -I pi-forge/shared/imager_contract.py check rpi-imager\n", text)
+        self.assertIn('"refs/tags/$TAG^{}"', text)
+        self.assertEqual(text.count("actions/checkout@"), 2)
 
     def test_the_workflow_compares_the_flake_with_the_pins(self):
         self.assertIn("run: python3 shared/pins.py check\n", action("nixos", "check").read_text(encoding="utf-8"))
