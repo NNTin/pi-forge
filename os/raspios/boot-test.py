@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Boot a built Raspberry Pi OS image in QEMU and check its first boot.
 
-    boot-test.py IMAGE.img.xz ao|emeet --passwordless-sudo on|off
+    boot-test.py IMAGE.img.xz ao|emeet --passwordless-sudo on|off [--interfaces]
                  [--timeout SECONDS] [--ssh-port PORT]
 
 The image boots as Raspberry Pi Imager leaves it on a card: with a user-data
@@ -23,6 +23,22 @@ that key and checks, as the login user and without root:
     pi-forge-agent enroll`, it reports to the network install server's
     device API with fakes behind it (netinstall/server/fake_device_api.py),
     which this script serves on this machine, once its key is approved.
+
+With --interfaces (and passwordless sudo, for raspi-config) the user-data
+also has Imager's rpi: section with every interface, serial "Console &
+Hardware" and the USB gadget (pi-forge#114). cc_raspberry_pi applies it
+through raspi-config and rpi-usb-gadget on the first boot, then restarts the
+Pi for the firmware to apply config.txt. Here the restart ends QEMU, and the
+test boots the card again with its new cmdline.txt, as the firmware would.
+Before the first boot the image's config.txt must set none of it; after the
+second the test checks, with raspi-config and in the files, what
+cc_raspberry_pi changed: dtparam=i2c_arm=on, dtparam=spi=on, the w1-gpio
+overlay, enable_uart=1, the serial console in cmdline.txt, and the USB
+gadget's state (rpi-usb-gadget status, its module list, its overlay and its
+units). It doesn't check that the emulated board has those buses: this
+script passes the device tree as it is, without the overlays config.txt
+names, and the Pi 3 Model B that QEMU emulates has no USB device controller
+(rpi-usb-gadget is forced on for any board, as cc_raspberry_pi calls it).
 
 The machine is QEMU's raspi3b, a Raspberry Pi 3 Model B. QEMU emulates no
 Raspberry Pi firmware, so this script does the firmware's part: it reads the
@@ -70,6 +86,29 @@ INITRAMFS = "initramfs8"
 
 LOGIN_USER = "imager-test"
 HOSTNAME = "imager-firstboot"
+
+# The interfaces case (--interfaces). What cc_raspberry_pi writes to
+# config.txt through raspi-config for I2C, SPI, 1-Wire and the UART of the
+# serial port ("Console & Hardware" turns on both).
+INTERFACE_LINES = ("dtparam=i2c_arm=on", "dtparam=spi=on", "dtoverlay=w1-gpio", "enable_uart=1")
+# raspi-config's view of the same, and of the serial console: 0 is on.
+RASPI_CONFIG_STATES = {
+    "get_i2c": "I2C", "get_spi": "SPI", "get_onewire": "1-Wire", "get_serial_cons": "the serial console",
+    "get_serial_hw": "the UART",
+}
+# What raspi-config puts on cmdline.txt for the serial console.
+SERIAL_CONSOLE = "console=serial0,115200"
+# rpi-usb-gadget's overlay line, with or without its mode.
+GADGET_OVERLAY = "dtoverlay=dwc2"
+GADGET_MODULES = "/etc/modules-load.d/usb-gadget.conf"
+GADGET_UNITS = ("rpi-usb-gadget.service", "rpi-usb-gadget-ics.service")
+# What the kernel prints when the guest restarts, even with `quiet`.
+RESTART_LINE = "reboot: Restarting system"
+# The serial consoles of a test, and what each is called when its boot is
+# discarded (EmulationFault).
+CONSOLE = "console.log"
+RESTARTED_CONSOLE = "console-restarted.log"
+DISCARDED_CONSOLES = {CONSOLE: "console-discarded.log", RESTARTED_CONSOLE: "console-restarted-discarded.log"}
 
 SECTOR = 512
 FAT_TYPES = {0x0B, 0x0C, 0x0E}
@@ -120,6 +159,12 @@ class Limits:
     agent: float = 4 * 60
     poll: float = 5              # between two tries of something awaited
     stop: float = 15             # QEMU ending after SIGTERM
+
+
+# The whole test of the interfaces case, which boots the image twice: until
+# cc_raspberry_pi restarts it, and again. Three boots that each take all of
+# `boot` fit: the two of a try that is discarded, and the first of the next.
+INTERFACES_TOTAL = 60 * 60
 
 
 def say(message):
@@ -184,18 +229,21 @@ def require_tools():
 
 # ------------------------------------------------------------- the seed
 
-def seed(public_key, passwordless_sudo):
+def seed(public_key, passwordless_sudo, interfaces=False):
     """The user-data and network-config Imager writes for the test's settings.
 
     shared/imager_cloudinit.py renders them, as for a network install: a
     hostname, a user without a password, SSH with that one public key, the
     passwordless sudo choice, and a Wi-Fi network. The network does not
-    exist; the guest's Ethernet is eth0.
+    exist; the guest's Ethernet is eth0. With interfaces, the rpi: section
+    turns on every interface, serial "Console & Hardware" and the USB gadget.
     """
+    rpi = dict(i2c=True, spi=True, onewire=True, serial="console_and_hardware", usb_gadget=True) if interfaces else {}
     settings = imager_cloudinit.Settings(
         hostname=HOSTNAME, user=LOGIN_USER, ssh_enabled=True, ssh_keys=(public_key,),
         passwordless_sudo=passwordless_sudo,
         wifi_ssid="Example SSID", wifi_password="example-passphrase-not-real", wifi_country="DE",
+        **rpi,
     )
     return imager_cloudinit.files(settings, imager_cloudinit.RASPBERRY_PI_OS)
 
@@ -292,6 +340,18 @@ def uses_initramfs(config_txt):
     return any(line.replace(" ", "") == "auto_initramfs=1" for line in config_txt.splitlines())
 
 
+def config_lines(config_txt):
+    """The settings of config.txt: its lines without comments and blanks."""
+    return [line.strip() for line in config_txt.splitlines() if line.strip() and not line.strip().startswith("#")]
+
+
+def rpi_section_lines(config_txt):
+    """The lines of config.txt that the test's rpi: section makes
+    cc_raspberry_pi write: the interfaces' and the USB gadget's overlay."""
+    lines = config_lines(config_txt)
+    return [line for line in lines if line in INTERFACE_LINES or line.split(",")[0] == GADGET_OVERLAY]
+
+
 # What the test adds to cmdline.txt.
 EXTRA_PARAMETERS = (
     # The firmware adds this when it enables the mini UART (enable_uart=1).
@@ -352,6 +412,26 @@ def qemu_command(image, *, kernel, device_tree, initramfs, command_line, console
     return [str(word) for word in command]
 
 
+@dataclass(frozen=True)
+class Firmware:
+    """The firmware's part, which the test does: what it loads from the
+    boot partition and passes to QEMU, for one boot or, when the guest
+    restarts, another."""
+
+    image: Path
+    kernel: Path
+    device_tree: Path
+    initramfs: Path
+    ssh_port: int
+
+    def command(self, cmdline_txt, console):
+        """The QEMU command of a boot with this cmdline.txt, its serial console in the file console."""
+        return qemu_command(
+            self.image, kernel=self.kernel, device_tree=self.device_tree, initramfs=self.initramfs,
+            command_line=kernel_command_line(cmdline_txt), console=console, ssh_port=self.ssh_port,
+        )
+
+
 class Machine:
     """A running QEMU; its output is in the log file."""
 
@@ -363,6 +443,13 @@ class Machine:
                 self.process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=output)
             except FileNotFoundError:
                 raise Failure(f"{command[0]} is not installed") from None
+
+    def ended(self):
+        """The exit code of QEMU once it has ended; NotYet while it runs."""
+        code = self.process.poll()
+        if code is None:
+            raise NotYet("the guest is still running")
+        return f"exit code {code}"
 
     def require_running(self):
         code = self.process.poll()
@@ -749,6 +836,80 @@ def check_agent(guest, api):
     say("ok: pi-forge-agent.service runs, and its key, made on the device, is root's alone")
 
 
+# ------------------------------------------------- Imager's rpi: section
+
+def boot_until_restart(firmware, cmdline_txt, work, limits):
+    """The first boot of the interfaces case, until cc_raspberry_pi restarts the guest.
+
+    cc_raspberry_pi restarts the Pi once it has applied the rpi: section,
+    for the firmware to apply config.txt. QEMU runs with -no-reboot, so the
+    restart ends it: the kernel's last words on the console say that it
+    restarted, not that it powered off or stopped.
+    """
+    console = work / CONSOLE
+    command = firmware.command(cmdline_txt, console)
+    say(f"Starting QEMU: {shlex.join(command)}")
+    machine = Machine(command, work / "qemu.log", limits)
+    try:
+        ended = wait_until(
+            machine.ended, what="the guest did not restart (cc_raspberry_pi restarts it once it has applied the "
+            "rpi: section)", timeout=limits.boot + limits.first_boot, poll=limits.poll,
+        )
+    finally:
+        machine.stop()
+    if RESTART_LINE not in console.read_text(encoding="utf-8", errors="replace"):
+        log = machine.log.read_text(encoding="utf-8", errors="replace").strip() or "(no output)"
+        raise Failure(f"QEMU ended with {ended} before the guest restarted: {log}")
+    say(f"ok: the first boot restarted the guest ({RESTART_LINE!r}, QEMU ended with {ended})")
+
+
+def check_rpi_section(guest):
+    """What cc_raspberry_pi set on the first boot: the interfaces and the
+    serial port through raspi-config, the USB gadget through rpi-usb-gadget.
+
+    Configuration only: the emulated board has none of the buses, and no
+    USB device controller for the gadget.
+    """
+    sem = guest.output("sudo -n ls /var/lib/cloud/instance/sem").split()
+    if not any(name.startswith("config_") and name.endswith("raspberry_pi") for name in sem):
+        raise Failure(f"cloud-init has not run cc_raspberry_pi: no semaphore of it among {sem}")
+    off = []
+    for function, what in RASPI_CONFIG_STATES.items():
+        state = guest.output(f"sudo -n raspi-config nonint {function}")
+        if state != "0":
+            off.append(f"{what} ({function} says {state!r})")
+    if off:
+        raise Failure(f"raspi-config says these are off: {', '.join(off)}")
+    say("ok: cloud-init ran cc_raspberry_pi, and raspi-config says I2C, SPI, 1-Wire, the serial console and the "
+        "UART are on")
+
+    lines = config_lines(guest.output("cat /boot/firmware/config.txt"))
+    missing = [line for line in INTERFACE_LINES if line not in lines]
+    if missing:
+        raise Failure(f"config.txt lacks {', '.join(missing)}: {lines}")
+    cmdline = guest.output("cat /boot/firmware/cmdline.txt").split()
+    if SERIAL_CONSOLE not in cmdline:
+        raise Failure(f"cmdline.txt has no serial console {SERIAL_CONSOLE}: {' '.join(cmdline)}")
+    say(f"ok: config.txt has {', '.join(INTERFACE_LINES)}, and cmdline.txt the serial console {SERIAL_CONSOLE}")
+
+    overlays = [line for line in lines if line.split(",")[0] == GADGET_OVERLAY]
+    if not overlays:
+        raise Failure(f"config.txt has no {GADGET_OVERLAY} overlay for the USB gadget: {lines}")
+    status = guest.output("sudo -n rpi-usb-gadget status")
+    if "USB Gadget mode is on" not in status:
+        raise Failure(f"`rpi-usb-gadget status` does not say it is on: {status}")
+    modules = guest.output(f"cat {GADGET_MODULES}").split()
+    if "libcomposite" not in modules:
+        raise Failure(f"{GADGET_MODULES} does not load libcomposite: {modules}")
+    result = guest.run(f"systemctl is-enabled {' '.join(GADGET_UNITS)}")
+    states = result.stdout.split()
+    if states != ["enabled"] * len(GADGET_UNITS):
+        raise Failure(f"the USB gadget's units are not enabled: {dict(zip(GADGET_UNITS, states))} "
+                      f"{output_of(result) if result.returncode else ''}".rstrip())
+    say(f"ok: the USB gadget is on: `rpi-usb-gadget status` says so, config.txt has {overlays[0]}, {GADGET_MODULES} "
+        f"loads libcomposite, and {' and '.join(GADGET_UNITS)} are enabled")
+
+
 # ------------------------------------------------------------- the test
 
 @dataclass(frozen=True)
@@ -758,12 +919,14 @@ class Options:
     passwordless_sudo: bool
     ao_revision: str  # the NNTin/ao commit of the AO bundle
     ssh_port: int = 2222
+    # The rpi: section with every interface and the USB gadget.
+    interfaces: bool = False
 
 
 def prepare(options, work, limits):
     """Decompress the image and leave it as Imager leaves a card.
 
-    Returns the image, the private key and the QEMU command.
+    Returns the private key, the image and the firmware's part.
     """
     require_tools()
     raw = work / "image.img"
@@ -790,28 +953,32 @@ def prepare(options, work, limits):
     run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "pi-forge boot test", "-f", key],
         what="generating the login key", timeout=limits.tool)
     public_key = key.with_suffix(".pub").read_text(encoding="utf-8").strip()
-    for name, content in seed(public_key, options.passwordless_sudo).items():
+    config_txt = image.read_text("config.txt")
+    if options.interfaces:
+        # Else the test could not tell what cc_raspberry_pi wrote.
+        already = rpi_section_lines(config_txt)
+        if already:
+            raise Failure(f"the image's config.txt already has {', '.join(already)}")
+        say(f"ok: the image's config.txt has none of {', '.join(INTERFACE_LINES)} and no {GADGET_OVERLAY} overlay")
+    for name, content in seed(public_key, options.passwordless_sudo, options.interfaces).items():
         (work / name).write_text(content, encoding="utf-8")
         image.write(work / name, name)
+    rpi = ", every interface, serial Console & Hardware and the USB gadget" if options.interfaces else ""
     say(f"ok: wrote user-data and network-config as Raspberry Pi Imager does: user {LOGIN_USER}, "
-        f"hostname {HOSTNAME}, passwordless sudo {'on' if options.passwordless_sudo else 'off'}")
+        f"hostname {HOSTNAME}, passwordless sudo {'on' if options.passwordless_sudo else 'off'}{rpi}")
 
-    initramfs = image.extract(INITRAMFS, work) if uses_initramfs(image.read_text("config.txt")) else None
-    command = qemu_command(
-        raw,
+    firmware = Firmware(
+        image=raw,
         kernel=image.extract(KERNEL, work),
         device_tree=image.extract(DEVICE_TREE, work),
-        initramfs=initramfs,
-        command_line=kernel_command_line(image.read_text("cmdline.txt")),
-        console=work / "console.log",
+        initramfs=image.extract(INITRAMFS, work) if uses_initramfs(config_txt) else None,
         ssh_port=options.ssh_port,
     )
+    # Fail now, not after the boot, on a cmdline.txt the kernel can't have.
+    kernel_command_line(image.read_text("cmdline.txt"))
     size = image.grow_to_power_of_two()
     say(f"ok: the SD card of the guest is {size / 2**30:g} GiB")
-    return key, command
-
-
-DISCARDED_CONSOLE = "console-discarded.log"
+    return key, image, firmware
 
 
 def boot_test(options, limits, work):
@@ -841,10 +1008,10 @@ def warn(message):
 
 
 def discard(work):
-    """Empty the work directory but for the console of the discarded boot."""
+    """Empty the work directory but for the consoles of the discarded boot."""
     for path in work.iterdir():
-        if path.name == "console.log":
-            path.rename(work / DISCARDED_CONSOLE)
+        if path.name in DISCARDED_CONSOLES:
+            path.rename(work / DISCARDED_CONSOLES[path.name])
         else:
             path.unlink()
 
@@ -860,7 +1027,7 @@ def first_boot(options, limits, work):
         times[name] = now - started
         started = now
 
-    key, command = prepare(options, work, limits)
+    key, image, firmware = prepare(options, work, limits)
     phase("prepare")
 
     # Enrolling the agent needs root: only the boot with passwordless sudo
@@ -868,6 +1035,13 @@ def first_boot(options, limits, work):
     # agent is quiet until it is enrolled.
     api = DeviceApi() if options.passwordless_sudo else None
     try:
+        console = work / CONSOLE
+        if options.interfaces:
+            boot_until_restart(firmware, image.read_text("cmdline.txt"), work, limits)
+            phase("boot until the restart")
+            console = work / RESTARTED_CONSOLE
+        # After a restart, cmdline.txt as the first boot left it.
+        command = firmware.command(image.read_text("cmdline.txt"), console)
         say(f"Starting QEMU: {shlex.join(command)}")
         machine = Machine(command, work / "qemu.log", limits)
         try:
@@ -888,6 +1062,8 @@ def first_boot(options, limits, work):
                 check_emeet(guest)
             if api:
                 check_agent(guest, api)
+            if options.interfaces:
+                check_rpi_section(guest)
             machine.require_running()
             phase("checks")
         finally:
@@ -900,7 +1076,12 @@ def first_boot(options, limits, work):
 
 def print_console(work):
     """The serial console of the guest, folded in the log of a workflow."""
-    titles = {DISCARDED_CONSOLE: "Serial console of the discarded boot", "console.log": "Serial console of the guest"}
+    titles = {
+        DISCARDED_CONSOLES[CONSOLE]: "Serial console of the discarded boot",
+        DISCARDED_CONSOLES[RESTARTED_CONSOLE]: "Serial console of the discarded boot, after the restart",
+        CONSOLE: "Serial console of the guest",
+        RESTARTED_CONSOLE: "Serial console of the guest, after the restart",
+    }
     for name, title in titles.items():
         console = work / name
         if console.is_file():
@@ -930,11 +1111,17 @@ def main(argv):
     parser.add_argument("variant", choices=("ao", "emeet"))
     parser.add_argument("--passwordless-sudo", choices=("on", "off"), required=True,
                         help="the passwordless sudo choice of the user-data")
-    parser.add_argument("--timeout", type=float, default=Limits.total,
-                        help="seconds the whole test may take (default: %(default)g)")
+    parser.add_argument("--interfaces", action="store_true",
+                        help="also turn on every interface, serial Console & Hardware and the USB gadget "
+                             "(needs --passwordless-sudo on)")
+    parser.add_argument("--timeout", type=float,
+                        help=f"seconds the whole test may take (default: {Limits.total:g}, "
+                             f"{INTERFACES_TOTAL:g} with --interfaces)")
     parser.add_argument("--ssh-port", type=int, default=Options.ssh_port,
                         help="the local port for the guest's SSH (default: %(default)s)")
     arguments = parser.parse_args(argv)
+    if arguments.interfaces and arguments.passwordless_sudo != "on":
+        parser.error("--interfaces needs --passwordless-sudo on: raspi-config runs as root")
 
     try:
         revision = pins.load()["ao"]["revision"]
@@ -944,10 +1131,13 @@ def main(argv):
     options = Options(
         image=arguments.image, variant=arguments.variant,
         passwordless_sudo=arguments.passwordless_sudo == "on", ao_revision=revision,
-        ssh_port=arguments.ssh_port,
+        ssh_port=arguments.ssh_port, interfaces=arguments.interfaces,
     )
-    limits = Limits(total=arguments.timeout)
+    total = arguments.timeout or (INTERFACES_TOTAL if arguments.interfaces else Limits.total)
+    limits = Limits(total=total)
     name = f"{options.image.name}, passwordless sudo {arguments.passwordless_sudo}"
+    if options.interfaces:
+        name += ", every interface and the USB gadget"
 
     # The limit of the whole test, whatever a step is waiting for.
     for number in (signal.SIGALRM, signal.SIGTERM):

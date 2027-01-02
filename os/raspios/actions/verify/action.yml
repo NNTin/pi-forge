@@ -1,7 +1,8 @@
 name: Verify a Raspberry Pi OS image
 description: >-
   Check a built Raspberry Pi OS image before it is published: its contents,
-  and its first boot in QEMU with the settings Raspberry Pi Imager writes.
+  and its first boot in QEMU with the settings Raspberry Pi Imager writes,
+  the interfaces and the USB gadget of its rpi: section included.
 
 inputs:
   image:
@@ -61,3 +62,14 @@ runs:
         IMAGE: ${{ inputs.image }}
         VARIANT: ${{ inputs.variant }}
       run: python3 os/raspios/boot-test.py "$IMAGE" "$VARIANT" --passwordless-sudo off
+
+    # Imager's rpi: section (pi-forge#114): every interface, serial "Console &
+    # Hardware" and the USB gadget, which cc_raspberry_pi applies with
+    # raspi-config (as root: passwordless sudo). The configuration only: the
+    # emulated board has none of the buses.
+    - name: Boot the image with every interface and the USB gadget
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        VARIANT: ${{ inputs.variant }}
+      run: python3 os/raspios/boot-test.py "$IMAGE" "$VARIANT" --passwordless-sudo on --interfaces

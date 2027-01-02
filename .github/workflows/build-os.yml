@@ -156,12 +156,13 @@ jobs:
     name: Verify
     needs: [check, build]
     runs-on: ubuntu-24.04-arm
-    # The longest verify action boots its image twice in an emulator, and each
-    # boot test ends itself after 40 minutes at most, a boot it discards and
-    # repeats included. The 10 minutes beyond that are for the checkout, the
-    # download and the other checks, so that it is a boot test that ends a
-    # slow run, with its report. A unit test of that action holds the sum.
-    timeout-minutes: 90
+    # The longest verify action runs three boot tests in an emulator: two end
+    # themselves after 40 minutes at most, a boot they discard and repeat
+    # included, and the one with every interface, which boots twice, after 60.
+    # The 10 minutes beyond that are for the checkout, the download and the
+    # other checks, so that it is a boot test that ends a slow run, with its
+    # report. A unit test of that action holds the sum.
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.check.outputs.matrix) }}
