@@ -146,19 +146,21 @@ in
         machine.succeed("test -s /etc/ssh/ssh_host_ed25519_key")
 
     def sshd_settings(machine):
+        # Older OpenSSH prints the keywords of sshd -T in lower case, newer in
+        # the case of sshd_config(5).
         settings: dict[str, str] = {}
         for line in machine.succeed("sshd -T").splitlines():
             name, _, value = line.partition(" ")
-            settings[name] = value
+            settings[name.lower()] = value
         return settings
 
     def check_sshd(machine, password_login):
         machine.wait_for_unit("sshd.service")
         machine.wait_for_open_port(22)
         settings = sshd_settings(machine)
-        assert settings["passwordauthentication"] == ("yes" if password_login else "no"), settings
-        assert settings["kbdinteractiveauthentication"] == "no", settings
-        assert settings["permitrootlogin"] == "no", settings
+        assert settings.get("passwordauthentication") == ("yes" if password_login else "no"), settings
+        assert settings.get("kbdinteractiveauthentication") == "no", settings
+        assert settings.get("permitrootlogin") == "no", settings
 
     # -n: the remote command reads no input, and the backdoor shell's stdin
     # is the driver's console, so keep ssh off it.
