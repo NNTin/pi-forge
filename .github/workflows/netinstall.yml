@@ -716,10 +716,19 @@ jobs:
               return base64.b64encode(raw).decode(), hashlib.sha256(raw).hexdigest()
           device_key, device_fingerprint = key("device key")
           pending_key, pending_fingerprint = key("pending key")
+          # The view as pi-forge#113 writes it: the shown settings, facts of the rest.
           put("configmaps", "netinstall-devices-view", {
               "settings": json.dumps({"state": "valid", "devices": 1}),
               "dc-a6-32-00-00-01": json.dumps({"hostname": "pi-forge-example-1", "image": "pi-forge-emeet",
-                  "channel": "nightly", "disk": "sd", "agent": True, "valid": True})})
+                  "channel": "nightly", "disk": "sd", "agent": True, "valid": True,
+                  "timezone": "Europe/Berlin", "keyboard": "de", "user": {"name": "pi"}, "passwordless_sudo": False,
+                  "ssh": {"enabled": True, "password_authentication": False},
+                  "wifi": {"ssid": "Example network", "open": False, "country": "DE", "hidden": False,
+                           "wpa3_only": False},
+                  "interfaces": {"i2c": False, "spi": False, "onewire": False, "serial": "disabled",
+                                 "usb_gadget": False},
+                  "password_set": True, "wifi_passphrase_set": True,
+                  "ssh_key_fingerprints": ["SHA256:" + "A" * 43]})})
           put("configmaps", "netinstall-installed", {"dc-a6-32-00-00-01": json.dumps({
               "token_sha256": hashlib.sha256(b"placeholder-token-000000000001").hexdigest(), "attempts": 1,
               "done": True})})
@@ -788,10 +797,27 @@ jobs:
           csrf=$(grep -oE 'name="csrf" value="[0-9a-f]{64}"' answer.html | head -n 1 | cut -d'"' -f4)
           test -n "$csrf"
 
-          # The confirmation warns that the disk is wiped.
+          # The confirmation warns that the disk is wiped, and its form is that
+          # of the image's manifest entry in the release (#117): no interfaces
+          # on NixOS, and why; the interfaces on Raspberry Pi OS. It is
+          # pre-filled from the device view, the passphrase field empty.
           test "$(status "${who[@]}" "$page/rollout?device=$one&image=pi-forge-nixos-ao-rpi4&channel=v0.9.0")" = 200
           grep -F "It wipes the device's disk" answer.html
           grep -F '/var/lib/ao' answer.html
+          grep -F 'name="confirm_hostname"' answer.html
+          grep -F 'Settings for this install (NixOS)' answer.html
+          if grep -F 'name="interfaces.' answer.html; then
+            echo "the NixOS image's form offers the interfaces" >&2
+            exit 1
+          fi
+          grep -F '<li>I2C: needs a cloudinit-rpi image (Raspberry Pi OS)' answer.html
+          test "$(status "${who[@]}" "$page/rollout?device=$one&image=pi-forge-emeet&channel=v0.9.0")" = 200
+          grep -F 'Settings for this install (Raspberry Pi OS)' answer.html
+          grep -F 'name="interfaces.i2c"' answer.html
+          grep -F 'name="hostname" value="pi-forge-example-1"' answer.html
+          grep -F 'name="wifi.ssid" value="Example network"' answer.html
+          grep -F '<input type="password" name="wifi.password" aria-label="Wi-Fi passphrase" autocomplete="new-password">' \
+            answer.html
 
           # CSRF: the Origin and the token, on every POST.
           form=(--data-urlencode "device=$one" --data-urlencode image=pi-forge-emeet --data-urlencode channel=v0.9.0
@@ -830,14 +856,31 @@ jobs:
             "$page/rollouts/cancel")" = 303
           test -z "$(rollout)"
 
-          # A rollout with Wi-Fi (#104): the Secret holds it, the page shows only that it is set.
+          # A setting the image's entry doesn't allow: refused, never dropped (#117).
+          test "$(status "${who[@]}" -H "Origin: $origin" --data-urlencode "device=$one" \
+            --data-urlencode image=pi-forge-nixos-ao-rpi4 --data-urlencode channel=v0.9.0 --data-urlencode wipe=yes \
+            --data-urlencode confirm_hostname=pi-forge-example-1 --data-urlencode interfaces.i2c=on \
+            --data-urlencode "csrf=$csrf" "$page/rollouts/start")" = 400
+          grep -F 'I2C: this image of this release doesn&#x27;t allow it' answer.html
+          test -z "$(rollout)"
+
+          # A rollout with settings (#104, #117): the Secret holds only those
+          # that aren't kept, the page shows their values and only that the
+          # passphrase is set.
           test "$(status "${who[@]}" -H "Origin: $origin" "${form[@]}" --data-urlencode "csrf=$csrf" \
-            --data-urlencode "wifi_ssid=Page network" --data-urlencode "wifi_passphrase=page-passphrase" \
-            --data-urlencode wifi_country=de "$page/rollouts/start")" = 303
-          rollout | jq -e '.wifi == {ssid: "Page network", password: "page-passphrase", country: "DE"}' >/dev/null
+            --data-urlencode wifi=set --data-urlencode "wifi.ssid=Page network" \
+            --data-urlencode "wifi.password=page-passphrase" --data-urlencode wifi.country=de \
+            --data-urlencode hostname=pi-forge-example-1 --data-urlencode timezone= \
+            --data-urlencode interfaces.i2c=on --data-urlencode interfaces.serial=hardware \
+            --data-urlencode ssh.enabled=keep "$page/rollouts/start")" = 303
+          rollout | jq -e '.wifi == {ssid: "Page network", password: "page-passphrase", country: "DE"} and
+            .timezone == null and (has("timezone")) and .interfaces == {i2c: true, serial: "hardware"} and
+            (has("hostname") | not) and (has("ssh") | not)' >/dev/null
           wifi_token=$(rollout | jq -r .install_token)
           test "$(status "${who[@]}" "$page/")" = 200
-          grep -F 'Wi-Fi: set with this rollout' answer.html
+          grep -F '<div>Wi-Fi passphrase: set with this rollout</div>' answer.html
+          grep -F '<div>Wi-Fi network: Page network</div>' answer.html
+          grep -F '<div>Serial: Hardware</div>' answer.html
           test "$(status "${who[@]}" -H "Origin: $origin" --data-urlencode "device=$one" --data-urlencode "csrf=$csrf" \
             "$page/rollouts/cancel")" = 303
           test -z "$(rollout)"
@@ -852,9 +895,11 @@ jobs:
           docker logs control >control.log 2>&1
           cat control.log
           grep -F '"event": "rollout-requested"' control.log | grep -F '"user": "owner"'
+          grep -F '"event": "rollout-requested"' control.log | grep -F '"release": "v0.9.0"' | grep -F \
+            '"settings": ["interfaces.i2c", "interfaces.serial", "timezone", "wifi.country", "wifi.password", "wifi.ssid"]'
           grep -F '"event": "rollout-cancelled"' control.log
-          for secret in "$token" "$digest" placeholder-token- "$settings_digest" "$wifi_token" "Page network" \
-              page-passphrase \
+          # The SSID is shown by design (#113); the passphrase never.
+          for secret in "$token" "$digest" placeholder-token- "$settings_digest" "$wifi_token" page-passphrase \
               "$(python3 -c 'import base64, hashlib; print(base64.b64encode(hashlib.sha256(b"device key").digest()).decode())')"; do
             if grep -F -- "$secret" answers.html control.log; then
               echo "the page or its log holds a secret value" >&2
@@ -864,7 +909,8 @@ jobs:
 
       # pi-forge#90: the steps above set Origin by hand, as no browser does. Under
       # Referrer-Policy no-referrer a browser sends "Origin: null" and the page
-      # refused every form (pi-forge#107). Post the forms from Chrome itself.
+      # refused every form (pi-forge#107). Post the forms from Chrome itself,
+      # with settings from the rollout form (#117).
       - name: Post the page's forms from a browser
         run: |
           set -euo pipefail
@@ -880,6 +926,13 @@ jobs:
             jq -e '(.data // {}) | has("dc-a6-32-00-00-01") | not'
           docker logs control >control.log 2>&1
           test "$(grep -F '"event": "rollout-requested"' control.log | grep -cF '"image": "pi-forge-nixos-ao-rpi4"')" = 1
+          # Its settings from Chrome (#117): named in the log, the passphrase nowhere.
+          grep -F '"event": "rollout-requested"' control.log | grep -F '"image": "pi-forge-nixos-ao-rpi4"' | grep -F \
+            '"settings": ["ssh.enabled", "timezone", "wifi.country", "wifi.password", "wifi.ssid"]'
+          if grep -F browser-SECRET-passphrase control.log; then
+            echo "the page's log holds the passphrase from the browser" >&2
+            exit 1
+          fi
           test "$(grep -cF '"event": "rollout-cancelled"' control.log)" = 3
 
       - name: Stop the page

@@ -1158,6 +1158,19 @@ def rollout_conflicts(key, merged, devices, rollout_values):
 YESCRYPT_PREFIXES = ("$y$", "$gy$")
 
 
+def release_offer(release):
+    """What Imager, and pi-forge, offer for the image of a release: the
+    registry's gating function (imager_settings.offer) for its manifest
+    entry's init_format and OS capabilities and the board's device
+    capabilities. The server checks a device's merged settings against it
+    (release_problems), and the control page offers exactly these settings
+    in its rollout form (pi-forge#117).
+
+    release is the server's releases.ReleaseImage, or anything with its
+    init_format, os_capabilities and device_capabilities."""
+    return imager_settings.offer(release.init_format, release.os_capabilities, release.device_capabilities)
+
+
 def release_problems(device, release):
     """"FIELD: problem" for each of a device's merged settings that the
     release it installs doesn't allow, checked through the registry's
@@ -1178,7 +1191,7 @@ def release_problems(device, release):
     settings that need none and nothing else; an unknown capability offers
     nothing. The problems name the field and the release, never a value.
     """
-    offer = imager_settings.offer(release.init_format, release.os_capabilities, release.device_capabilities)
+    offer = release_offer(release)
     settings = device.imager_settings()
     image = f"{device.image.name} of release {release.tag}"
     problems = []

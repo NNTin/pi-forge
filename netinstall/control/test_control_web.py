@@ -5,16 +5,22 @@ import json
 import re
 import threading
 import unittest
+import unittest.mock
 from dataclasses import replace
 from urllib.parse import urlencode
 
 from test_control_state import (  # sets the path
-    IMAGER, NAMES, ONE, OLD_ROLLOUT_TOKEN, THREE, TWO, Fixture, fingerprint, recorded,
+    DEVICE_SSH_FINGERPRINT, DEVICE_SSH_KEY, HOME_SSID, IMAGER, NAMES, ONE, OLD_ROLLOUT_TOKEN, THREE, TWO, Fixture,
+    fingerprint, recorded, ssh_key, view_entry,
 )
 
 import control_web  # noqa: E402
 from control_web import ADMINS, App, Csrf, Server, User  # noqa: E402
+import fake_services  # noqa: E402
+import imager_settings  # noqa: E402
 from install_state import Entry  # noqa: E402
+from releases import GitHub, ReleaseError, Releases  # noqa: E402
+import rollout_form  # noqa: E402
 import rollouts  # noqa: E402
 from rollouts import AgentAnswer  # noqa: E402
 
@@ -334,11 +340,13 @@ class HttpTest(unittest.TestCase, WebFixture):
         self.assertIn("It wipes the device's disk", text)
         self.assertIn('name="wipe"', text)
         self.assertNotIn("/var/lib/ao", text)
-        self.assertNotIn('name="hostname"', text)
+        self.assertNotIn('name="confirm_hostname"', text)
         _, _, text = self.confirm(image="pi-forge-nixos-ao-rpi4")
         self.assertIn("<code>/var/lib/ao</code>", text)
-        self.assertIn('name="hostname"', text)
-        self.assertIn("<code>pi-one</code>", text)
+        # The current host name, as a field of its own: the hostname field sets a new one.
+        self.assertIn('name="confirm_hostname"', text)
+        self.assertIn("Type the current host name <code>pi-one</code>", text)
+        self.assertIn('name="hostname" value="pi-one"', text)
 
     def test_no_confirmation_for_other_devices(self):
         self.assertEqual(self.confirm(mac=THREE)[0], 409)
@@ -371,32 +379,75 @@ class HttpTest(unittest.TestCase, WebFixture):
         self.assertEqual(self.post("/rollouts/cancel", {"device": ONE})[0], 409)
         self.assertIn(ONE, self.kube.rollouts())
 
+    def start(self, **fields):
+        return self.post("/rollouts/start", {"device": ONE, "image": "pi-forge-emeet", "channel": "nightly",
+                                             "wipe": "yes", **fields})
+
     def test_a_rollout_with_wifi(self):
-        # pi-forge#104: the fields are in the confirmation's POST form only, empty.
-        _, _, text = self.request("GET", "/rollout?" + urlencode({"device": ONE, "image": "pi-forge-emeet",
-                                                                  "channel": "nightly"}))
+        # The passphrase field is in the confirmation's POST form only, always empty.
+        _, _, text = self.confirm()
         form = re.search(r'<form method="post" action="/rollouts/start">(.*?)</form>', text, re.S).group(1)
-        for name in ("wifi_ssid", "wifi_passphrase", "wifi_country"):
-            self.assertIn(f'name="{name}"', form)
-            self.assertNotRegex(form, rf'name="{name}"[^>]*value=')
-        self.assertIn('type="password" name="wifi_passphrase"', form)
-        # Half the fields: refused, nothing written.
-        for fields in ({"wifi_ssid": "net"}, {"wifi_passphrase": "a-passphrase"}, {"wifi_country": "DE"}):
+        self.assertIn('type="password" name="wifi.password"', form)
+        self.assertNotRegex(form, r'name="wifi.password"[^>]*value=')
+        self.assertIn(f'name="wifi.ssid" value="{HOME_SSID}"', form)
+        self.assertIn('name="wifi.country" value="DE"', form)
+        # Wi-Fi fields changed without choosing set: refused, nothing written.
+        for fields in ({"wifi.ssid": "net"}, {"wifi.password": "a-passphrase"}, {"wifi.country": "NL"},
+                       {"wifi": "set", "wifi.ssid": "net"}):
             with self.subTest(fields=fields):
-                self.assertEqual(self.post("/rollouts/start", {"device": ONE, "image": "pi-forge-emeet",
-                                                               "channel": "nightly", "wipe": "yes", **fields})[0], 400)
+                self.assertEqual(self.start(**fields)[0], 400)
         self.assertEqual(self.kube.rollouts(), {})
-        status, _, _ = self.post("/rollouts/start", {"device": ONE, "image": "pi-forge-emeet", "channel": "nightly",
-                                                     "wipe": "yes", "wifi_ssid": "Home net",
-                                                     "wifi_passphrase": "a-passphrase", "wifi_country": " de "})
+        status, _, _ = self.start(**{"wifi": "set", "wifi.ssid": "Other net", "wifi.password": "a-passphrase",
+                                     "wifi.country": " de "})
         self.assertEqual(status, 303)
         self.assertEqual(self.kube.rollouts()[ONE]["wifi"],
-                         {"ssid": "Home net", "password": "a-passphrase", "country": "DE"})
+                         {"ssid": "Other net", "password": "a-passphrase", "country": "DE"})
         _, _, text = self.request("GET", "/")
         row = re.search(r'<tr id="dc-a6-32-00-00-01">(.*?)</tr>', text).group(1)
-        self.assertIn("Wi-Fi: set with this rollout", row)
-        self.assertNotIn("Home net", text)
+        # pi-forge#113 shows the network's name; the passphrase stays write-only.
+        self.assertIn("<div>Wi-Fi network: Other net</div>", row)
+        self.assertIn("<div>Wi-Fi passphrase: set with this rollout</div>", row)
         self.assertNotIn("a-passphrase", text)
+
+    def test_a_rollout_with_settings(self):
+        status, _, _ = self.start(**{"hostname": "pi-renamed", "timezone": "", "ssh.enabled": "off",
+                                     "interfaces.serial": "console_and_hardware", "interfaces.i2c": "on",
+                                     "ssh_authorized_keys": DEVICE_SSH_KEY, "passwordless_sudo": "keep"})
+        self.assertEqual(status, 303)
+        written = self.kube.rollouts()[ONE]
+        self.assertEqual({name: written[name] for name in written if name != "install_token"}, {
+            "image": "pi-forge-emeet", "channel": "nightly", "hostname": "pi-renamed", "timezone": None,
+            "ssh": {"enabled": False}, "ssh_authorized_keys": [DEVICE_SSH_KEY],
+            "interfaces": {"i2c": True, "serial": "console_and_hardware"}})
+        requested = [line for line in self.logs if line["event"] == "rollout-requested"][-1]
+        self.assertEqual(requested["settings"], ["hostname", "interfaces.i2c", "interfaces.serial",
+                                                 "ssh.enabled", "ssh_authorized_keys", "timezone"])
+        _, _, text = self.request("GET", "/")
+        row = re.search(r'<tr id="dc-a6-32-00-00-01">(.*?)</tr>', text).group(1)
+        for shown in ("Hostname: pi-renamed", "SSH: off", "Serial: Console &amp; Hardware", "I2C: on",
+                      f"SSH public keys: {DEVICE_SSH_FINGERPRINT}"):
+            self.assertIn(f"<div>{shown}</div>", row)
+        self.assertNotIn(DEVICE_SSH_KEY.split()[1], text)
+
+    def test_a_field_the_entry_doesn_t_allow_is_a_400(self):
+        status, _, text = self.post("/rollouts/start", {"device": TWO, "image": "pi-forge-nixos-ao-rpi4",
+                                                        "channel": "nightly", "wipe": "yes",
+                                                        "confirm_hostname": "pi-two", "interfaces.i2c": "on"})
+        self.assertEqual(status, 400)
+        self.assertIn("I2C: this image of this release doesn&#x27;t allow it", text)
+        self.assertEqual(self.start(**{"user.password_hash": "$y$x"})[0], 400)
+        self.assertEqual(self.start(**{"wifi_ssid": "old field"})[0], 400)
+        self.assertEqual(self.kube.rollouts(), {})
+        self.assertEqual(self.logs[-1]["status"], 400)
+
+    def test_a_release_that_can_t_be_read(self):
+        self.images.failing = ReleaseError("cannot reach GitHub: timed out", transient=True)
+        status, _, text = self.confirm()
+        self.assertEqual(status, 503)
+        self.assertIn("can&#x27;t be read now", text)
+        self.assertNotIn('action="/rollouts/start"', text)
+        self.assertEqual(self.start()[0], 503)
+        self.assertEqual(self.kube.rollouts(), {})
 
     def test_cancel(self):
         self.set_rollout(ONE, OLD_ROLLOUT_TOKEN, rollouts.ARMED)
@@ -411,8 +462,12 @@ class HttpTest(unittest.TestCase, WebFixture):
         status, _, text = self.post("/rollouts/start", fields)
         self.assertEqual(status, 400)
         self.assertIn("/var/lib/ao", text)
-        self.assertEqual(self.post("/rollouts/start", {**fields, "hostname": " pi-two "})[0], 303)
-        self.assertEqual(self.kube.rollouts()[TWO]["image"], "pi-forge-nixos-ao-rpi4")
+        # The new host name is no confirmation of the current one.
+        self.assertEqual(self.post("/rollouts/start", {**fields, "hostname": "pi-two"})[0], 400)
+        self.assertEqual(self.post("/rollouts/start", {**fields, "confirm_hostname": " pi-two ",
+                                                       "hostname": "pi-renamed"})[0], 303)
+        written = self.kube.rollouts()[TWO]
+        self.assertEqual((written["image"], written["hostname"]), ("pi-forge-nixos-ao-rpi4", "pi-renamed"))
 
     def test_a_bad_device_field(self):
         self.assertEqual(self.post("/rollouts/start", {"device": "DC:A6:32:00:00:01", "wipe": "yes"})[0], 400)
@@ -437,41 +492,311 @@ class HttpTest(unittest.TestCase, WebFixture):
         self.assertEqual(requests[1]["reason"], "this page is reached through Authentik only")
 
 
-WIFI_SSID = "wifi-SECRET-network"
+def post_form(text):
+    """The rollout confirmation's POST form."""
+    return re.search(r'<form method="post" action="/rollouts/start">(.*?)</form>', text, re.S).group(1)
+
+
+def not_on_the_form(text):
+    """The part after the POST form: what the page lists as not offered."""
+    return text.split('action="/rollouts/start"', 1)[1].split("</form>", 1)[1]
+
+
+class FormTest(unittest.TestCase, WebFixture):
+    """The rollout form of pi-forge#117, generated from the registry for the
+    manifest entry of the image in the channel's release."""
+
+    def setUp(self):
+        self.start_server()
+
+    def confirm(self, image="pi-forge-emeet", mac=ONE):
+        status, _, text = self.request("GET", "/rollout?" + urlencode({"device": mac, "image": image,
+                                                                      "channel": "nightly"}))
+        self.assertEqual(status, 200, text)
+        return text
+
+    def test_a_raspberry_pi_os_entry_offers_the_interfaces(self):
+        text = self.confirm()
+        form = post_form(text)
+        self.assertIn("Settings for this install (Raspberry Pi OS)", form)
+        for name in ("interfaces.i2c", "interfaces.spi", "interfaces.onewire", "interfaces.serial",
+                     "interfaces.usb_gadget", "passwordless_sudo"):
+            self.assertIn(f'name="{name}"', form)
+        # Serial: keep and Imager's modes, Console only with serial_on_console_only.
+        serial = re.search(r'<select name="interfaces.serial".*?</select>', form).group(0)
+        self.assertEqual(re.findall(r'<option value="([^"]+)"', serial),
+                         ["keep", "disabled", "default", "console_and_hardware", "hardware"])
+        self.assertIn('<option value="keep" selected>keep (Disabled)</option>', serial)
+        self.assertIn("cc_raspberry_pi turns on I2C", form)
+
+    def test_a_nixos_entry_doesn_t_offer_the_interfaces_and_says_why(self):
+        text = self.confirm("pi-forge-nixos-emeet-rpi4")
+        form = post_form(text)
+        self.assertIn("Settings for this install (NixOS)", form)
+        self.assertNotIn('name="interfaces.', form)
+        listed = not_on_the_form(text)
+        self.assertIn("<h2>Not offered for this image</h2>", listed)
+        for label in ("I2C", "SPI", "1-Wire", "Serial", "USB gadget"):
+            self.assertIn(f"<li>{label}: needs a cloudinit-rpi image (Raspberry Pi OS): only its cloud-init "
+                          "applies Imager&#x27;s rpi: section</li>", listed)
+        # What each setting does on NixOS, not on Raspberry Pi OS.
+        self.assertIn("On NixOS: pi-forge-imager sets it with timedatectl", form)
+        self.assertNotIn("On Raspberry Pi OS", form)
+
+    def test_secure_boot_and_rpi_connect_are_listed_as_excluded(self):
+        self.images.os_capabilities["cloudinit-rpi"] += ("secure_boot", "rpi_connect")
+        text = self.confirm()
+        self.assertNotIn('name="secure_boot"', text)
+        self.assertNotIn('name="rpi_connect"', text)
+        listed = not_on_the_form(text)
+        self.assertIn("<h2>Not supported by pi-forge</h2>", listed)
+        for name, label in (("secure_boot", "Secure boot signing"), ("rpi_connect", "Raspberry Pi Connect")):
+            self.assertIn(f"<li>{label}: {control_web.h(imager_settings.EXCLUSIONS[name])}</li>", listed)
+        # Without them declared, they are only not offered.
+        self.images.os_capabilities["cloudinit-rpi"] = self.images.os_capabilities["cloudinit-rpi"][:-2]
+        self.assertNotIn("Not supported by pi-forge", self.confirm())
+
+    def test_an_unknown_capability_is_flagged(self):
+        self.images.os_capabilities["cloudinit-rpi"] += ("teleport",)
+        self.images.device_capabilities += ("laser",)
+        listed = not_on_the_form(self.confirm())
+        self.assertIn("<h2>Not supported yet</h2>", listed)
+        self.assertIn("<li>The os capability <code>teleport</code>: not supported yet</li>", listed)
+        self.assertIn("<li>The device capability <code>laser</code>: not supported yet</li>", listed)
+        self.assertEqual(self.post("/rollouts/start", {"device": ONE, "image": "pi-forge-emeet", "channel": "nightly",
+                                                       "wipe": "yes", "teleport": "on"})[0], 400)
+
+    def test_pre_filled_from_the_device_view(self):
+        form = post_form(self.confirm())
+        for name, value in (("hostname", "pi-one"), ("timezone", "Europe/Berlin"), ("keyboard", "de"),
+                            ("user.name", "pi"), ("wifi.ssid", HOME_SSID), ("wifi.country", "DE")):
+            self.assertIn(f'name="{name}" value="{value}"', form)
+        for name, now in (("passwordless_sudo", "off"), ("ssh.enabled", "on"), ("ssh.password_authentication", "off"),
+                          ("wifi.hidden", "off"), ("wifi.wpa3_only", "off"), ("interfaces.i2c", "off")):
+            self.assertIn(f'<input type="radio" name="{name}" value="keep" checked>keep ({now})', form)
+        # Facts only: the password, the passphrase, the keys' fingerprints.
+        self.assertIn("<th>Login password</th><td>the device's: set</td>", form)
+        self.assertIn("The device's: set. Empty keeps it for the same network.", form)
+        self.assertIn(f"<code>{DEVICE_SSH_FINGERPRINT}</code>", form)
+        self.assertIn('<input type="radio" name="wifi" value="keep" checked>keep the device&#x27;s (the device has one)',
+                      form)
+
+    def test_a_device_without_wifi(self):
+        self.kube.data("ConfigMap", NAMES.devices_view)["dc-a6-32-00-00-01"] = view_entry(
+            "pi-one", wifi=None, wifi_passphrase_set=False, timezone=None, ssh_key_fingerprints=[])
+        form = post_form(self.confirm())
+        self.assertIn("(the device has none)", form)
+        self.assertIn('name="wifi.ssid" value=""', form)
+        self.assertIn('name="timezone" value=""', form)
+        self.assertIn("empty keeps the device's: none", form)
+        self.assertIn('<input type="radio" name="wifi.hidden" value="keep" checked>keep (none)', form)
+
+    def test_every_field_says_what_it_does_on_this_family(self):
+        for image, family in (("pi-forge-emeet", "raspberry_pi_os"), ("pi-forge-nixos-emeet-rpi4", "nixos")):
+            form = post_form(self.confirm(image))
+            confirmation = self.control.confirmation(ONE, image, "nightly")
+            self.assertTrue(confirmation.form.fields)
+            for field in confirmation.form.fields:
+                with self.subTest(image=image, field=field.name):
+                    row = re.search(rf'<tr><th>{re.escape(field.setting.label)}</th>(?:(?!</tr>).)*name="'
+                                    rf'{re.escape(field.name)}"(?:(?!</tr>).)*</tr>', form).group(0)
+                    for text in (field.setting.explanation, f"Default: {field.setting.default}",
+                                 getattr(field.setting, family)):
+                        self.assertIn(control_web.h(text), row)
+
+    def test_choosing_another_image_reloads_the_confirmation(self):
+        text = self.confirm("pi-forge-nixos-emeet-rpi4")
+        choice = re.search(r'<form method="get" action="/rollout">(.*?)</form>', text, re.S).group(1)
+        self.assertIn(f'<input type="hidden" name="device" value="{ONE}">', choice)
+        self.assertIn('<option value="pi-forge-nixos-emeet-rpi4" selected>', choice)
+        self.assertIn('<option value="nightly" selected>', choice)
+        self.assertIn('<option value="pi-forge-emeet">', choice)
+
+    def test_no_script(self):
+        for image in control_web.IMAGES:
+            self.assertNotIn("<script", self.confirm(image).lower())
+
+    def test_an_init_format_pi_forge_doesn_t_write_for_gets_no_field(self):
+        for init_format, reason in (("systemd", "pi-forge images don't use init_format systemd"),
+                                    ("none", "Imager customises nothing"),
+                                    ("cloudinit-future", "init_format cloudinit-future is not supported yet")):
+            with self.subTest(init_format=init_format):
+                form = rollout_form.build(imager_settings.offer(init_format, ["passwordless_sudo"]), {}, {})
+                self.assertEqual((form.fields, form.groups), ((), ()))
+                listed = form.not_offered + form.not_supported_yet
+                self.assertEqual(len(listed), len(imager_settings.SETTINGS))
+                self.assertIn(reason, form.offers["hostname"].reason)
+
+
+# The Pi 4 image of each init_format that pi-forge supports.
+IMAGE_OF = {"cloudinit-rpi": "pi-forge-emeet", "cloudinit": "pi-forge-nixos-emeet-rpi4"}
+
+
+def expected(setting, init_format, os_capabilities, device_capabilities):
+    """Whether the registry says a setting is offered for an entry: worked
+    out from its declared gate, not by imager_settings.offer."""
+    if setting.status != imager_settings.SUPPORTED or init_format not in setting.init_formats:
+        return False
+    return gate_passes(setting.gate, init_format, os_capabilities, device_capabilities)
+
+
+def gate_passes(gate, init_format, os_capabilities, device_capabilities):
+    if gate.cc_rpi and init_format != imager_settings.CC_RPI:
+        return False
+    needs_os = gate.rule in (imager_settings.OS_CAPABILITY, imager_settings.DEVICE_AND_OS_CAPABILITY)
+    needs_device = gate.rule in (imager_settings.DEVICE_CAPABILITY, imager_settings.DEVICE_AND_OS_CAPABILITY)
+    return (not needs_os or gate.capability in os_capabilities) and \
+        (not needs_device or gate.capability in device_capabilities)
+
+
+class ContractTest(unittest.TestCase, WebFixture):
+    """The contract of pi-forge#117: for every capability and init_format
+    that the registry supports, a manifest that declares it gets the field
+    of every setting it offers, so a supported setting without a field
+    fails here. Each case is a release with fixture manifests, as images.yml
+    publishes them, read through the server's releases.py."""
+
+    def setUp(self):
+        self.start_server()
+        self.fakes = fake_services.Fakes()
+        server = fake_services.start(self.fakes)
+        self.addCleanup(fake_services.stop, server)
+
+    def cases(self):
+        """(init_format, OS capabilities, device capabilities): each
+        supported capability by itself, with every other side's, and all
+        and none, for each supported init_format."""
+        formats = [name for name, fmt in imager_settings.INIT_FORMATS.items() if fmt.status == imager_settings.SUPPORTED]
+        self.assertEqual(sorted(formats), sorted(IMAGE_OF))
+        os_all = [name for name, cap in imager_settings.OS_CAPABILITIES.items()
+                  if cap.status == imager_settings.SUPPORTED]
+        device_all = [name for name, cap in imager_settings.DEVICE_CAPABILITIES.items()
+                      if cap.status == imager_settings.SUPPORTED]
+        self.assertIn("serial_on_console_only", device_all)
+        for init_format in formats:
+            yield init_format, [], []
+            yield init_format, os_all, device_all
+            for name in os_all:
+                yield init_format, [name], device_all
+            for name in device_all:
+                yield init_format, os_all, [name]
+
+    def page(self, init_format, os_capabilities, device_capabilities):
+        images = {f"{name}.img.xz": name.encode() for name in control_web.IMAGES}
+        self.fakes.releases = [fake_services.pi_forge_release(
+            "nightly", images, os_capabilities={init_format: os_capabilities},
+            device_capabilities=device_capabilities)]
+        # A release of its own, not the one read before.
+        self.control.images = Releases(GitHub(self.fakes.base_url, "NNTin/pi-forge"), ttl=300)
+        status, _, text = self.request("GET", "/rollout?" + urlencode({
+            "device": ONE, "image": IMAGE_OF[init_format], "channel": "nightly"}))
+        self.assertEqual(status, 200, text)
+        return post_form(text)
+
+    def missing(self, init_format, os_capabilities, device_capabilities):
+        """What the form lacks, or has that it shouldn't, for one case."""
+        form = self.page(init_format, os_capabilities, device_capabilities)
+        problems = []
+        for setting in imager_settings.SETTINGS.values():
+            offered = expected(setting, init_format, os_capabilities, device_capabilities)
+            has_field = bool(setting.rollout_field) and f'name="{setting.rollout_field}"' in form
+            if not offered:
+                if has_field:
+                    problems.append(f"{setting.name}: a field, and the entry doesn't offer it")
+                continue
+            if setting.field.kind == imager_settings.NONE:
+                # A rule such as user_required: shown, with nothing to enter.
+                if f"<th>{control_web.h(setting.label)}</th><td>a rule of this image</td>" not in form:
+                    problems.append(f"{setting.name}: its rule is not shown")
+            elif setting.name in rollout_form.LATER:
+                if f"<th>{control_web.h(setting.label)}</th>" not in form:
+                    problems.append(f"{setting.name}: not shown")
+            elif not has_field:
+                problems.append(f"{setting.name}: no field")
+            for choice in setting.field.choices:
+                shown = f'<option value="{choice.value}"' in form
+                wanted = has_field and (choice.gate is None or gate_passes(
+                    choice.gate, init_format, os_capabilities, device_capabilities))
+                if shown != wanted:
+                    problems.append(f"{setting.name}: the choice {choice.value} is {'' if shown else 'not '}offered")
+        return problems
+
+    def test_every_supported_setting_gets_its_field(self):
+        for case in self.cases():
+            with self.subTest(case=case):
+                self.assertEqual(self.missing(*case), [])
+
+    def test_only_the_login_password_waits_for_118(self):
+        # Sub-issue 9 (pi-forge#118) adds its field: until then it is the
+        # one supported setting the form may list without a field.
+        self.assertEqual(set(rollout_form.LATER), {"password"})
+
+    def test_a_supported_setting_without_a_field_fails(self):
+        # The contract holds the page to the registry: a setting left
+        # without a field is found.
+        case = ("cloudinit-rpi", ["i2c"], ["i2c"])
+        original = control_web.App.field_row
+
+        def without_i2c(app, form, field):
+            return "" if field.name == "interfaces.i2c" else original(app, form, field)
+
+        with unittest.mock.patch.object(control_web.App, "field_row", without_i2c):
+            self.assertEqual(self.missing(*case), ["i2c: no field"])
+        self.assertEqual(self.missing(*case), [])
+
+
 WIFI_PASSPHRASE = "wifi-SECRET-passphrase"
+# A public key the rollout sets: the page shows its fingerprint only.
+ROLLOUT_SSH_KEY = ssh_key("rollout-SECRET-key")
 
 
 class NoSecretTest(unittest.TestCase, WebFixture):
     """The page never shows, returns or logs a token, a token's hash, a
-    proof, a password hash, a Wi-Fi setting or a key, and never reads the
-    device Secret."""
+    proof, a password hash, a Wi-Fi passphrase or an SSH key, and never
+    reads the device Secret."""
 
     def setUp(self):
         self.start_server()
+
+    def start(self, **fields):
+        return self.post("/rollouts/start", {"device": ONE, "image": "pi-forge-emeet", "channel": "nightly",
+                                             "wipe": "yes", **fields})
 
     def test_no_answer_and_no_log_line_holds_a_secret(self):
         self.set_rollout(TWO, OLD_ROLLOUT_TOKEN, rollouts.INVALID,
                          errors=["rollout dc:a6:32:00:00:02: install_token: the same value is set for another device"])
         self.request("GET", "/")
-        self.post("/rollouts/start", {"device": ONE, "image": "pi-forge-emeet", "channel": "nightly", "wipe": "yes"})
+        self.start()
         new_token = self.kube.rollouts()[ONE]["install_token"]
         self.kube.data("ConfigMap", NAMES.install_record)["dc-a6-32-00-00-01.rollout"] = recorded(
             new_token, rollouts.ARMED).to_text()
         self.request("GET", "/")
         self.confirm_pages()
-        self.post("/rollouts/start", {"device": ONE, "image": "pi-forge-emeet", "channel": "nightly", "wipe": "yes"})
-        # pi-forge#104: a rollout with Wi-Fi, one whose Wi-Fi is refused, and the page after them.
+        self.start()
+        # pi-forge#104 and #117: a rollout with a passphrase and SSH keys,
+        # refused ones, and the pages after them.
         self.kube.data("Secret", NAMES.rollouts).pop("dc-a6-32-00-00-01", None)
-        self.post("/rollouts/start", {"device": ONE, "image": "pi-forge-emeet", "channel": "nightly", "wipe": "yes",
-                                      "wifi_ssid": WIFI_SSID, "wifi_passphrase": WIFI_PASSPHRASE,
-                                      "wifi_country": "de"})
-        self.assertEqual(self.kube.rollouts()[ONE]["wifi"],
-                         {"ssid": WIFI_SSID, "password": WIFI_PASSPHRASE, "country": "DE"})
-        wifi_token = self.kube.rollouts()[ONE]["install_token"]
+        wifi = {"wifi": "set", "wifi.ssid": "Other net", "wifi.password": WIFI_PASSPHRASE, "wifi.country": "de"}
+        self.assertEqual(self.start(**wifi, ssh_authorized_keys=ROLLOUT_SSH_KEY)[0], 303)
+        written = self.kube.rollouts()[ONE]
+        self.assertEqual(written["wifi"], {"ssid": "Other net", "password": WIFI_PASSPHRASE, "country": "DE"})
+        self.assertEqual(written["ssh_authorized_keys"], [ROLLOUT_SSH_KEY])
+        settings_token = written["install_token"]
         self.request("GET", "/")
-        self.post("/rollouts/start", {"device": ONE, "image": "pi-forge-emeet", "channel": "nightly", "wipe": "yes",
-                                      "wifi_ssid": WIFI_SSID, "wifi_passphrase": WIFI_PASSPHRASE[:5],
-                                      "wifi_country": "DE"})
+        self.confirm_pages()
+        self.kube.data("Secret", NAMES.rollouts).pop("dc-a6-32-00-00-01", None)
+        for refused in ({**wifi, "wifi.password": WIFI_PASSPHRASE[:5]},
+                        {**wifi, "wifi.open": "on"},
+                        {**wifi, "interfaces.serial": "console"},
+                        {**wifi, "hostname": "pi-two"},
+                        {**wifi, "ssh_authorized_keys": ROLLOUT_SSH_KEY.replace("ssh-ed25519", "ssh-rsa")},
+                        {**wifi, "ssh_authorized_keys": "-----BEGIN OPENSSH PRIVATE KEY-----\n" + WIFI_PASSPHRASE}):
+            with self.subTest(refused=sorted(refused)):
+                self.assertEqual(self.start(**refused)[0], 400)
+        self.assertEqual(self.post("/rollouts/start", {"device": TWO, "image": "pi-forge-nixos-ao-rpi4",
+                                                       "channel": "nightly", "wipe": "yes",
+                                                       "confirm_hostname": "pi-two", **wifi,
+                                                       "interfaces.i2c": "on"})[0], 400)
         self.post("/rollouts/cancel", {"device": TWO})
         self.post("/keys/approve", {"fingerprint": fingerprint("pending")})
         self.post("/keys/approve", {"fingerprint": "f" * 64})
@@ -480,24 +805,29 @@ class NoSecretTest(unittest.TestCase, WebFixture):
         self.request("GET", "/")
         self.kube.failing = False
 
-        secrets = self.secret_values() | {new_token, wifi_token, WIFI_SSID, WIFI_PASSPHRASE, WIFI_PASSPHRASE[:5]}
+        secrets = self.secret_values() | {new_token, settings_token, WIFI_PASSPHRASE, WIFI_PASSPHRASE[:5],
+                                          ROLLOUT_SSH_KEY.split()[1], DEVICE_SSH_KEY.split()[1]}
         texts = self.answers + [json.dumps(line) for line in self.logs]
         for value in secrets:
             for text in texts:
                 self.assertNotIn(value, text)
-        # The page shows keys by fingerprint only, and nothing of the device Secret.
-        for text in texts:
+        for text in self.answers:
+            # The page shows keys by fingerprint only, and never fills in a passphrase.
             self.assertNotIn("public_key", text)
-            # The only password is the passphrase field's type, which masks it.
-            self.assertNotIn("password", text.replace('type="password"', ""))
+            self.assertNotRegex(text, r'<input type="password"[^>]*value=')
+            self.assertNotRegex(text, r"<textarea[^>]*>[^<]")
+        # The log names the settings, never their values.
+        requested = [line for line in self.logs if line["event"] == "rollout-requested"]
+        self.assertEqual(requested[-1]["settings"], ["ssh_authorized_keys", "wifi.country", "wifi.password",
+                                                     "wifi.ssid"])
         self.assertNotIn("pi-forge-devices", self.kube.reads)
         self.assertLessEqual(set(self.kube.reads), {NAMES.devices_view, NAMES.install_record, NAMES.agents,
                                                     NAMES.approvals, NAMES.rollouts})
         self.assertLessEqual(set(self.kube.writes), {NAMES.approvals, NAMES.rollouts})
 
     def confirm_pages(self):
-        for image in ("pi-forge-emeet", "pi-forge-nixos-ao-rpi4"):
-            self.request("GET", "/rollout?" + urlencode({"device": TWO, "image": image, "channel": "nightly"}))
+        for mac, image in ((TWO, "pi-forge-emeet"), (TWO, "pi-forge-nixos-ao-rpi4"), (ONE, "pi-forge-emeet")):
+            self.request("GET", "/rollout?" + urlencode({"device": mac, "image": image, "channel": "nightly"}))
 
 
 if __name__ == "__main__":

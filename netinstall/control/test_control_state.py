@@ -7,6 +7,7 @@ from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
+import struct
 import sys
 import threading
 import unittest
@@ -16,6 +17,7 @@ sys.path.insert(0, str(ROOT / "shared"))
 sys.path.insert(0, str(ROOT / "netinstall" / "server"))
 
 import control_state  # noqa: E402
+import devices_view  # noqa: E402
 from control_state import (  # noqa: E402
     CANCELLABLE, REBOOTING, REPLACEABLE, REQUESTED, Control, Names, OnceLog, ReleaseList, Report, install_reasons,
     parse_view, rollout_view,
@@ -23,7 +25,7 @@ from control_state import (  # noqa: E402
 from install_state import Entry, Install, Refused, token_sha256  # noqa: E402
 from kube_api import Conflict, KubernetesError  # noqa: E402
 import netinstall_devices  # noqa: E402
-from releases import ReleaseError  # noqa: E402
+from releases import ReleaseError, ReleaseImage  # noqa: E402
 import rollouts  # noqa: E402
 from rollouts import AgentAnswer, RolloutState  # noqa: E402
 
@@ -55,9 +57,31 @@ def fingerprint(name):
     return hashlib.sha256(base64.b64decode(public_key(name))).hexdigest()
 
 
-def view_entry(hostname, image="pi-forge-emeet", channel="nightly", valid=True, agent=True):
-    return json.dumps({"hostname": hostname, "image": image, "channel": channel, "disk": "sd", "agent": agent,
-                       "valid": valid})
+def ssh_key(name):
+    """A valid ssh-ed25519 public key line: the key type, then 32 bytes."""
+    blob = struct.pack(">I", 11) + b"ssh-ed25519" + struct.pack(">I", 32) + hashlib.sha256(name.encode()).digest()
+    return f"ssh-ed25519 {base64.b64encode(blob).decode()} {name}"
+
+
+# The device settings' SSH key, which the view shows by its fingerprint only.
+DEVICE_SSH_KEY = ssh_key("device-SECRET-key")
+DEVICE_SSH_FINGERPRINT = netinstall_devices.ssh_key_fingerprint(DEVICE_SSH_KEY)
+HOME_SSID = "Home network"
+
+
+def view_entry(hostname, image="pi-forge-emeet", channel="nightly", valid=True, agent=True, **settings):
+    """A device of the view as the server writes it (pi-forge#113): the
+    shown settings, and facts of the others."""
+    value = {
+        "hostname": hostname, "image": image, "channel": channel, "disk": "sd", "agent": agent, "valid": valid,
+        "timezone": "Europe/Berlin", "keyboard": "de", "user": {"name": "pi"}, "passwordless_sudo": False,
+        "ssh": {"enabled": True, "password_authentication": False},
+        "wifi": {"ssid": HOME_SSID, "open": False, "country": "DE", "hidden": False, "wpa3_only": False},
+        "interfaces": {"i2c": False, "spi": False, "onewire": False, "serial": "disabled", "usb_gadget": False},
+        "password_set": True, "wifi_passphrase_set": True, "ssh_key_fingerprints": [DEVICE_SSH_FINGERPRINT],
+    }
+    value.update(settings)
+    return json.dumps(value)
 
 
 def report(model=PI4, wired=True, wifi=False, boot_order="0xf412", image="pi-forge-emeet", release="v0.3.1",
@@ -169,6 +193,31 @@ class FakeGitHub:
         return self.releases if "page=1" in path else []
 
 
+class FakeImages:
+    """The server's releases.Releases for the page: the image of a
+    channel's release, with the manifest entry that create-imager-manifest.py
+    writes. os_capabilities ({init_format: names}), device_capabilities and
+    release_date change it; failing, a ReleaseError, is raised instead."""
+
+    def __init__(self):
+        declared = netinstall_devices.declared_capabilities()
+        self.os_capabilities = {init_format: tuple(names) for init_format, names in declared.os.items()}
+        self.device_capabilities = tuple(declared.device)
+        self.release_date = "2026-12-30"
+        self.failing = None
+        self.requests = []
+
+    def image(self, channel, name, init_format):
+        self.requests.append((channel, name, init_format))
+        if self.failing is not None:
+            raise self.failing
+        return ReleaseImage(
+            tag="v0.3.1" if channel == "latest" else channel, commit="c" * 40, name=name,
+            url=f"https://example.org/{name}", size=1, sha256="0" * 64, extract_sha256="1" * 64, extract_size=1,
+            init_format=init_format, os_capabilities=self.os_capabilities.get(init_format, ()),
+            device_capabilities=self.device_capabilities, release_date=self.release_date)
+
+
 def github_release(tag, published_at, id_, images=control_state.IMAGES, draft=False):
     return {"id": id_, "tag_name": tag, "draft": draft, "published_at": published_at,
             "assets": [{"name": f"{image}.img.xz"} for image in images] + [{"name": "SHA256SUMS"}]}
@@ -227,7 +276,8 @@ class Fixture:
         kube.secrets[DEVICE_SECRET] = kube.object("Secret", DEVICE_SECRET, {
             "devices.yaml": base64.b64encode(f"install_token: {SETTINGS_TOKEN}".encode()).decode()})
         self.releases = ReleaseList(self.github, clock=lambda: self.clock_now)
-        self.control = Control(kube, NAMES, self.releases, self.log)
+        self.images = FakeImages()
+        self.control = Control(kube, NAMES, self.releases, self.log, self.images)
 
     def log(self, event, **fields):
         self.logs.append({"event": event, **fields})
@@ -272,6 +322,65 @@ class ViewTest(unittest.TestCase):
 
     def test_an_empty_view_is_unknown(self):
         self.assertEqual(parse_view({}, print), ("unknown", {}))
+
+    def test_the_view_as_the_server_writes_it(self):
+        # pi-forge#113: the shown settings and the facts, from a devices.yaml.
+        evaluation = netinstall_devices.evaluate(
+            "devices:\n  'dc:a6:32:00:00:01':\n    hostname: pi-one\n    image: pi-forge-emeet\n"
+            "    channel: nightly\n    disk: sd\n    timezone: Europe/Berlin\n"
+            "    user: {name: pi, password_hash: '$y$j9T$SECRET.hash.0000000000000000000'}\n"
+            f"    ssh_authorized_keys: ['{DEVICE_SSH_KEY}']\n"
+            "    wifi: {ssid: Home network, password: SECRET-passphrase, country: DE, hidden: true}\n"
+            "    interfaces: {i2c: true, serial: hardware}\n"
+            "    install_token: settings-token-0000000000001\n")
+        self.assertEqual(evaluation.errors, [])
+        data = devices_view.view_data(devices_view.VALID, evaluation.summaries)
+        _, devices = parse_view({"data": data}, print)
+        device = devices[ONE]
+        self.assertEqual(device.hostname, "pi-one")
+        self.assertEqual({path: device.settings[path] for path in (
+            "hostname", "timezone", "keyboard", "user.name", "passwordless_sudo", "ssh.enabled",
+            "ssh.password_authentication", "wifi.ssid", "wifi.open", "wifi.country", "wifi.hidden",
+            "wifi.wpa3_only", "interfaces.i2c", "interfaces.spi", "interfaces.serial")}, {
+            "hostname": "pi-one", "timezone": "Europe/Berlin", "keyboard": None, "user.name": "pi",
+            "passwordless_sudo": False, "ssh.enabled": True, "ssh.password_authentication": False,
+            "wifi.ssid": "Home network", "wifi.open": False, "wifi.country": "DE", "wifi.hidden": True,
+            "wifi.wpa3_only": False, "interfaces.i2c": True, "interfaces.spi": False,
+            "interfaces.serial": "hardware"})
+        self.assertEqual(device.facts, {"password_set": True, "wifi_passphrase_set": True,
+                                        "ssh_key_fingerprints": (DEVICE_SSH_FINGERPRINT,)})
+        self.assertNotIn("SECRET", repr(device))
+        # Every shown setting of the registry, and every fact.
+        self.assertEqual(set(device.settings), set(control_state.VIEW_SETTINGS))
+        self.assertEqual(set(device.facts), set(control_state.VIEW_FACTS))
+
+    def test_a_device_without_wifi(self):
+        _, devices = parse_view({"data": {"dc-a6-32-00-00-01": view_entry("pi-one", wifi=None,
+                                                                          wifi_passphrase_set=False)}}, print)
+        self.assertIsNone(devices[ONE].settings["wifi.ssid"])
+        self.assertFalse(devices[ONE].facts["wifi_passphrase_set"])
+
+    def test_a_view_of_before_113(self):
+        # The server not updated yet: its view has pi-forge's own fields only.
+        _, devices = parse_view({"data": {"dc-a6-32-00-00-01": json.dumps({
+            "hostname": "pi-one", "image": "pi-forge-emeet", "channel": "nightly", "disk": "sd", "agent": True,
+            "valid": True})}}, print)
+        self.assertEqual(devices[ONE].hostname, "pi-one")
+        # The host name is pi-forge's own field too; the rest is unknown.
+        self.assertEqual(devices[ONE].settings["hostname"], "pi-one")
+        self.assertEqual({value for path, value in devices[ONE].settings.items() if path != "hostname"}, {None})
+        self.assertEqual(set(devices[ONE].facts.values()), {None})
+
+    def test_a_setting_that_is_not_valid(self):
+        for change in ({"ssh": {"enabled": "yes"}}, {"wifi": "Home"}, {"interfaces": {"serial": "usb"}},
+                       {"timezone": 1}, {"ssh_key_fingerprints": ["SECRET"]}, {"password_set": "yes"}):
+            with self.subTest(change=change):
+                logs = []
+                _, devices = parse_view({"data": {"dc-a6-32-00-00-01": view_entry("pi-one", **change)}},
+                                        lambda event, **fields: logs.append(fields))
+                self.assertEqual(devices, {})
+                self.assertEqual(len(logs), 1)
+                self.assertNotIn("SECRET", json.dumps(logs))
 
 
 class ReportTest(unittest.TestCase):
@@ -403,6 +512,43 @@ class RolloutStateMachineTest(unittest.TestCase):
         self.assertNotIn(self.TOKEN, repr(view))
         self.assertNotIn(token_sha256(self.TOKEN), repr(view))
 
+    def test_the_settings_it_sets(self):
+        # pi-forge#117: the values of the shown settings, only that a passphrase is set.
+        values = {"image": "pi-forge-emeet", "channel": "nightly", "install_token": self.TOKEN,
+                  "hostname": "pi-new", "timezone": None, "ssh": {"enabled": False},
+                  "ssh_authorized_keys": [DEVICE_SSH_KEY],
+                  "wifi": {"ssid": "Other network", "password": "SECRET-passphrase", "country": "NL"},
+                  "interfaces": {"serial": "console_and_hardware", "i2c": True}}
+        value = base64.b64encode(json.dumps(values).encode()).decode()
+        rollout = rollouts.parse({"data": {"dc-a6-32-00-00-01": value}}, print)[ONE]
+        view = rollout_view(rollout, None)
+        self.assertEqual(view.settings, (
+            ("Hostname", "pi-new"), ("Time zone", "not set: the image keeps its time zone"), ("SSH", "off"),
+            ("SSH public keys", DEVICE_SSH_FINGERPRINT), ("Wi-Fi network", "Other network"),
+            ("Wi-Fi passphrase", "set with this rollout"), ("Wi-Fi country", "NL"), ("I2C", "on"),
+            ("Serial", "Console & Hardware")))
+        self.assertNotIn("SECRET", repr(view))
+        # No Wi-Fi, and a rollout of before pi-forge#117: #104's Wi-Fi.
+        for wifi, expected in (({"ssid": None}, (("Wi-Fi network", "none: no Wi-Fi, the wired link only"),)),
+                               (None, (("Wi-Fi network", "none: no Wi-Fi, the wired link only"),)),
+                               ({"ssid": "Net", "password": "SECRET-passphrase", "country": "DE"},
+                                (("Wi-Fi network", "Net"), ("Wi-Fi passphrase", "set with this rollout"),
+                                 ("Wi-Fi country", "DE")))):
+            with self.subTest(wifi=wifi):
+                value = base64.b64encode(json.dumps({"image": "pi-forge-emeet", "channel": "nightly",
+                                                     "install_token": self.TOKEN, "wifi": wifi}).encode()).decode()
+                rollout = rollouts.parse({"data": {"dc-a6-32-00-00-01": value}}, print)[ONE]
+                self.assertEqual(rollout_view(rollout, None).settings, expected)
+        # Values that the page didn't write show as not valid, never as they are.
+        value = base64.b64encode(json.dumps({"image": "pi-forge-emeet", "channel": "nightly",
+                                             "install_token": self.TOKEN, "ssh": {"enabled": "SECRET"},
+                                             "ssh_authorized_keys": ["SECRET"], "interfaces": "SECRET"}).encode())
+        rollout = rollouts.parse({"data": {"dc-a6-32-00-00-01": value.decode()}}, print)[ONE]
+        self.assertEqual(rollout_view(rollout, None).settings, (
+            ("SSH", "not valid"), ("SSH public keys", "set with this rollout (not valid)"),
+            ("interfaces", "not valid")))
+        self.assertEqual(self.view().settings, ())
+
     def test_cancellable_until_installing_never_after(self):
         self.assertEqual(set(CANCELLABLE), {REQUESTED, rollouts.ARMED, REBOOTING, rollouts.INVALID})
         for state in (rollouts.INSTALLING, rollouts.DONE, rollouts.FAILED, rollouts.SUPERSEDED):
@@ -533,8 +679,8 @@ class RolloutWriteTest(unittest.TestCase, Fixture):
     def setUp(self):
         self.setup()
 
-    def start(self, mac=ONE, image="pi-forge-emeet", channel="nightly", wiped=True, hostname="", wifi=None):
-        self.control.start_rollout(mac, image, channel, wiped, hostname, "owner", wifi=wifi)
+    def start(self, mac=ONE, image="pi-forge-emeet", channel="nightly", wiped=True, hostname="", fields=None):
+        self.control.start_rollout(mac, image, channel, wiped, hostname, "owner", fields or {})
 
     def refused(self, status, action, *args, **kwargs):
         with self.assertRaises(Refused) as refusal:
@@ -552,43 +698,71 @@ class RolloutWriteTest(unittest.TestCase, Fixture):
         self.assertGreaterEqual(len(written["install_token"]), 22)
         self.assertEqual(self.kube.writes, [NAMES.rollouts])
         self.assertEqual(self.logs, [{"event": "rollout-requested", "device": ONE, "hostname": "pi-one",
-                                      "image": "pi-forge-emeet", "channel": "v0.3.1", "wifi": False,
-                                      "user": "owner"}])
+                                      "image": "pi-forge-emeet", "channel": "v0.3.1", "release": "v0.3.1",
+                                      "settings": [], "user": "owner"}])
         self.assertEqual(self.control.snapshot().device(ONE).rollout.state, REQUESTED)
-        self.assertFalse(self.control.snapshot().device(ONE).rollout.wifi)
+        self.assertEqual(self.control.snapshot().device(ONE).rollout.settings, ())
 
     def test_writes_the_wifi_of_the_form(self):
-        # pi-forge#104: written as the device settings have it, never shown or logged.
-        self.start(wifi={"ssid": "SECRET-net", "password": "SECRET-passphrase", "country": "nl"})
+        # pi-forge#104: written as the device settings have it; the passphrase is never shown or logged.
+        self.start(fields={"wifi": "set", "wifi.ssid": "Other net", "wifi.password": "SECRET-passphrase",
+                           "wifi.country": "nl"})
         written = self.kube.rollouts()[ONE]
-        self.assertEqual(written["wifi"], {"ssid": "SECRET-net", "password": "SECRET-passphrase", "country": "NL"})
+        self.assertEqual(written["wifi"], {"ssid": "Other net", "password": "SECRET-passphrase", "country": "NL"})
         device = self.control.snapshot().device(ONE)
-        self.assertTrue(device.rollout.wifi)
+        self.assertIn(("Wi-Fi passphrase", "set with this rollout"), device.rollout.settings)
         self.assertNotIn("SECRET", repr(device))
-        self.assertEqual(self.logs[-1]["wifi"], True)
+        self.assertEqual(self.logs[-1]["settings"], ["wifi.country", "wifi.password", "wifi.ssid"])
         self.assertNotIn("SECRET", json.dumps(self.logs))
         # What the server merges from it.
-        settings = netinstall_devices.load(
-            "devices:\n  'dc:a6:32:00:00:01':\n    hostname: pi-one\n    image: pi-forge-ao\n    channel: nightly\n"
-            "    disk: sd\n    user: {name: pi}\n    ssh_authorized_keys: [ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAA"
-            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA k]\n    install_token: settings-token-0000000000001\n")[ONE]
-        merged = netinstall_devices.merge_rollout(settings, written)
+        merged = netinstall_devices.merge_rollout(self.settings(), written)
         self.assertEqual((merged.wifi.ssid, merged.wifi.password, merged.wifi.country),
-                         ("SECRET-net", "SECRET-passphrase", "NL"))
+                         ("Other net", "SECRET-passphrase", "NL"))
 
-    def test_an_open_network_has_no_password(self):
-        self.start(wifi={"ssid": "Open network", "password": "", "country": "DE"})
-        self.assertEqual(self.kube.rollouts()[ONE]["wifi"], {"ssid": "Open network", "country": "DE"})
+    def settings(self, text=""):
+        """The device settings of ONE, as the server has them."""
+        return netinstall_devices.load(
+            "devices:\n  'dc:a6:32:00:00:01':\n    hostname: pi-one\n    image: pi-forge-ao\n    channel: nightly\n"
+            "    disk: sd\n    user: {name: pi, password_hash: '$y$j9T$SECRET.hash.0000000000000000000'}\n"
+            f"    ssh_authorized_keys: ['{DEVICE_SSH_KEY}']\n    timezone: Europe/Berlin\n"
+            "    wifi: {ssid: Home network, password: SECRET-passphrase, country: DE}\n"
+            "    install_token: settings-token-0000000000001\n" + text)[ONE]
+
+    def test_an_open_network_is_an_explicit_choice(self):
+        fields = {"wifi": "set", "wifi.ssid": "Open network", "wifi.country": "DE"}
+        self.assertIn("choose an open network", self.refused(400, self.start, fields=fields))
+        self.start(fields={**fields, "wifi.open": "on"})
+        written = self.kube.rollouts()[ONE]["wifi"]
+        self.assertEqual(written, {"ssid": "Open network", "country": "DE", "open": True})
+        self.assertTrue(netinstall_devices.merge_rollout(self.settings(), self.kube.rollouts()[ONE]).wifi.open)
+
+    def test_an_empty_passphrase_keeps_the_device_s_for_its_network(self):
+        self.start(fields={"wifi": "set", "wifi.ssid": HOME_SSID, "wifi.country": "DE", "wifi.hidden": "on"})
+        written = self.kube.rollouts()[ONE]
+        self.assertEqual(written["wifi"], {"ssid": HOME_SSID, "country": "DE", "hidden": True})
+        merged = netinstall_devices.merge_rollout(self.settings(), written)
+        self.assertEqual((merged.wifi.password, merged.wifi.hidden), ("SECRET-passphrase", True))
+
+    def test_no_wifi(self):
+        self.start(fields={"wifi": "none", "wifi.ssid": HOME_SSID, "wifi.country": "DE"})
+        self.assertEqual(self.kube.rollouts()[ONE]["wifi"], {"ssid": None})
+        self.assertIsNone(netinstall_devices.merge_rollout(self.settings(), self.kube.rollouts()[ONE]).wifi)
 
     def test_wifi_that_is_not_valid_is_refused_without_its_value(self):
-        for wifi, named in (({"ssid": "SECRET-" + "x" * 30, "password": "", "country": "DE"}, "the network name"),
-                            ({"ssid": "SECRET-net", "password": "SECRET", "country": "DE"}, "the passphrase"),
-                            ({"ssid": "SECRET-net", "password": "", "country": "SECRET"}, "the country"),
-                            ({"ssid": "SECRET-net", "password": "", "country": "DE", "more": "x"},
-                             "the Wi-Fi fields"),
-                            ({"ssid": "SECRET-net\n", "password": "", "country": "DE"}, "the network name")):
-            with self.subTest(named=named):
-                text = self.refused(400, self.start, wifi=wifi)
+        base = {"wifi": "set", "wifi.ssid": "SECRET-net", "wifi.password": "SECRET-passphrase", "wifi.country": "DE"}
+        for change, named in (({"wifi.ssid": "SECRET-" + "x" * 30}, "Wi-Fi network"),
+                              ({"wifi.password": "SECRET"}, "Wi-Fi passphrase"),
+                              ({"wifi.country": "SECRET"}, "Wi-Fi country"),
+                              ({"wifi.ssid": "SECRET-net\n"}, "Wi-Fi network"),
+                              ({"wifi.ssid": ""}, "Wi-Fi network"),
+                              ({"wifi.country": ""}, "Wi-Fi country"),
+                              ({"wifi.open": "on"}, "Wi-Fi passphrase"),
+                              ({"wifi.wpa3_only": "on", "wifi.password": "0" * 64}, "Wi-Fi passphrase"),
+                              ({"wifi": "other"}, "Wi-Fi"),
+                              ({"wifi": "keep"}, "choose set"),
+                              ({"wifi": "none"}, "choose set")):
+            with self.subTest(named=named, change=change):
+                text = self.refused(400, self.start, fields={**base, **change})
                 self.assertIn(named, text)
                 self.assertNotIn("SECRET", text)
         self.assertEqual(self.kube.rollouts(), {})
@@ -698,6 +872,165 @@ class RolloutWriteTest(unittest.TestCase, Fixture):
         for value in self.secret_values():
             self.assertNotIn(value, text)
         self.assertNotIn(DEVICE_SECRET, self.kube.reads)
+
+
+class RolloutSettingsTest(unittest.TestCase, Fixture):
+    """pi-forge#117: the settings of the rollout form, checked against the
+    manifest entry of the release the channel resolves to, and written
+    into the Secret as merge_rollout takes them."""
+
+    def setUp(self):
+        self.setup()
+
+    def start(self, fields, mac=ONE, image="pi-forge-emeet", hostname=""):
+        self.control.start_rollout(mac, image, "nightly", True, hostname, "owner", fields)
+
+    def refused(self, status, fields, **kwargs):
+        with self.assertRaises(Refused) as refusal:
+            self.start(fields, **kwargs)
+        self.assertEqual(refusal.exception.status, status, refusal.exception.text)
+        self.assertNotIn(kwargs.get("mac", ONE), self.kube.rollouts())
+        self.assertNotIn("rollout-requested", [line["event"] for line in self.logs])
+        return refusal.exception.text
+
+    def device_settings(self):
+        return netinstall_devices.load(
+            "devices:\n  'dc:a6:32:00:00:01':\n    hostname: pi-one\n    image: pi-forge-emeet\n"
+            "    channel: nightly\n    disk: sd\n    timezone: Europe/Berlin\n    keyboard: de\n"
+            "    user: {name: pi, password_hash: '$y$j9T$SECRET.hash.0000000000000000000'}\n"
+            f"    ssh_authorized_keys: ['{DEVICE_SSH_KEY}']\n"
+            "    wifi: {ssid: Home network, password: SECRET-passphrase, country: DE}\n"
+            "    install_token: settings-token-0000000000001\n", netinstall_devices.declared_capabilities())[ONE]
+
+    def test_keep_set_and_clear(self):
+        keys = [ssh_key("new-one"), ssh_key("new-two")]
+        self.start({
+            # Set, and cleared: empty text where the settings may leave it out.
+            "hostname": "pi-new", "timezone": "",
+            # Kept: the device's own value, as the form pre-fills it, or keep.
+            "keyboard": "de", "user.name": "pi", "ssh.enabled": "keep", "wifi": "keep", "wifi.ssid": HOME_SSID,
+            "wifi.password": "", "wifi.country": "de", "wifi.open": "keep", "interfaces.usb_gadget": "keep",
+            "interfaces.onewire": "keep",
+            # On and off, a choice, and keys one per line.
+            "passwordless_sudo": "on", "ssh.password_authentication": "off", "interfaces.i2c": "on",
+            "interfaces.spi": "off", "interfaces.serial": "hardware",
+            "ssh_authorized_keys": "\r\n".join(keys) + "\r\n\r\n",
+        })
+        written = self.kube.rollouts()[ONE]
+        token = written.pop("install_token")
+        self.assertEqual(written, {
+            "image": "pi-forge-emeet", "channel": "nightly", "hostname": "pi-new", "timezone": None,
+            "passwordless_sudo": True, "ssh": {"password_authentication": False}, "ssh_authorized_keys": keys,
+            "interfaces": {"i2c": True, "spi": False, "serial": "hardware"}})
+        self.assertEqual(self.logs[-1]["settings"], [
+            "hostname", "interfaces.i2c", "interfaces.serial", "interfaces.spi", "passwordless_sudo",
+            "ssh.password_authentication", "ssh_authorized_keys", "timezone"])
+        self.assertEqual(self.logs[-1]["release"], "nightly")
+        # What the server makes of it: merged, and allowed by the release it resolves.
+        merged = netinstall_devices.merge_rollout(self.device_settings(), {**written, "install_token": token},
+                                                  netinstall_devices.declared_capabilities())
+        self.assertEqual((merged.hostname, merged.timezone, merged.keyboard, merged.passwordless_sudo,
+                          merged.ssh_authorized_keys, merged.interfaces.i2c, merged.interfaces.serial),
+                         ("pi-new", "", "de", True, tuple(keys), True, "hardware"))
+        self.assertEqual(merged.wifi.password, "SECRET-passphrase")
+        release = self.images.image("nightly", "pi-forge-emeet.img.xz", "cloudinit-rpi")
+        self.assertEqual(netinstall_devices.release_problems(merged, release), [])
+        # Following it: the values of what it sets.
+        self.assertIn(("Hostname", "pi-new"), self.control.snapshot().device(ONE).rollout.settings)
+
+    def test_checked_against_the_release_the_channel_resolves_to(self):
+        self.start({})
+        self.assertEqual(self.images.requests[-1], ("nightly", "pi-forge-emeet.img.xz", "cloudinit-rpi"))
+
+    def test_a_setting_the_entry_doesn_t_allow_is_refused(self):
+        # The interfaces on a NixOS image: refused, even as keep, never dropped.
+        for value in ("on", "keep"):
+            with self.subTest(value=value):
+                text = self.refused(400, {"interfaces.i2c": value}, mac=TWO, image="pi-forge-nixos-ao-rpi4",
+                                    hostname="pi-two")
+                self.assertIn("I2C", text)
+                self.assertIn("needs a cloudinit-rpi image", text)
+        # A release whose manifest has no capabilities, as before pi-forge#114.
+        self.images.os_capabilities = {}
+        self.images.device_capabilities = ()
+        text = self.refused(400, {"passwordless_sudo": "on"})
+        self.assertIn("doesn't declare the capability passwordless_sudo", text)
+        self.refused(400, {"interfaces.serial": "hardware"})
+        # Settings that need no capability stay.
+        self.start({"timezone": "Europe/Paris"})
+        self.assertEqual(self.kube.rollouts()[ONE]["timezone"], "Europe/Paris")
+
+    def test_the_console_needs_serial_on_console_only(self):
+        self.assertIn("choose keep or one of", self.refused(400, {"interfaces.serial": "console"}))
+        self.images.device_capabilities += ("serial_on_console_only",)
+        self.start({"interfaces.serial": "console"})
+        self.assertEqual(self.kube.rollouts()[ONE]["interfaces"], {"serial": "console"})
+
+    def test_the_release_changed_since_the_confirmation(self):
+        confirmation = self.control.confirmation(ONE, "pi-forge-emeet", "nightly")
+        self.assertIn("interfaces.i2c", confirmation.form.names)
+        # nightly loses i2c before the POST: the POST is checked against it now.
+        self.images.os_capabilities["cloudinit-rpi"] = tuple(
+            name for name in self.images.os_capabilities["cloudinit-rpi"] if name != "i2c")
+        self.assertIn("doesn't declare the capability i2c", self.refused(400, {"interfaces.i2c": "on"}))
+
+    def test_fields_the_page_doesn_t_have(self):
+        self.assertIn("pi-forge#118", self.refused(400, {"user.password_hash": "$y$j9T$SECRET"}))
+        for fields in ({"wifi_ssid": "SECRET-net"}, {"SECRET": "x"}, {"install_token": "SECRET-token-0000000001"},
+                       {"secure_boot": "on", "rpi_connect": "on"}):
+            with self.subTest(fields=fields):
+                text = self.refused(400, fields)
+                self.assertIn("unknown field", text)
+                self.assertNotIn("SECRET", text)
+
+    def test_values_that_are_not_valid(self):
+        for fields, named in (({"hostname": "PI ONE"}, "Hostname"), ({"hostname": ""}, "Hostname"),
+                              ({"user.name": ""}, "User name"), ({"user.name": "root"}, "User name"),
+                              ({"timezone": "Europe/SECRET zone"}, "Time zone"),
+                              ({"ssh.enabled": "yes"}, "SSH"), ({"interfaces.serial": "usb"}, "Serial"),
+                              ({"ssh_authorized_keys": "SECRET"}, "SSH public keys"),
+                              ({"ssh_authorized_keys": "-----BEGIN OPENSSH PRIVATE KEY-----\nSECRET"},
+                               "SSH public keys"),
+                              ({"ssh_authorized_keys": "\n".join(ssh_key(f"k{n}") for n in range(17))},
+                               "SSH public keys")):
+            with self.subTest(fields=fields):
+                text = self.refused(400, fields)
+                self.assertIn(named, text)
+                self.assertNotIn("SECRET", text)
+                self.assertNotIn("PI ONE", text)
+
+    def test_another_device_s_hostname(self):
+        self.assertIn("another device has it", self.refused(400, {"hostname": "pi-two"}))
+        self.kube.data("Secret", NAMES.rollouts)["dc-a6-32-00-00-03"] = base64.b64encode(json.dumps(
+            {"image": "pi-forge-emeet", "channel": "nightly", "install_token": "t" * 43,
+             "hostname": "pi-taken"}).encode()).decode()
+        self.assertIn("another device has it", self.refused(400, {"hostname": "pi-taken"}))
+        # Its own host name is kept, and one no other device has is set.
+        self.start({"hostname": "pi-one"})
+        self.assertNotIn("hostname", self.kube.rollouts()[ONE])
+
+    def test_a_release_that_can_t_be_read_is_refused(self):
+        # pi-forge#117: without the manifest entry the page can't tell what
+        # the image allows, so it writes nothing the server might refuse.
+        self.images.failing = ReleaseError("cannot reach GitHub: timed out", transient=True)
+        for action in (lambda: self.control.confirmation(ONE, "pi-forge-emeet", "nightly"),
+                       lambda: self.start({}), lambda: self.start({"timezone": "Europe/Paris"})):
+            with self.assertRaises(Refused) as refusal:
+                action()
+            self.assertEqual(refusal.exception.status, 503)
+            self.assertIn("can't be read now", refusal.exception.text)
+        self.images.failing = ReleaseError("the manifest of release nightly has no extract_size for "
+                                           "pi-forge-emeet.img.xz")
+        text = self.refused(409, {})
+        self.assertIn("can't be installed", text)
+        self.assertEqual(self.kube.writes, [])
+
+    def test_no_passphrase_or_key_in_the_log_or_the_snapshot(self):
+        self.start({"wifi": "set", "wifi.ssid": "Other net", "wifi.password": "SECRET-passphrase",
+                    "wifi.country": "DE", "ssh_authorized_keys": DEVICE_SSH_KEY})
+        text = json.dumps(self.logs) + repr(self.control.snapshot())
+        for value in ("SECRET-passphrase", DEVICE_SSH_KEY.split()[1], *self.secret_values()):
+            self.assertNotIn(value, text)
 
 
 class KeysTest(unittest.TestCase, Fixture):

@@ -12,10 +12,13 @@ browser's own: nothing here sets Origin.
 
     python3 check.py http://127.0.0.1:8080 pi-forge.example.org dc:a6:32:00:00:01
 
-It rolls out an image to the device, sees the rollout requested, cancels it,
-and then shows that the check catches the bug: with the proxy turning the
-page's Referrer-Policy into no-referrer, the browser sends Origin null and the
-page refuses the rollout. It needs Playwright, openssl and, with --channel, a
+It rolls out an image to the device with settings from the rollout form
+(pi-forge#117): a time zone, SSH off and a Wi-Fi network with a passphrase.
+It sees the rollout requested with those settings, the passphrase only as
+"set with this rollout", and the passphrase in no answer and no URL: only in
+the body of the form's POST. It cancels the rollout, and then shows that the
+check catches the bug: with the proxy turning the page's Referrer-Policy into
+no-referrer, the browser sends Origin null and the page refuses the rollout. It needs Playwright, openssl and, with --channel, a
 browser installed on the machine (the runners have Google Chrome).
 """
 
@@ -34,6 +37,10 @@ from playwright.sync_api import sync_playwright
 
 IDENTITY = {"X-authentik-username": "owner", "X-authentik-groups": "family|pi-forge-admins"}
 IMAGE, CHANNEL = "pi-forge-nixos-ao-rpi4", "v0.9.0"
+# What the form sets; the container test checks the log for the passphrase.
+TIMEZONE, SSID, COUNTRY = "Europe/Paris", "Browser network", "NL"
+PASSPHRASE = "browser-SECRET-passphrase"
+SETTINGS = ["ssh.enabled", "timezone", "wifi.country", "wifi.password", "wifi.ssid"]
 HOP_BY_HOP = {"connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade",
               "proxy-authorization", "proxy-authenticate"}
 
@@ -48,6 +55,8 @@ class Proxy(http.server.ThreadingHTTPServer):
         self.page = urllib.parse.urlsplit(page_url)
         self.referrer_policy = None
         self.origins = []
+        # Every request's path and body, and every answer's body.
+        self.paths, self.posted, self.answers = [], [], []
         key, cert = Path(directory, "key.pem"), Path(directory, "cert.pem")
         subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
                         "-nodes", "-days", "1", "-subj", "/CN=browser-check", "-keyout", str(key),
@@ -77,8 +86,10 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
     def forward(self):
         proxy = self.server
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        proxy.paths.append(self.path)
         if self.command == "POST":
             proxy.origins.append(self.headers.get("Origin"))
+            proxy.posted.append(body)
         # As Authentik's forward-auth: its identity headers replace any the client sent.
         headers = {name: value for name, value in self.headers.items()
                    if name.lower() not in HOP_BY_HOP and not name.lower().startswith("x-authentik-")}
@@ -90,6 +101,7 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
             data = answer.read()
         finally:
             connection.close()
+        proxy.answers.append(data)
         self.send_response(answer.status, answer.reason)
         for name, value in answer.getheaders():
             if name.lower() in HOP_BY_HOP or name.lower() == "content-length":
@@ -114,7 +126,7 @@ def device_row(page, device):
     return page.locator(f'tr:has(input[name="device"][value="{device}"])')
 
 
-def roll_out(page, origin, device):
+def roll_out(page, origin, device, settings=False):
     page.goto(f"{origin}/")
     row = device_row(page, device)
     row.get_by_label("Image").select_option(IMAGE)
@@ -123,9 +135,19 @@ def roll_out(page, origin, device):
         row.get_by_role("button", name="Roll out…").click()
     page.wait_for_load_state()
     page.get_by_label("I understand that the disk is wiped.").check()
-    hostname = page.locator('input[name="hostname"]')
-    if hostname.count():
-        hostname.fill(page.locator('label:has(input[name="hostname"]) code').inner_text())
+    confirm = page.locator('input[name="confirm_hostname"]')
+    if confirm.count():
+        confirm.fill(page.locator('label:has(input[name="confirm_hostname"]) code').inner_text())
+    passphrase = page.locator('input[name="wifi.password"]')
+    assert passphrase.get_attribute("type") == "password" and passphrase.input_value() == "", \
+        "the passphrase field is not an empty password field"
+    if settings:
+        page.locator('input[name="timezone"]').fill(TIMEZONE)
+        page.locator('input[name="ssh.enabled"][value="off"]').check()
+        page.locator('input[name="wifi"][value="set"]').check()
+        page.locator('input[name="wifi.ssid"]').fill(SSID)
+        passphrase.fill(PASSPHRASE)
+        page.locator('input[name="wifi.country"]').fill(COUNTRY)
     return submit(page, page.get_by_role("button", name="Wipe and install"))
 
 
@@ -139,13 +161,22 @@ def check(page_url, public_host, device, channel=None):
         try:
             page = browser.new_context(ignore_https_errors=True).new_page()
 
-            status = roll_out(page, origin, device)
+            status = roll_out(page, origin, device, settings=True)
             row = device_row(page, device)
             assert status == 303, f"the rollout form got {status}, not 303"
             assert page.url.split("#")[0] == f"{origin}/", page.url
             assert row.locator(".state").inner_text() == "requested", row.inner_text()
             assert f"{IMAGE} from {CHANNEL}" in row.inner_text(), row.inner_text()
-            print("rollout: requested, with Origin", proxy.origins[-1])
+            for shown in (f"Time zone: {TIMEZONE}", "SSH: off", f"Wi-Fi network: {SSID}",
+                          "Wi-Fi passphrase: set with this rollout", f"Wi-Fi country: {COUNTRY}"):
+                assert shown in row.inner_text(), (shown, row.inner_text())
+            print("rollout: requested with its settings, with Origin", proxy.origins[-1])
+            # Write-only: in the form's POST body, and in no answer or URL.
+            secret = PASSPHRASE.encode()
+            assert [secret in body for body in proxy.posted] == [True], "the passphrase is not in the POST only"
+            assert not any(secret in answer for answer in proxy.answers), "an answer holds the passphrase"
+            assert not any(PASSPHRASE in path for path in proxy.paths), "a URL holds the passphrase"
+            print("the passphrase: in the POST body only, in none of", len(proxy.answers), "answers")
 
             status = submit(page, row.get_by_role("button", name="Cancel"))
             assert status == 303, f"the cancel form got {status}, not 303"
@@ -161,6 +192,7 @@ def check(page_url, public_host, device, channel=None):
             assert "the request does not come from this page" in page.content()
             assert proxy.origins[2:] == ["null"], proxy.origins
             print("under no-referrer: refused, with Origin", proxy.origins[-1])
+            assert not any(PASSPHRASE.encode() in answer for answer in proxy.answers), "an answer holds the passphrase"
         finally:
             browser.close()
             proxy.shutdown()

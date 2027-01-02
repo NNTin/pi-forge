@@ -149,7 +149,7 @@ The page offers a rollout only to a Pi that the network install can reach, and s
 
 | Rule | Why | The page's reason otherwise |
 | --- | --- | --- |
-| In the device settings, with valid settings | A rollout replaces only the image, the channel, the install token and at most the Wi-Fi; the host name, user, SSH keys and disk come from the settings. | not in the device settings; its device settings are not valid |
+| In the device settings, with valid settings | A rollout replaces the image, the channel and the install token, and only the settings you change in its form; the rest, and the disk, come from the settings. | not in the device settings; its device settings are not valid |
 | An agent report since its last install | The page knows a Pi's board, links and boot order only from its agent, and a report from before the last install describes a wiped system. | no agent report; no agent report since its last install |
 | A Raspberry Pi 4, by the `model` the agent reports | The network install is for the Pi 4 only: a Raspberry Pi 3 needs a one-time OTP setting or a `bootcode.bin` SD card to boot from the network, and the device settings refuse the Pi 3 images. Without a `model` the page doesn't guess. | a Raspberry Pi 3: network install is for the Pi 4 only; not a Raspberry Pi 4; board model unknown |
 | A wired link up | The bootloader boots from the network through the Ethernet port only, and the server answers the DHCP broadcast of the wired LAN segment. | Wi-Fi only; no wired link up |
@@ -163,16 +163,61 @@ first, it refuses and says why, and the Pi keeps running ([measured on Wi-Fi onl
 
 For a Pi that can get one, choose one of the four Pi 4 images and a channel: `latest`, `nightly` or a published `v*`
 release that has the image. The confirmation warns that the disk is wiped; when the image is an AO image or the Pi
-runs one, it names `/var/lib/ao` and asks for the Pi's host name. **Wipe and install** then writes the image, the
-channel and a new random `install_token` (`token_urlsafe(32)`, 43 characters) into the rollouts Secret, and never
-shows, returns or logs the token.
+runs one, it names `/var/lib/ao` and asks you to type the Pi's *current* host name, in a field of its own.
+**Wipe and install** then writes the image, the channel, a new random `install_token` (`token_urlsafe(32)`, 43
+characters) and the settings you changed into the rollouts Secret, and never shows, returns or logs the token.
 
-**Wi-Fi with a rollout** ([#104](https://github.com/NNTin/pi-forge/issues/104)). The confirmation has optional fields
-for the Pi's Wi-Fi for this install: the network name, the passphrase (empty for an open network) and the country, as
-Imager asks for them. Left empty, the install keeps the Wi-Fi of the device settings. They go in the form's POST body
-only, never in a URL, and are checked as the device settings check `wifi`. The page writes them into the rollout and
-never shows, returns or logs them: the Pi shows only "Wi-Fi: set with this rollout", without the network name, and
-the log only `"wifi": true`. This is [the one device secret the page handles](#the-wi-fi-exception).
+### The rollout form
+
+The confirmation offers every setting that the image's Imager manifest entry allows
+([#117](https://github.com/NNTin/pi-forge/issues/117)), as Raspberry Pi Imager would when it writes that image. The page
+resolves the channel to its release with the server's `releases.py`, as the server does, reads the image's manifest
+entry (its `init_format`, OS `capabilities` and the Raspberry Pi 4's device capabilities) and keeps the release for
+5 minutes. The form is generated from the registry, `shared/imager_settings.py`, through its gating function: the same
+one with which the server checks a rollout when it arms it and when it hands out the install
+([#116](https://github.com/NNTin/pi-forge/issues/116)). So the page never offers a setting that the server refuses for
+that release.
+
+- **Every field keeps the device's setting by default**, pre-filled from [the device
+  view](../README.md#the-device-view): host name, time zone, keyboard, user name, passwordless sudo, SSH on or off and
+  password login, the interfaces, and the Wi-Fi network, country, hidden and WPA3-only. On and off settings choose
+  keep, on or off; serial keeps, or takes one of Imager's modes ("Console" only on a board with
+  `serial_on_console_only`, which the Pi 4 isn't); text kept as it is keeps the device's, and an empty time zone or
+  keyboard is "not set". The Wi-Fi is keep, set or none (no Wi-Fi).
+- **Facts only:** whether a login password and a Wi-Fi passphrase are set, and the SSH keys by their SHA-256
+  fingerprints. The passphrase field is always empty: empty keeps the device's passphrase for the same network, and an
+  open network is an explicit choice. SSH keys go in a text area, one public key per line, checked as `devices.yaml`
+  checks them; empty keeps the device's.
+- **Each setting** says what it is, its default and what it does on the image's family.
+- **The host name field** sets a new host name; it is not the AO wipe confirmation, which still asks for the current
+  one. A host name that another device has, in the settings or in its rollout, is refused.
+- **What isn't on the form**, and why: the settings the entry doesn't offer (the interfaces on a NixOS image: "needs a
+  cloudinit-rpi image (Raspberry Pi OS)"), Secure boot signing and Raspberry Pi Connect as "not supported by pi-forge"
+  with the owner's reasons ([#109](https://github.com/NNTin/pi-forge/issues/109)) when the entry declares them, and a capability pi-forge
+  doesn't know as "not supported yet". The login password is shown as set or not: setting it comes with
+  [#118](https://github.com/NNTin/pi-forge/issues/118).
+- **Another image** may allow other settings: choosing it reloads the confirmation (a button, as the page has no
+  scripts).
+
+With today's manifests, **a Raspberry Pi OS image** (`pi-forge-ao`, `pi-forge-emeet`) gets the host name, time zone,
+keyboard, user name, passwordless sudo, SSH, SSH keys, SSH password login, the Wi-Fi (network, passphrase, open,
+country, hidden, WPA3-only), I2C, SPI, 1-Wire, serial (disabled, default, console and hardware, hardware) and the USB
+gadget. **A NixOS image** (`pi-forge-nixos-ao-rpi4`, `pi-forge-nixos-emeet-rpi4`) gets the same without the interfaces
+and the USB gadget, which only Raspberry Pi OS applies. Both show `user_required` as a rule of the image.
+
+**The POST** carries every value in its body only, never in a URL, with the form's `Origin` and CSRF token. The page
+checks each field against the release's entry again, as it resolves the channel then, and writes only the fields that
+aren't kept into the rollout, named as in `devices.yaml`: a value sets a setting, and off or none turns it off
+([rollouts](../README.md#rollouts)). A field that the entry doesn't allow, or that the page doesn't know, is refused
+with `400`, never dropped. The log names the settings set, such as `"settings": ["hostname", "ssh.enabled",
+"wifi.password"]`, never a value. The page can't check the merged settings as a whole, which need the device's secrets
+(such as SSH on without keys or password login): the server does, and a rollout that fails shows as *invalid* with its
+errors.
+
+**When the release can't be read**, the page refuses the rollout (`503`, or `409` for a release that can't be
+installed) and writes nothing. Without the manifest entry it can't tell which settings the image allows, so any field
+it wrote, even the Wi-Fi of [#104](https://github.com/NNTin/pi-forge/issues/104), might be one the server refuses at
+arm. And the server can't arm a rollout of a release it can't read either: refusing costs nothing that waiting wouldn't.
 
 ### Following one
 
@@ -184,6 +229,10 @@ The page refreshes every 10 s. A rollout shows as:
    agent's reason, if it refused;
 4. *installing* once the installer asked for the install;
 5. *done*, *failed*, *superseded* or *invalid*, with its errors.
+
+Each rollout lists the settings it sets: the value of a shown setting, the SSH keys by their fingerprints, and "set
+with this rollout" for a Wi-Fi passphrase. The page reads the rollouts Secret back for this and for the rollouts' state
+only.
 
 On the spare Pi 4, a rollout was *rebooting* about 30 s after the click and *done* 8 to 11 minutes later; the new
 system's agent reported about a minute after that ([runs](../README.md#runs)).
@@ -252,11 +301,12 @@ Two sides, which never talk to each other:
   there.
 - **Least privilege.** One replica, as `nobody` (65534) with a read-only root file system, no privilege escalation,
   every capability dropped, the `RuntimeDefault` seccomp profile, no volume of its own and no `hostNetwork`. Its
-  service account may touch only [its objects](#kubernetes-objects), each by name. It reads the release list from the
-  GitHub API without credentials and keeps it for 5 minutes.
+  service account may touch only [its objects](#kubernetes-objects), each by name. It reads the release list, and a
+  rollout's release with its `SHA256SUMS` and Imager manifests, from GitHub without credentials, and keeps each for
+  5 minutes.
 - **Logs.** One JSON line per request with the method, path, status and user, and one per change: the key and its
-  decision, or the device, image and channel of a rollout, with `"wifi": true` when it set Wi-Fi. No token, password
-  hash, Wi-Fi setting or key.
+  decision, or the device, image, channel and release of a rollout, with the names of the settings it sets
+  (`"settings": [...]`). No token, password hash, Wi-Fi passphrase, SSH key or other setting's value.
 
 ### The device API on the LAN
 
@@ -304,12 +354,16 @@ All in the namespace `pi-forge`; `<release>` is the Helm release, `netinstall` o
 ### The Wi-Fi exception
 
 [#104](https://github.com/NNTin/pi-forge/issues/104) let a rollout set the Pi's Wi-Fi, so the page handles one device
-secret: a Wi-Fi passphrase. It is write-only. It travels only in the form's POST body, the page writes it into the
-rollouts Secret, and never shows, returns or logs it, nor the network name. The page reads the rollouts Secret back
-only for the rollouts' state. It still never reads `pi-forge-devices`. The device view now holds the device
-settings' SSID ([#113](https://github.com/NNTin/pi-forge/issues/113)), for the rollout form of
-[#117](https://github.com/NNTin/pi-forge/issues/117) to pre-fill; the page doesn't show it yet. The server merges the rollout's `wifi` over the
-device settings' and writes it into the new system's `network-config`, like the settings' own Wi-Fi.
+secret: a Wi-Fi passphrase. It is write-only. It travels only in the form's POST body, its field is always empty, the
+page writes it into the rollouts Secret, and never shows, returns or logs it: a rollout shows it as "set with this
+rollout", the device view as set or not. The page reads the rollouts Secret back only for the rollouts' state and the
+settings they set. It still never reads `pi-forge-devices`.
+
+**The page shows the Wi-Fi network's name** (SSID), pre-filled from the device view and in a rollout's settings
+([#113](https://github.com/NNTin/pi-forge/issues/113), [#117](https://github.com/NNTin/pi-forge/issues/117)): this
+reverses that part of #104, which kept it off the page. SSH public keys, which the rollout form also takes, are no
+secret, but the page shows them by their fingerprints only. The server merges the rollout's `wifi` over the device
+settings' and writes it into the new system's `network-config`, like the settings' own Wi-Fi.
 
 ## What was tested
 
@@ -344,7 +398,7 @@ The unit tests, the chart's tests and the container tests of the page, including
 ## The code
 
 `pi_forge_control.py serve` runs the page; `control_state.py` reads and writes the objects with the server's
-`kube_api.py`, `install_state.py`, `agents.py`, `rollouts.py`, `devices_view.py` and `releases.py`, and
-`control_web.py` serves it. `browser/check.py` posts the page's forms from Chrome in the container test. The image
+`kube_api.py`, `install_state.py`, `agents.py`, `rollouts.py`, `devices_view.py` and `releases.py`,
+`rollout_form.py` makes the rollout form from the registry and reads its POST, and `control_web.py` serves it. `browser/check.py` posts the page's forms from Chrome in the container test. The image
 build copies the server's modules:
 `docker build --build-context server=netinstall/server --build-context shared=shared netinstall/control`.

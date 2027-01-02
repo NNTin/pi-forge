@@ -15,7 +15,7 @@ RUN apk add --no-cache python3 py3-yaml py3-cryptography
 COPY --from=server --chmod=0644 agents.py devices_view.py install_state.py kube_api.py releases.py rollouts.py \
     /usr/lib/pi-forge-control/
 COPY --from=shared --chmod=0644 netinstall_devices.py imager_cloudinit.py imager_settings.py /usr/lib/pi-forge-control/
-COPY --chmod=0644 control_state.py control_web.py /usr/lib/pi-forge-control/
+COPY --chmod=0644 control_state.py control_web.py rollout_form.py /usr/lib/pi-forge-control/
 COPY --chmod=0755 pi_forge_control.py /usr/lib/pi-forge-control/
 # The root file system is read-only at run time: compile now, and check
 # that every module the page imports is here.
