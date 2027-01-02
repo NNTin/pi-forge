@@ -430,11 +430,18 @@ jobs:
             curl "${arguments[@]}" "$server$path"
           }
           agent() { signed "$1" "$(challenge)" "${@:2}"; }
+          # enrollment KEY [PROOF]: an enroll body. The proof is random
+          # base64url, so it can start with "-": it goes in as the value of
+          # --arg, which jq never reads as an option (pi-forge#124).
           enrollment() {
-            jq -cn --arg key "$(public "$1")" --arg mac "$two" '{public_key: $key, macs: [$mac], hostname: "pi-forge-example-2"}
-              + if $ARGS.positional[0] != "" then {proof: $ARGS.positional[0]} else {} end' --args "${2-}"
+            jq -cn --arg key "$(public "$1")" --arg mac "$two" --arg proof "${2-}" \
+              '{public_key: $key, macs: [$mac], hostname: "pi-forge-example-2"}
+              + if $proof != "" then {proof: $proof} else {} end'
           }
           key_a=$(fingerprint a) key_b=$(fingerprint b)
+          # A proof that starts with "-" is kept as it is (pi-forge#124).
+          enrollment a "-h$proof" | jq -e --arg proof "-h$proof" '.proof == $proof'
+          enrollment a | jq -e 'has("proof") | not'
 
           # An unsigned request and a wrong signature are refused.
           code=$(curl -sS -o /dev/null -w '%{http_code}' "$server/agent/commands")
