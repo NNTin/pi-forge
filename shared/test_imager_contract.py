@@ -180,6 +180,47 @@ class ExtractTest(CheckoutTest):
                    "void g(const QVariantMap& s) {\n  for (auto k : s.keys()) {}\n}\n")
         self.assert_refused(r"customization_generator.cpp:2: reads the settings through s.keys\(\)")
 
+    def generator_keys(self, source):
+        return contract.generator_keys(textwrap.dedent(source))
+
+    def test_a_map_by_value_and_a_copy_of_the_settings_are_read_too(self):
+        keys = self.generator_keys("""
+            static QString read(QVariantMap byValue) { return byValue.value("byValue").toString(); }
+
+            QByteArray generate(const QVariantMap &settings) {
+                QVariantMap copy = settings;
+                copy.insert(QStringLiteral("inserted"), 1);
+                const QString name = "settings.value(\\"inAString\\")";
+                return read(copy).toUtf8() + copy.value("copied").toByteArray();
+            }
+        """)
+        self.assertEqual(keys, ["byValue", "copied", "inserted"])
+
+    def test_passing_the_settings_to_a_function_of_the_generator_is_no_read(self):
+        keys = self.generator_keys("""
+            QString resolve(const QVariantMap& settings);
+            QString resolve(const QVariantMap& settings) { return settings.value("resolved").toString(); }
+            QByteArray generate(const QVariantMap& s) { return resolve(s).toUtf8(); }
+        """)
+        self.assertEqual(keys, ["resolved"])
+
+    def test_any_other_use_of_a_settings_map_is_refused(self):
+        cases = {
+            "passed elsewhere": ("QByteArray g(const QVariantMap& s) {\n  return Helper::render(s);\n}\n",
+                                 r":2: passes the settings to render\(\), which is not a function of the generator"),
+            "copied by auto": ("QByteArray g(const QVariantMap& s) {\n  auto c = s;\n  return c.value(\"x\");\n}\n",
+                               r":2: uses the settings s other than by reading a key"),
+            "iterated": ("QByteArray g(const QVariantMap& s) {\n  for (const auto &k : s) {}\n}\n",
+                         r":2: uses the settings s other than by reading a key"),
+            "a returned map": ("QVariantMap defaults() {\n  return {};\n}\n",
+                               r":1: a QVariantMap that is neither a parameter nor a local map"),
+            "a list of maps": ("void g(const QList<QVariantMap>& all) {}\n",
+                               r":1: a QVariantMap that is neither a parameter nor a local map"),
+        }
+        for name, (source, message) in cases.items():
+            with self.subTest(case=name), self.assertRaisesRegex(contract.ContractError, message):
+                self.generator_keys(source)
+
     def test_a_generator_that_reads_nothing_is_refused(self):
         self.write("src/customization_generator.cpp", "void g() {}\n")
         self.assert_refused("reads no settings")

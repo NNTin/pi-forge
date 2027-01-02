@@ -263,48 +263,139 @@ def schema_enums(schema):
     return {name: sorted(values) for name, values in found.items()}
 
 
-def _bodies_with_map_parameters(code):
-    """(parameter name, body start, body end) of every function definition
-    that takes a QVariantMap."""
-    for match in re.finditer(r"QVariantMap\s*&\s*(\w+)", code):
-        depth, i = 0, match.end()
-        # The rest of the parameter list.
-        while i < len(code):
-            if code[i] == "(":
-                depth += 1
-            elif code[i] == ")":
-                if depth == 0:
-                    break
-                depth -= 1
+MAP_TYPE = re.compile(r"\bQVariantMap\b")
+# After QVariantMap: a parameter, by reference or by value, and its name.
+MAP_PARAMETER = re.compile(r"\s*&?\s*(\w+)\s*(?=[,)=])")
+# After QVariantMap: a local map, such as a copy of the settings.
+MAP_LOCAL = re.compile(r"\s*(\w+)\s*(?:=|;|\(|\{)")
+FUNCTION_END = re.compile(r"\s*(?:const\s*)?(?:noexcept\s*)?(?:override\s*)?([{;])")
+
+
+def _blocks(code):
+    """(start, end) of every {...} block."""
+    blocks, stack, i = [], [], 0
+    while i < len(code):
+        char = code[i]
+        if char in "\"'":
+            i = _skip_string(code, i)
+            continue
+        if char == "{":
+            stack.append(i)
+        elif char == "}" and stack:
+            blocks.append((stack.pop(), i))
+        i += 1
+    return blocks
+
+
+def blank_strings(code):
+    """The code with the inside of every string and character literal blanked,
+    at the same offsets, so that a name in a string is no use of it."""
+    out, i = [], 0
+    while i < len(code):
+        if code[i] in "\"'":
+            end = _skip_string(code, i)
+            out.append(code[i] + " " * max(end - i - 2, 0) + code[end - 1:end])
+            i = end
+        else:
+            out.append(code[i])
             i += 1
-        rest = re.match(r"\)\s*(?:const\s*)?(?:noexcept\s*)?(?:override\s*)?([{;])", code[i:])
-        if not rest:
-            raise ContractError(f"{GENERATOR}:{line_of(code, match.start())}: cannot find the function "
-                                f"that takes the settings {match[1]}")
-        if rest[1] == ";":
-            continue  # a declaration
-        start = i + rest.end() - 1
-        yield match[1], start, matching(code, start)
+    return "".join(out)
+
+
+def _open_paren_before(code, index):
+    """The index of the ( whose parameter or argument list holds index."""
+    depth = 0
+    for i in range(index - 1, -1, -1):
+        if code[i] == ")":
+            depth += 1
+        elif code[i] == "(":
+            if depth == 0:
+                return i
+            depth -= 1
+    return None
+
+
+def _callee(code, open_paren):
+    """The function name before a (, without its class, or None."""
+    match = re.search(r"(\w+)\s*$", code[:open_paren])
+    return match[1] if match else None
+
+
+def _settings_maps(code):
+    """The settings maps of the generator, and the functions that take one.
+
+    A map is (name, where its scope starts, where it ends): a QVariantMap
+    parameter of a function definition, by reference or by value, or a
+    QVariantMap declared in a function, such as a copy of the settings.
+    Any other QVariantMap is refused, so that no key read through it can be
+    missed."""
+    blocks = _blocks(code)
+    maps, functions = [], set()
+    for match in MAP_TYPE.finditer(code):
+        where = f"{GENERATOR}:{line_of(code, match.start())}"
+        before, after = code[:match.start()], code[match.end():]
+        parameter = MAP_PARAMETER.match(after)
+        local = MAP_LOCAL.match(after)
+        if parameter and re.search(r"[(,]\s*(?:const\s+)?$", before):
+            open_paren = _open_paren_before(code, match.start())
+            close = matching(code, open_paren)
+            function = FUNCTION_END.match(code, close + 1)
+            if not function:
+                raise ContractError(f"{where}: a QVariantMap parameter of something other than a function")
+            functions.add(_callee(code, open_paren))
+            if function[1] == ";":
+                continue  # a declaration
+            body = function.end() - 1
+            maps.append((parameter[1], body, matching(code, body)))
+        elif local and re.search(r"[;{}]\s*(?:const\s+)?$", before):
+            inside = [block for block in blocks if block[0] < match.start() < block[1]]
+            if not inside:
+                raise ContractError(f"{where}: a QVariantMap outside a function")
+            maps.append((local[1], match.end() + local.end(1), min(inside, key=lambda b: b[1] - b[0])[1]))
+        else:
+            raise ContractError(f"{where}: a QVariantMap that is neither a parameter nor a local map")
+    return maps, functions
 
 
 def generator_keys(text):
-    """Every settings key the generator reads."""
+    """Every settings key the generator reads.
+
+    A map may only be read by key (value, contains, ...), copied into a local
+    QVariantMap, or passed to another function of the generator that takes
+    one; any other use of it is refused."""
     code = strip_comments(text)
+    # Where names are looked for: the code without the text of its strings.
+    bare = blank_strings(code)
+    maps, functions = _settings_maps(bare)
     keys = set()
-    for name, start, end in _bodies_with_map_parameters(code):
-        body = code[start:end]
-        for use in re.finditer(rf"(?<![\w.>]){re.escape(name)}\b\s*(?:(\.|->)\s*(\w+)\s*(\()|(\[))", body):
-            where = f"{GENERATOR}:{line_of(code, start + use.start())}"
-            method = use[2]
-            if use[4]:
-                key = literal(body[use.start(4) + 1:matching(body, use.start(4))])
-            elif method in KEYLESS_METHODS:
+    for name, start, end in maps:
+        for use in re.finditer(rf"(?<![\w.>:]){re.escape(name)}\b", bare[:end]):
+            if use.start() < start:
                 continue
-            elif method in KEY_METHODS:
-                args, _ = arguments(body, use.start(3))
+            where = f"{GENERATOR}:{line_of(code, use.start())}"
+            before, after = bare[:use.start()], bare[use.end():end]
+            method = re.match(r"\s*(?:\.|->)\s*(\w+)\s*\(", after)
+            bracket = re.match(r"\s*\[", after)
+            if method:
+                if method[1] in KEYLESS_METHODS:
+                    continue
+                if method[1] not in KEY_METHODS:
+                    raise ContractError(f"{where}: reads the settings through {name}.{method[1]}()")
+                args, _ = arguments(code, use.end() + method.end() - 1)
                 key = literal(args[0]) if args else None
+            elif bracket:
+                open_bracket = use.end() + bracket.end() - 1
+                key = literal(code[open_bracket + 1:matching(code, open_bracket)])
+            elif re.search(r"\bQVariantMap\s+\w+\s*=\s*$", before) and re.match(r"\s*;", after):
+                continue  # copied into a local map, which is read as one
+            elif re.search(r"[(,]\s*$", before) and re.match(r"\s*[,)]", after):
+                callee = _callee(bare, _open_paren_before(bare, use.start()))
+                if callee not in functions:
+                    raise ContractError(f"{where}: passes the settings to {callee}(), which is not a function of "
+                                        "the generator that takes them")
+                continue
             else:
-                raise ContractError(f"{where}: reads the settings through {name}.{method}()")
+                raise ContractError(f"{where}: uses the settings {name} other than by reading a key")
             if key is None:
                 raise ContractError(f"{where}: reads a setting whose key is not a string literal")
             keys.add(key)
