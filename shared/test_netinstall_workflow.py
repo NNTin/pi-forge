@@ -293,6 +293,54 @@ class MoveTest(StepTest):
         self.assertEqual(self.deploy(), "0.9.0")
 
 
+INSTALL_STEP = "Check the ports, TFTP and the install"
+
+
+class EnrollmentBodyTest(unittest.TestCase):
+    """The enroll body of the server's end-to-end step, with the random proof
+    of an install, which can start with "-" (pi-forge#124)."""
+
+    def body(self, *arguments):
+        script = step_script(WORKFLOW, INSTALL_STEP)
+        function = re.search(r"^enrollment\(\) \{\n.*?^\}\n", script, re.M | re.S)
+        self.assertTrue(function, "no enrollment() in the step")
+        result = subprocess.run(
+            ["bash", "-c", 'set -euo pipefail\npublic() { echo "key-$1"; }\ntwo=dc:a6:32:00:00:02\n'
+             + function[0] + 'enrollment "$@"', "enrollment", *arguments],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_a_proof_that_looks_like_an_option_is_the_proof(self):
+        for proof in ("-hjIg1onlGJAaVqfXD2PqKHBECifr1lk0mDz4PSNSVs", "--help", "-", "--", "--args",
+                      "-nAbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abc"):
+            with self.subTest(proof=proof):
+                self.assertEqual(self.body("a", proof), {
+                    "public_key": "key-a", "macs": ["dc:a6:32:00:00:02"], "hostname": "pi-forge-example-2",
+                    "proof": proof,
+                })
+
+    def test_no_proof_gives_none(self):
+        self.assertEqual(self.body("b"), {"public_key": "key-b", "macs": ["dc:a6:32:00:00:02"],
+                                          "hostname": "pi-forge-example-2"})
+        self.assertNotIn("proof", self.body("b", ""))
+
+    def test_the_step_checks_a_proof_that_starts_with_a_hyphen(self):
+        script = step_script(WORKFLOW, INSTALL_STEP)
+        self.assertIn('enrollment a "-h$proof" | jq -e --arg proof "-h$proof" \'.proof == $proof\'\n', script)
+
+    def test_no_script_gives_jq_values_as_positional_arguments(self):
+        # jq reads options among --args' values: a random value that starts
+        # with "-" would be taken for one. Values go in as --arg.
+        for path in sorted({*ROOT.glob(".github/workflows/*.yml"), *ROOT.glob(".github/actions/*/action.yml"),
+                            *ROOT.glob("os/*/actions/*/action.yml")}):
+            for step in steps(path):
+                with self.subTest(file=path.name, step=step.name):
+                    self.assertNotIn("$ARGS.positional", step.script)
+                    self.assertNotRegex(step.script, r"jq .*--(json)?args\b")
+
+
 class WorkflowTest(unittest.TestCase):
     def setUp(self):
         self.text = WORKFLOW.read_text(encoding="utf-8")
