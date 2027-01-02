@@ -716,7 +716,8 @@ class Control:
     @staticmethod
     def _confirmation(device, release):
         view = device.view
-        form = rollout_form.build(netinstall_devices.release_offer(release), view.settings, view.facts)
+        form = rollout_form.build(netinstall_devices.release_offer(release), view.settings, view.facts,
+                                  release.release_date)
         return Confirmation(device, release, form)
 
     def confirmation(self, mac, image, channel):
@@ -737,8 +738,13 @@ class Control:
         text}, checked against the manifest entry of the image in the
         release the channel resolves to now, through the registry's gating
         function as the server checks it (pi-forge#116): a field that the
-        entry doesn't allow is refused. Passphrases are written and never
-        shown, returned or logged; the log names the settings set.
+        entry doesn't allow is refused, and so are settings without a user
+        name or a password hash for an entry that declares user_required.
+        A login password is hashed as Imager does for the entry's
+        release_date, and only its hash written (pi-forge#118). Passphrases
+        and password hashes are written and never shown, returned or
+        logged; the log names the settings set, and says "password": true
+        for a login password.
 
         The release is resolved before the lock is taken: reading it from
         GitHub may take up to GitHub's timeout, and cancelling a rollout or
@@ -764,7 +770,7 @@ class Control:
                                 "install_token": token}, sort_keys=True)
             self._write_rollout(secret, mac, base64.b64encode(value.encode()).decode())
             self.log("rollout-requested", device=mac, hostname=device.hostname, image=image, channel=channel,
-                     release=confirmation.release.tag, settings=sorted(settings), user=user)
+                     release=confirmation.release.tag, **rollout_form.logged(settings), user=user)
 
     def _taken_hostnames(self, snapshot, secret, mac):
         """The host names of the other devices, in the view and in their rollouts."""

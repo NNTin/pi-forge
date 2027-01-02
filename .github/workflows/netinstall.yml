@@ -818,6 +818,12 @@ jobs:
           grep -F 'name="wifi.ssid" value="Example network"' answer.html
           grep -F '<input type="password" name="wifi.password" aria-label="Wi-Fi passphrase" autocomplete="new-password">' \
             answer.html
+          # The login password and its confirmation (#118): empty, and not
+          # required, as the device view says the device has one.
+          grep -F '<input type="password" name="user.password_hash" aria-label="Login password" autocomplete="new-password">' \
+            answer.html
+          grep -F '<input type="password" name="user.password_hash.confirm" aria-label="Confirm login password" autocomplete="new-password">' \
+            answer.html
 
           # CSRF: the Origin and the token, on every POST.
           form=(--data-urlencode "device=$one" --data-urlencode image=pi-forge-emeet --data-urlencode channel=v0.9.0
@@ -885,6 +891,36 @@ jobs:
             "$page/rollouts/cancel")" = 303
           test -z "$(rollout)"
 
+          # A login password (#118): hashed in the container as Imager does
+          # for the release's release_date (yescrypt for 2026), and only the
+          # hash in the Secret, which verifies with libxcrypt. A confirmation
+          # that differs is refused, and its answer echoes neither field.
+          login_password='page-SECRET-login-password'
+          test "$(status "${who[@]}" -H "Origin: $origin" "${form[@]}" --data-urlencode "csrf=$csrf" \
+            --data-urlencode "user.password_hash=$login_password" \
+            --data-urlencode "user.password_hash.confirm=$login_password-other" "$page/rollouts/start")" = 400
+          grep -F 'Login password: the password and its confirmation differ' answer.html
+          test -z "$(rollout)"
+          test "$(status "${who[@]}" -H "Origin: $origin" "${form[@]}" --data-urlencode "csrf=$csrf" \
+            --data-urlencode "user.password_hash=$login_password" \
+            --data-urlencode "user.password_hash.confirm=$login_password" "$page/rollouts/start")" = 303
+          rollout | jq -e '(.user | keys) == ["password_hash"] and (.user.password_hash | startswith("$y$jB5$"))' \
+            >/dev/null
+          login_hash=$(rollout | jq -r .user.password_hash)
+          python3 -I - "$login_password" "$login_hash" <<'PYTHON'
+          import sys
+          sys.path.insert(0, "shared")
+          import libxcrypt
+          password, hashed = sys.argv[1:]
+          assert libxcrypt.crypt(password, hashed) == hashed, "the rollout's hash does not verify for the password"
+          assert libxcrypt.crypt(password + "x", hashed) != hashed
+          PYTHON
+          test "$(status "${who[@]}" "$page/")" = 200
+          grep -F '<div>Login password: set with this rollout</div>' answer.html
+          test "$(status "${who[@]}" -H "Origin: $origin" --data-urlencode "device=$one" --data-urlencode "csrf=$csrf" \
+            "$page/rollouts/cancel")" = 303
+          test -z "$(rollout)"
+
           # A pending key, approved.
           test "$(status "${who[@]}" -H "Origin: $origin" --data-urlencode "fingerprint=$PENDING" \
             --data-urlencode "csrf=$csrf" "$page/keys/approve")" = 303
@@ -898,8 +934,16 @@ jobs:
           grep -F '"event": "rollout-requested"' control.log | grep -F '"release": "v0.9.0"' | grep -F \
             '"settings": ["interfaces.i2c", "interfaces.serial", "timezone", "wifi.country", "wifi.password", "wifi.ssid"]'
           grep -F '"event": "rollout-cancelled"' control.log
-          # The SSID is shown by design (#113); the passphrase never.
+          # The login password: "password": true, and its field not named.
+          grep -F '"event": "rollout-requested"' control.log | grep -F '"password": true' | grep -F '"settings": []'
+          if grep -F '"settings": [' control.log | grep -F 'user.password_hash'; then
+            echo "the page's log names the login password's field" >&2
+            exit 1
+          fi
+          # The SSID is shown by design (#113); the passphrase, the login
+          # password and its hash never.
           for secret in "$token" "$digest" placeholder-token- "$settings_digest" "$wifi_token" page-passphrase \
+              "$login_password" "$login_hash" "${login_hash##*\$}" \
               "$(python3 -c 'import base64, hashlib; print(base64.b64encode(hashlib.sha256(b"device key").digest()).decode())')"; do
             if grep -F -- "$secret" answers.html control.log; then
               echo "the page or its log holds a secret value" >&2
@@ -919,21 +963,30 @@ jobs:
           "$RUNNER_TEMP/browser/bin/pip" install --quiet --require-hashes --only-binary :all: \
             -r netinstall/control/browser/requirements.txt
           google-chrome --version
+          # With a login password from Chrome (#118), whose hash in the rollout
+          # the check verifies with libxcrypt.
           "$RUNNER_TEMP/browser/bin/python" netinstall/control/browser/check.py --channel chrome \
+            --rollouts "https://$ADDRESS:8443/api/v1/namespaces/pi-forge/secrets/netinstall-rollouts" \
+            --ca "$fake/account/ca.crt" --token "$fake/account/token" \
             http://127.0.0.1:8080 pi-forge.example.org dc:a6:32:00:00:01
           curl -fsS --cacert "$fake/account/ca.crt" -H 'Authorization: Bearer fake-token' \
               "https://$ADDRESS:8443/api/v1/namespaces/pi-forge/secrets/netinstall-rollouts" |
             jq -e '(.data // {}) | has("dc-a6-32-00-00-01") | not'
           docker logs control >control.log 2>&1
           test "$(grep -F '"event": "rollout-requested"' control.log | grep -cF '"image": "pi-forge-nixos-ao-rpi4"')" = 1
-          # Its settings from Chrome (#117): named in the log, the passphrase nowhere.
+          # Its settings from Chrome (#117): named in the log, the login
+          # password as "password": true (#118), the passphrase and the
+          # password nowhere.
           grep -F '"event": "rollout-requested"' control.log | grep -F '"image": "pi-forge-nixos-ao-rpi4"' | grep -F \
-            '"settings": ["ssh.enabled", "timezone", "wifi.country", "wifi.password", "wifi.ssid"]'
-          if grep -F browser-SECRET-passphrase control.log; then
-            echo "the page's log holds the passphrase from the browser" >&2
+            '"settings": ["ssh.enabled", "timezone", "wifi.country", "wifi.password", "wifi.ssid"]' |
+            grep -F '"password": true'
+          if grep -F -e browser-SECRET-passphrase -e browser-SECRET-login control.log; then
+            echo "the page's log holds the passphrase or the login password from the browser" >&2
             exit 1
           fi
-          test "$(grep -cF '"event": "rollout-cancelled"' control.log)" = 3
+          # Cancelled: the three rollouts of the step above (the plain one,
+          # with settings, with a login password) and Chrome's.
+          test "$(grep -cF '"event": "rollout-cancelled"' control.log)" = 4
 
       - name: Stop the page
         if: always()

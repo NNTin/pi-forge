@@ -509,7 +509,11 @@ class RegistryTest(unittest.TestCase):
         self.assertEqual({n for n, s in secrecy.items() if s == registry.FACT}, {"ssh_authorized_keys"})
         for setting in registry.SETTINGS.values():
             with self.subTest(setting=setting.name):
-                self.assertEqual(setting.field.kind == registry.SECRET, setting.secrecy == registry.WRITE_ONLY)
+                self.assertEqual(setting.field.kind in (registry.SECRET, registry.PASSWORD),
+                                 setting.secrecy == registry.WRITE_ONLY)
+        # pi-forge#118: the login password is typed and stored only as its hash.
+        self.assertEqual({n for n, s in registry.SETTINGS.items() if s.field.kind == registry.PASSWORD}, {"password"})
+        self.assertEqual(registry.SETTINGS["password"].rollout_field, "user.password_hash")
 
     def test_every_secret_has_the_fact_the_device_view_shows_instead(self):
         # pi-forge#113: whether a password and a passphrase are set, and the
