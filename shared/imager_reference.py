@@ -291,7 +291,7 @@ def main(argv=None):
     for problem in problems:
         print(problem, end="\n\n")
     if problems:
-        print(f"{len(problems)} differences from Imager's generator.")
+        print(f"{len(problems)} {'difference' if len(problems) == 1 else 'differences'} from Imager's generator.")
         return 1
     print(f"imager_cloudinit and the golden files are Imager's output for {case_count} cases; "
           f"{hash_count} hashes are as pi-forge must hash.")
