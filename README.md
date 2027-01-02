@@ -62,18 +62,49 @@ each supported model.
    (64-bit). pi-forge entries carry the release version in their name. Do
    **not** select the downloaded `.img.xz` using **Use custom**: this bypasses
    the metadata needed for customization.
-3. Configure a unique hostname and user, Wi-Fi, and SSH with your public key
-   in Imager's customization screens before writing. Pi 3 Model B requires
-   2.4 GHz Wi-Fi. Protect the card and any customized configuration.
+3. Configure a unique hostname, a user with a password, Wi-Fi, and SSH with
+   your public key in Imager's customization screens before writing. Pi 3
+   Model B requires 2.4 GHz Wi-Fi. Protect the card and any customized
+   configuration.
+
+**A user and a password are required.** The pi-forge images have no default
+login, so their manifest entries declare `user_required`, as Raspberry Pi does
+for its own images ([pi-forge#114](https://github.com/NNTin/pi-forge/issues/114)):
+Imager writes a pi-forge image only with a user name and a password, even if
+you sign in with an SSH key only. Releases before this change don't declare it,
+and the website leaves them as they were.
 
 With Imager 2.0.11 and later, sudo asks for the login user's password unless
 you tick **Enable passwordless sudo** on the user screen. The pi-forge entries
-offer that option; Raspberry Pi's own Lite entry decides for itself. If you
-leave the password empty and sign in with an SSH key only, the account has no
-password, so sudo works only with that option ticked. This follows from
-Imager's source. The [boot test](#boot-test) checks both choices in an emulated
-first boot of the Raspberry Pi OS images; neither has been tested on a flashed
-Pi.
+offer that option; Raspberry Pi's own Lite entry decides for itself. This
+follows from Imager's source. The [boot test](#boot-test) checks both choices
+in an emulated first boot of the Raspberry Pi OS images; neither has been
+tested on a flashed Pi.
+
+**Interfaces and USB gadget: Raspberry Pi OS only.** On the pi-forge AO and
+EMEET images, Imager's interfaces screen turns on I2C, SPI, 1-Wire and the
+serial port, and, on a Pi 4, the USB gadget (Ethernet over the USB-C port).
+Imager writes them to the `rpi:` section of the `user-data`, which only
+Raspberry Pi OS applies: its cloud-init module `cc_raspberry_pi` sets them with
+`raspi-config` and `rpi-usb-gadget` on the first boot, then restarts the Pi for
+the firmware to apply `config.txt`. NixOS has neither, so the NixOS entries
+don't declare these capabilities and Imager doesn't offer them there. The
+boards' entries declare what each can do: the Pi 4 `i2c`, `spi`, `onewire`,
+`serial` and `usb_otg`; the Pi 3 Model B the same without `usb_otg`, as its USB
+ports are host ports only. Neither declares `serial_on_console_only`: on any
+board but a Pi 5, `cc_raspberry_pi` turns the UART on with the console, so
+Imager's serial choices are "Console & Hardware" and "Hardware".
+
+What was tested: each image's check that it has `raspi-config`,
+`rpi-usb-gadget` and a cloud-init that runs `cc_raspberry_pi`, and a
+[boot test](#boot-test) with every interface, serial "Console & Hardware" and
+the USB gadget, in QEMU's emulated Pi 3 Model B. It checks, after the restart,
+what `cc_raspberry_pi` changed (`raspi-config`'s view, `dtparam=i2c_arm=on`,
+`dtparam=spi=on`, the `w1-gpio` overlay, `enable_uart=1`, the serial console in
+`cmdline.txt`, and the gadget's state). What was not tested: any of it on a Pi
+or with Imager itself, devices on the buses, serial traffic, and a USB host
+seeing the gadget. The emulated board has none of the buses and applies none of
+the overlays.
 
 The [pi-forge website](https://nntin.xyz/pi-forge/) updates the manifest to the
 newest published pi-forge release, including prereleases, and refreshes the
@@ -236,12 +267,14 @@ python3 shared/lint-shell.py
 The `verify` job of each Raspberry Pi OS image also boots the image in QEMU
 with `os/raspios/boot-test.py`
 ([pi-forge#48](https://github.com/NNTin/pi-forge/issues/48)), as the VM tests
-do for NixOS. The image boots twice, each time from a fresh copy, with the
+do for NixOS. It runs three boot tests, each from a fresh copy, with the
 `user-data` and `network-config` that Raspberry Pi Imager 2.x writes for a
 hostname, a user, an SSH public key and a Wi-Fi network: once with **Enable
-passwordless sudo** ticked and once without. The key pair is generated for each
-boot. After the first boot the script logs in over SSH with that key and
-checks, as the login user:
+passwordless sudo** ticked, once without, and once with it and the `rpi:`
+section of every interface, serial "Console & Hardware" and the USB gadget
+(`--interfaces`, [pi-forge#114](https://github.com/NNTin/pi-forge/issues/114)).
+The key pair is generated for each boot. After the first boot the script logs
+in over SSH with that key and checks, as the login user:
 
 - the login and the hostname;
 - `sudo -n`: it runs as root without a password, or asks for one, as chosen;
@@ -258,10 +291,26 @@ checks, as the login user:
   (`netinstall/server/fake_device_api.py`) on the runner, which the guest
   reaches at `10.0.2.2`; `sudo pi-forge-agent enroll` enrolls with it, the
   script approves the key, and the agent's report must have the guest's
-  `/proc/device-tree/model`, its image identity and its wired link.
+  `/proc/device-tree/model`, its image identity and its wired link;
+- with `--interfaces`, what `cc_raspberry_pi` set on the first boot. It
+  restarts the guest once it has applied the `rpi:` section; QEMU runs with
+  `-no-reboot`, so the restart ends it, and the script boots the card again
+  with the `cmdline.txt` the first boot left, as the firmware would, and runs
+  the checks in that boot. Before the first boot the image's `config.txt` must
+  have none of the section's lines. After it: cloud-init's semaphore of the
+  module, `raspi-config nonint get_i2c`, `get_spi`, `get_onewire`,
+  `get_serial_cons` and `get_serial_hw`, the lines `dtparam=i2c_arm=on`,
+  `dtparam=spi=on`, `dtoverlay=w1-gpio` and `enable_uart=1` in `config.txt`,
+  `console=serial0,115200` in `cmdline.txt`, and the USB gadget: `rpi-usb-gadget
+  status`, its `dtoverlay=dwc2` overlay, `libcomposite` in its module list and
+  its two units enabled. It doesn't check that the board has those buses: the
+  script passes the device tree without the overlays `config.txt` names, and the
+  emulated Pi 3 Model B has no USB device controller (`cc_raspberry_pi` forces
+  `rpi-usb-gadget` on for any board).
 
 Every step has a time limit, and so has each boot test as a whole (40
-minutes): a boot that hangs fails the job
+minutes, 60 with `--interfaces`, which boots twice): a boot that hangs fails
+the job
 ([pi-forge#31](https://github.com/NNTin/pi-forge/issues/31)). The job log has
 the serial console of the guest, and the run summary how long each boot took.
 
@@ -286,7 +335,7 @@ in a warning, and boots the image once more from a fresh copy, which takes
 about as long again. If logind is missing in that boot too, the test fails.
 
 The test shows nothing about a Pi 4 (the runners' QEMU 8.2 has no `raspi4b`),
-the firmware and `config.txt`, Wi-Fi, Bluetooth, HDMI, the watchdog or a
+the firmware and what it makes of `config.txt`, Wi-Fi, Bluetooth, HDMI, the watchdog or a
 camera, and nothing about the speed of a real Pi.
 
 ### Nightly prerelease
@@ -534,8 +583,10 @@ The hostname is always Imager's: NetworkManager never sets one from the
 router's DHCP or DNS ([pi-forge#81](https://github.com/NNTin/pi-forge/issues/81)).
 SSH accepts public keys only and is limited to directly attached networks and
 any extra CIDRs in `allowed-subnets` on the firmware partition. The EMEET web
-UI uses the same network allowlist. The AO images do not open AO's port 3001. Imager's Raspberry Pi OS hardware,
-Raspberry Pi Connect and regional settings are configured separately in NixOS.
+UI uses the same network allowlist. The AO images do not open AO's port 3001. Imager doesn't offer the interfaces
+and the USB gadget for the NixOS images (they are Raspberry Pi OS's), and
+Raspberry Pi Connect and the regional settings are configured separately in
+NixOS.
 Keep the customized card private because the firmware partition holds the
 Imager settings.
 
