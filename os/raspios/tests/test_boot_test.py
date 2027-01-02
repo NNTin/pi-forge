@@ -66,7 +66,7 @@ PIXY_CGROUP = "0::/user.slice/user-999.slice/user@999.service/app.slice/emeet-pi
 # Limits that let a test of a time limit end in about a second.
 QUICK = boot_test.Limits(
     total=30, tool=10, decompress=10, boot=1, command=1, login=0.5, first_boot=1, service=0.5, agent=0.5,
-    poll=0.05, stop=1,
+    poll=0.05, stop=1, restart=0.3,
 )
 
 # What the agent of a healthy guest reports, and the guest's own files.
@@ -668,8 +668,39 @@ class BootTest(FakeMachineCase):
         with self.assertRaises(Failure) as raised:
             self.boot(interfaces=True)
         self.assertIn("the guest did not restart (cc_raspberry_pi restarts it once it has applied the rpi: section) "
-                      "within 2 s: the guest is still running", str(raised.exception))
+                      "within 2 s: the guest is still running, cloud-init is not reachable", str(raised.exception))
         self.assertLess(time.monotonic() - started, 10)
+
+    def test_a_cloud_init_that_finishes_without_the_restart_fails_with_what_it_logged(self):
+        # cc_raspberry_pi failed: cloud-init says so, and the test shows why.
+        log = ("2027-01-02 05:40:01,123 - cc_raspberry_pi.py[DEBUG]: Enable rpi-usb-gadget mode: True\n"
+               "2027-01-02 05:40:16,456 - util.py[WARNING]: Running module raspberry_pi failed\n"
+               "Traceback (most recent call last):\n"
+               "subprocess.TimeoutExpired: Command '['/usr/bin/rpi-usb-gadget', 'on', '-f']' timed out after 15 seconds\n")
+        guest = [
+            answer(r"^cloud-init status$", "status: error\n", code=1),
+            answer(r"^cloud-init status --long$", "status: error\nerrors:\n\t- Running module raspberry_pi failed\n",
+                   code=1),
+            answer(r"^sudo -n grep -E 'raspberry_pi\|.*' /var/log/cloud-init\.log$", log),
+        ]
+        started = time.monotonic()
+        with self.assertRaises(Failure) as raised:
+            self.boot(interfaces=True, guest=guest)
+        message = str(raised.exception)
+        self.assertTrue(message.startswith("cloud-init finished (error) and the guest did not restart within 0.3 s:\n"
+                                           "status: error\nerrors:\n\t- Running module raspberry_pi failed\n"
+                                           "cloud-init.log:\n"), message)
+        self.assertIn("timed out after 15 seconds", message)
+        self.assertLess(time.monotonic() - started, 10)
+        # sudo for the log, which only root may read; the login key and the host key checked.
+        grep = [call for call in self.ssh_calls() if call[-1].startswith("sudo -n grep")]
+        self.assertEqual(len(grep), 1)
+        self.assertIn("StrictHostKeyChecking=yes", grep[0])
+
+    def test_the_restart_is_awaited_while_cloud_init_runs(self):
+        with self.assertRaises(Failure) as raised:
+            self.boot(interfaces=True, guest=[answer(r"^cloud-init status$", "status: running\n")])
+        self.assertIn("within 2 s: the guest is still running, cloud-init is running", str(raised.exception))
 
     def test_a_guest_that_stops_without_restarting_fails(self):
         self.scenario["qemu"] = {"exit": None, "restart": RESTART, "restart_line": False}

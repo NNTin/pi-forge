@@ -173,6 +173,9 @@ class Limits:
     agent: float = 4 * 60
     poll: float = 5              # between two tries of something awaited
     stop: float = 15             # QEMU ending after SIGTERM
+    # The interfaces case: the restart cc_raspberry_pi asks for, once
+    # cloud-init says it has finished.
+    restart: float = 2 * 60
 
 
 # The whole test of the interfaces case, which boots the image twice: until
@@ -470,13 +473,6 @@ class Machine:
                 self.process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=output)
             except FileNotFoundError:
                 raise Failure(f"{command[0]} is not installed") from None
-
-    def ended(self):
-        """The exit code of QEMU once it has ended; NotYet while it runs."""
-        code = self.process.poll()
-        if code is None:
-            raise NotYet("the guest is still running")
-        return f"exit code {code}"
 
     def require_running(self):
         code = self.process.poll()
@@ -865,21 +861,65 @@ def check_agent(guest, api):
 
 # ------------------------------------------------- Imager's rpi: section
 
-def boot_until_restart(firmware, cmdline_txt, work, limits):
+# What of cloud-init's log tells why cc_raspberry_pi did not restart the guest.
+RPI_LOG_PATTERN = "raspberry_pi|raspi-config|rpi-usb-gadget|Traceback|Error|Timeout"
+
+
+def cloud_init_state(guest):
+    """What `cloud-init status` says in the guest, or None while it can't be asked."""
+    try:
+        guest.scan_host_keys()
+    except NotYet:
+        return None
+    result = guest.ssh("cloud-init status")
+    if result.returncode == 255:
+        return None
+    status = re.search(r"^status: (\w+)$", result.stdout, re.M)
+    return status[1] if status else None
+
+
+def why_not_restarted(guest):
+    """cloud-init's status and the lines of its log on cc_raspberry_pi."""
+    status = guest.ssh("cloud-init status --long")
+    log = guest.ssh(f"sudo -n grep -E '{RPI_LOG_PATTERN}' /var/log/cloud-init.log")
+    lines = log.stdout.splitlines()[-60:] if log.returncode == 0 else [output_of(log)]
+    return "\n".join([output_of(status), "cloud-init.log:", *lines])
+
+
+def boot_until_restart(firmware, cmdline_txt, key, work, limits):
     """The first boot of the interfaces case, until cc_raspberry_pi restarts the guest.
 
     cc_raspberry_pi restarts the Pi once it has applied the rpi: section,
     for the firmware to apply config.txt. QEMU runs with -no-reboot, so the
     restart ends it: the kernel's last words on the console say that it
-    restarted, not that it powered off or stopped.
+    restarted, not that it powered off or stopped. Meanwhile the test asks
+    cloud-init over SSH how far it is: once it has finished, the restart
+    must follow within limits.restart, or the test fails with what
+    cloud-init says and logged about cc_raspberry_pi.
     """
     console = work / CONSOLE
     command = firmware.command(cmdline_txt, console)
     say(f"Starting QEMU: {shlex.join(command)}")
     machine = Machine(command, work / "qemu.log", limits)
+    guest = Guest(port=firmware.ssh_port, key=key, known_hosts=work / "known_hosts", limits=limits)
+    finished = []
+
+    def restarted():
+        code = machine.process.poll()
+        if code is not None:
+            return f"exit code {code}"
+        state = cloud_init_state(guest)
+        if state in ("done", "error", "degraded"):
+            finished.append(time.monotonic())
+            if finished[-1] - finished[0] >= limits.restart:
+                raise Failure(f"cloud-init finished ({state}) and the guest did not restart within "
+                              f"{limits.restart:g} s:\n{why_not_restarted(guest)}")
+            raise NotYet(f"cloud-init has finished ({state}), the restart is due")
+        raise NotYet(f"the guest is still running, cloud-init is {state or 'not reachable'}")
+
     try:
         ended = wait_until(
-            machine.ended, what="the guest did not restart (cc_raspberry_pi restarts it once it has applied the "
+            restarted, what="the guest did not restart (cc_raspberry_pi restarts it once it has applied the "
             "rpi: section)", timeout=limits.boot + limits.first_boot, poll=limits.poll,
         )
     finally:
@@ -1069,7 +1109,7 @@ def first_boot(options, limits, work):
     try:
         console = work / CONSOLE
         if options.interfaces:
-            boot_until_restart(firmware, image.read_text("cmdline.txt"), work, limits)
+            boot_until_restart(firmware, image.read_text("cmdline.txt"), key, work, limits)
             phase("boot until the restart")
             console = work / RESTARTED_CONSOLE
         # After a restart, cmdline.txt as the first boot left it.
