@@ -13,6 +13,43 @@ import imager_settings
 
 SCRIPT = Path(__file__).with_name("create-imager-manifest.py")
 
+# What each family's entries declare (pi-forge#114): the interfaces and the
+# USB gadget only where cc_raspberry_pi applies Imager's rpi: section.
+RASPBERRY_PI_OS_CAPABILITIES = ["passwordless_sudo", "user_required", "i2c", "spi", "onewire", "serial", "usb_otg"]
+NIXOS_CAPABILITIES = ["passwordless_sudo", "user_required"]
+# The boards, the same in both manifests. A Pi 3 Model B has no USB OTG, and
+# only a Pi 5 could have serial_on_console_only.
+DEVICES = [
+    {"name": "Raspberry Pi 3 Model B", "description": "Model B v1.2", "tags": ["pi3-64bit"],
+     "capabilities": ["i2c", "spi", "onewire", "serial"]},
+    {"name": "Raspberry Pi 4", "description": "Model B", "tags": ["pi4-64bit"],
+     "capabilities": ["i2c", "spi", "onewire", "serial", "usb_otg"]},
+]
+
+
+def load_script():
+    spec = importlib.util.spec_from_file_location("create_imager_manifest", SCRIPT)
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    return script
+
+
+def write_release(directory):
+    """Both manifests of a release with every image, as the release writes
+    them: their content, by file name."""
+    root = Path(directory)
+    names = ["pi-forge-ao.img.xz", "pi-forge-emeet.img.xz"] + [
+        f"pi-forge-nixos-{variant}-{board}.img.xz" for variant in ("ao", "emeet") for board in ("rpi3", "rpi4")
+    ]
+    for name in names:
+        (root / name).write_bytes(lzma.compress(name.encode()))
+    manifests = {}
+    for nixos, manifest_name in (([], "pi-forge.rpi-imager-manifest"),
+                                 (["--nixos"], "pi-forge-nixos.rpi-imager-manifest")):
+        subprocess.run([sys.executable, str(SCRIPT), *nixos, directory, "NNTin/pi-forge", "v1.0.0"], check=True)
+        manifests[manifest_name] = json.loads((root / manifest_name).read_text())
+    return manifests
+
 
 class ManifestTest(unittest.TestCase):
     def test_manifest_describes_only_the_ao_image_with_its_version(self):
@@ -35,7 +72,7 @@ class ManifestTest(unittest.TestCase):
             data = b"ao image"
             filename = "pi-forge-ao.img.xz"
             self.assertEqual(entry["init_format"], "cloudinit-rpi")
-            self.assertEqual(entry["capabilities"], ["passwordless_sudo"])
+            self.assertEqual(entry["capabilities"], RASPBERRY_PI_OS_CAPABILITIES)
             self.assertEqual(entry["extract_size"], len(data))
             self.assertEqual(entry["extract_sha256"], hashlib.sha256(data).hexdigest())
             self.assertEqual(entry["image_download_size"], (root / filename).stat().st_size)
@@ -68,7 +105,7 @@ class ManifestTest(unittest.TestCase):
             for entry, (filename, data) in zip(manifest["os_list"], images.items()):
                 self.assertEqual(entry["url"], f"https://github.com/NNTin/pi-forge/releases/download/v0.3.0/{filename}")
                 self.assertEqual(entry["init_format"], "cloudinit-rpi")
-                self.assertEqual(entry["capabilities"], ["passwordless_sudo"])
+                self.assertEqual(entry["capabilities"], RASPBERRY_PI_OS_CAPABILITIES)
                 self.assertEqual(entry["extract_size"], len(data))
                 self.assertEqual(entry["extract_sha256"], hashlib.sha256(data).hexdigest())
                 self.assertEqual(entry["image_download_size"], (root / filename).stat().st_size)
@@ -121,7 +158,7 @@ class ManifestTest(unittest.TestCase):
                     )
                     self.assertEqual(entry["url"], url)
                     self.assertEqual(entry["init_format"], "cloudinit")
-                    self.assertEqual(entry["capabilities"], ["passwordless_sudo"])
+                    self.assertEqual(entry["capabilities"], NIXOS_CAPABILITIES)
                     self.assertEqual(entry["devices"], [tag])
                     self.assertEqual(entry["extract_size"], len(data))
                     self.assertEqual(entry["extract_sha256"], hashlib.sha256(data).hexdigest())
@@ -164,72 +201,104 @@ class ManifestTest(unittest.TestCase):
                     )
                 ],
             )
-            # Imager offers "Enable passwordless sudo" only for entries that declare it.
+            # Imager offers "Enable passwordless sudo" only for entries that
+            # declare it, and no interfaces without their capabilities.
             self.assertEqual(
                 [entry["capabilities"] for entry in manifest["os_list"]],
-                [["passwordless_sudo"]] * 4,
+                [NIXOS_CAPABILITIES] * 4,
             )
-            self.assertEqual(
-                [device["tags"] for device in manifest["imager"]["devices"]],
-                [["pi3-64bit"], ["pi4-64bit"]],
-            )
+            self.assertEqual(manifest["imager"]["devices"], DEVICES)
 
-    def test_the_manifests_declare_only_capabilities_the_registry_supports_or_excludes(self):
+    def test_the_manifests_declare_only_capabilities_the_registry_supports(self):
         # Both manifests with every image, as the release writes them. Each
-        # entry, for each of its boards, gets no capability that pi-forge
-        # doesn't know (shared/imager_settings.py): a new one has to be
-        # ported or excluded there first.
+        # entry, for each of its boards, declares only capabilities that
+        # pi-forge supports (shared/imager_settings.py): a new one has to be
+        # ported there first, and an excluded one is never declared.
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            names = ["pi-forge-ao.img.xz", "pi-forge-emeet.img.xz"] + [
-                f"pi-forge-nixos-{variant}-{board}.img.xz" for variant in ("ao", "emeet") for board in ("rpi3", "rpi4")
-            ]
-            for name in names:
-                (root / name).write_bytes(lzma.compress(name.encode()))
-            for nixos in ([], ["--nixos"]):
-                subprocess.run([sys.executable, str(SCRIPT), *nixos, directory, "NNTin/pi-forge", "v1.0.0"],
-                               check=True)
-            checked = 0
-            for manifest_name in ("pi-forge.rpi-imager-manifest", "pi-forge-nixos.rpi-imager-manifest"):
-                manifest = json.loads((root / manifest_name).read_text())
-                for entry in manifest["os_list"]:
-                    self.assertIn(entry["init_format"], imager_settings.PI_FORGE_FORMATS)
-                    for device in manifest["imager"]["devices"]:
-                        if device["tags"][0] not in entry["devices"]:
-                            continue
-                        with self.subTest(entry=entry["name"], device=device["name"]):
-                            offer = imager_settings.offer_for_entry(entry, device)
-                            self.assertEqual(offer.unknown_capabilities(), ())
-                            for capability in offer.capabilities:
-                                self.assertIn(capability.state, (imager_settings.SUPPORTED, imager_settings.EXCLUDED))
-                            self.assertNotEqual(offer.offered(), ())
-                            checked += 1
-            self.assertEqual(checked, 2 * 2 + 4)
+            manifests = write_release(directory)
+        checked = 0
+        for manifest in manifests.values():
+            for entry in manifest["os_list"]:
+                self.assertIn(entry["init_format"], imager_settings.PI_FORGE_FORMATS)
+                for device in manifest["imager"]["devices"]:
+                    if device["tags"][0] not in entry["devices"]:
+                        continue
+                    with self.subTest(entry=entry["name"], device=device["name"]):
+                        offer = imager_settings.offer_for_entry(entry, device)
+                        self.assertEqual(offer.unknown_capabilities(), ())
+                        self.assertEqual({capability.state for capability in offer.capabilities},
+                                         {imager_settings.SUPPORTED})
+                        self.assertEqual(offer.excluded(), ())
+                        self.assertEqual(offer.not_supported_yet(), ())
+                        self.assertNotEqual(offer.offered(), ())
+                        checked += 1
+        self.assertEqual(checked, 2 * 2 + 4)
 
     def test_the_capabilities_each_family_and_board_declares(self):
         # What netinstall_devices.py's check reads (pi-forge#113), and what
-        # the manifests write: one entry per family and per board.
-        spec = importlib.util.spec_from_file_location("create_imager_manifest", SCRIPT)
-        script = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(script)
-        self.assertEqual(set(script.OS_CAPABILITIES), set(imager_settings.PI_FORGE_FORMATS))
-        self.assertEqual(set(script.DEVICE_CAPABILITIES), set(script.BOARDS))
-        for names in script.OS_CAPABILITIES.values():
-            self.assertTrue(set(names) <= set(imager_settings.OS_CAPABILITIES))
-        for names in script.DEVICE_CAPABILITIES.values():
-            self.assertTrue(set(names) <= set(imager_settings.DEVICE_CAPABILITIES))
+        # the manifests write: one list per family and per board, from the
+        # registry.
+        script = load_script()
+        self.assertEqual(script.OS_CAPABILITIES,
+                         {"cloudinit-rpi": RASPBERRY_PI_OS_CAPABILITIES, "cloudinit": NIXOS_CAPABILITIES})
+        self.assertEqual(script.DEVICE_CAPABILITIES,
+                         {"rpi3": DEVICES[0]["capabilities"], "rpi4": DEVICES[1]["capabilities"]})
+        for init_format, names in script.OS_CAPABILITIES.items():
+            self.assertEqual(tuple(names), imager_settings.family_capabilities(init_format))
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            for name in ("pi-forge-ao.img.xz", "pi-forge-nixos-ao-rpi4.img.xz"):
-                (root / name).write_bytes(lzma.compress(name.encode()))
-            for nixos in ([], ["--nixos"]):
-                subprocess.run([sys.executable, str(SCRIPT), *nixos, directory, "NNTin/pi-forge", "v1.0.0"],
-                               check=True)
-            for manifest_name, init_format in (("pi-forge.rpi-imager-manifest", "cloudinit-rpi"),
-                                               ("pi-forge-nixos.rpi-imager-manifest", "cloudinit")):
-                manifest = json.loads((root / manifest_name).read_text())
-                for entry in manifest["os_list"]:
+            manifests = write_release(directory)
+        for manifest_name, init_format in (("pi-forge.rpi-imager-manifest", "cloudinit-rpi"),
+                                           ("pi-forge-nixos.rpi-imager-manifest", "cloudinit")):
+            for entry in manifests[manifest_name]["os_list"]:
+                with self.subTest(entry=entry["name"]):
                     self.assertEqual(entry["capabilities"], script.OS_CAPABILITIES[init_format])
+
+    def test_the_interfaces_are_offered_on_raspberry_pi_os_only_and_the_gadget_on_a_pi_4_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            manifests = write_release(directory)
+        rpi, nixos = manifests["pi-forge.rpi-imager-manifest"], manifests["pi-forge-nixos.rpi-imager-manifest"]
+        pi3, pi4 = rpi["imager"]["devices"]
+        offered = {
+            (family, device["name"]): {o.setting.name for o in imager_settings.offer_for_entry(entry, device).offered()}
+            for family, manifest in (("Raspberry Pi OS", rpi), ("NixOS", nixos))
+            for entry in manifest["os_list"] for device in (pi3, pi4) if device["tags"][0] in entry["devices"]
+        }
+        interfaces = {"i2c", "spi", "onewire", "serial"}
+        self.assertEqual(offered[("Raspberry Pi OS", "Raspberry Pi 4")] & (interfaces | {"usb_gadget"}),
+                         interfaces | {"usb_gadget"})
+        self.assertEqual(offered[("Raspberry Pi OS", "Raspberry Pi 3 Model B")] & (interfaces | {"usb_gadget"}),
+                         interfaces)
+        for board in ("Raspberry Pi 3 Model B", "Raspberry Pi 4"):
+            self.assertEqual(offered[("NixOS", board)] & (interfaces | {"usb_gadget"}), set())
+            for family in ("Raspberry Pi OS", "NixOS"):
+                self.assertLessEqual({"passwordless_sudo", "user_required"}, offered[(family, board)])
+        # No board gets Imager's "Console" serial mode.
+        entry = rpi["os_list"][0]
+        for device in (pi3, pi4):
+            serial = imager_settings.offer_for_entry(entry, device).setting("serial")
+            self.assertNotIn("console", [choice.value for choice in serial.choices])
+
+    def test_the_device_entries_are_the_same_in_both_manifests(self):
+        # site/build.py merges the devices of both manifests by equality: a
+        # board that differed would be listed twice.
+        with tempfile.TemporaryDirectory() as directory:
+            manifests = write_release(directory)
+        for manifest in manifests.values():
+            self.assertEqual(manifest["imager"]["devices"], DEVICES)
+            for device in manifest["imager"]["devices"]:
+                self.assertNotIn("serial_on_console_only", device["capabilities"])
+
+    def test_what_a_board_lacks_is_a_supported_device_capability_with_a_reason(self):
+        # A name the registry doesn't support would remove nothing.
+        script = load_script()
+        self.assertEqual(set(script.BOARD_LACKS), set(script.BOARDS))
+        for board, lacks in script.BOARD_LACKS.items():
+            for name, reason in lacks.items():
+                with self.subTest(board=board, capability=name):
+                    self.assertIn(name, imager_settings.supported_device_capabilities())
+                    self.assertTrue(reason.strip())
+        self.assertEqual(set(script.BOARD_LACKS["rpi3"]), {"usb_otg", "serial_on_console_only"})
+        self.assertEqual(set(script.BOARD_LACKS["rpi4"]), {"serial_on_console_only"})
 
     def test_nightly_manifests_download_from_the_nightly_release(self):
         # The rolling prerelease (pi-forge#41) has the tag nightly.

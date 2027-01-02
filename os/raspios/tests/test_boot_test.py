@@ -20,6 +20,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import unittest
 from unittest import mock
@@ -46,13 +47,26 @@ NotYet = boot_test.NotYet
 REVISION = boot_test.pins.load()["ao"]["revision"]
 HOST_KEY = ["ssh-ed25519", "AAAAC3NzaC1lZDI1NTE5AAAAIHostKeyOfTheFirstBoot"]
 CMDLINE = "console=serial0,115200 console=tty1 root=PARTUUID=2c066f07-02 rootfstype=ext4 fsck.repair=yes rootwait resize\n"
-CONFIG = "# For more options see http://rptl.io/configtxt\ndtparam=audio=on\nauto_initramfs=1\narm_64bit=1\n"
+# As the pinned pi-gen writes it, in part: the filters for other boards
+# included, such as the host mode of a Compute Module 5's USB.
+CONFIG = (
+    "# For more options see http://rptl.io/configtxt\n#dtparam=i2c_arm=on\n#dtparam=spi=on\ndtparam=audio=on\n"
+    "auto_initramfs=1\narm_64bit=1\n\n[cm4]\notg_mode=1\n\n[cm5]\ndtoverlay=dwc2,dr_mode=host\n\n[all]\n"
+)
+# The boot files after cc_raspberry_pi applied the rpi: section of the
+# interfaces case, and the first boot removed `resize`.
+RESTARTED_CMDLINE = "console=serial0,115200 console=tty1 root=PARTUUID=2c066f07-02 rootfstype=ext4 fsck.repair=yes rootwait\n"
+RESTARTED_CONFIG = (
+    CONFIG.replace("#dtparam=i2c_arm=on", "dtparam=i2c_arm=on").replace("#dtparam=spi=on", "dtparam=spi=on")
+    + "dtoverlay=w1-gpio\nenable_uart=1\ndtoverlay=dwc2,dr_mode=peripheral\n"
+)
+RESTART = {"config.txt": RESTARTED_CONFIG, "cmdline.txt": RESTARTED_CMDLINE}
 PIXY_CGROUP = "0::/user.slice/user-999.slice/user@999.service/app.slice/emeet-pixyd.service\n"
 
 # Limits that let a test of a time limit end in about a second.
 QUICK = boot_test.Limits(
     total=30, tool=10, decompress=10, boot=1, command=1, login=0.5, first_boot=1, service=0.5, agent=0.5,
-    poll=0.05, stop=1,
+    poll=0.05, stop=1, restart=0.3,
 )
 
 # What the agent of a healthy guest reports, and the guest's own files.
@@ -152,6 +166,17 @@ def healthy_guest(sudo):
         answer(f"^sudo -n stat -c '%n %U %a' {AGENT_STATE} {AGENT_STATE}/key\\.pem$",
                f"{AGENT_STATE} root 700\n{AGENT_STATE}/key.pem root 600\n"),
         answer(r"^systemctl show pi-forge-agent\.service -p ActiveState$", "ActiveState=active\n"),
+        # The rpi: section of the interfaces case, once applied.
+        answer(r"^sudo -n ls /var/lib/cloud/instance/sem$", "config_locale\nconfig_raspberry_pi\nconfig_timezone\n"),
+        answer(r"^sudo -n raspi-config nonint get_(i2c|spi|onewire|serial_cons|serial_hw)$", "0\n"),
+        answer(r"^cat /boot/firmware/config\.txt$", RESTARTED_CONFIG),
+        answer(r"^cat /boot/firmware/cmdline\.txt$", RESTARTED_CMDLINE),
+        answer(r"^sudo -n rpi-usb-gadget status$",
+               "\x1b[33mUSB Gadget mode is on\x1b[0m\n:: NetworkManager:\n  iface:        usb0\n"),
+        # rpi-usb-gadget 1.0.6, the trixie package: g_ether and the ICS watcher.
+        answer(r"^cat /etc/modules-load\.d/usb-gadget\.conf$", "g_ether\n"),
+        answer(r"^systemctl list-unit-files --no-legend --plain 'rpi-usb-gadget\*\.service'$",
+               "rpi-usb-gadget-ics.service enabled enabled\n"),
     ]
 
 
@@ -196,6 +221,50 @@ class PureFunctionsTest(unittest.TestCase):
         )
         self.assertIn("  sudo: null", without)
         self.assertNotIn("NOPASSWD", "\n".join(without))
+
+    def test_the_interfaces_case_adds_imagers_rpi_section(self):
+        plain = boot_test.seed("ssh-ed25519 AAAA test", True)["user-data"]
+        rpi = boot_test.seed("ssh-ed25519 AAAA test", True, interfaces=True)["user-data"]
+        section = textwrap.dedent("""\
+            rpi:
+              enable_usb_gadget: true
+              interfaces:
+                i2c: true
+                spi: true
+                onewire: true
+                serial:
+                  console: true
+                  hardware: true
+        """)
+        self.assertNotIn("rpi:", plain)
+        self.assertIn(section, rpi)
+        self.assertEqual(rpi.replace(section, "", 1), plain)
+
+    def test_the_settings_of_config_txt_and_those_of_the_rpi_section(self):
+        # Only what applies to every board: not the lines under [cm4] or [cm5].
+        self.assertEqual(boot_test.config_lines(RESTARTED_CONFIG), [
+            "dtparam=i2c_arm=on", "dtparam=spi=on", "dtparam=audio=on", "auto_initramfs=1", "arm_64bit=1",
+            "dtoverlay=w1-gpio", "enable_uart=1", "dtoverlay=dwc2,dr_mode=peripheral",
+        ])
+        self.assertEqual(boot_test.rpi_section_lines(CONFIG), [])
+        self.assertEqual(boot_test.rpi_section_lines(RESTARTED_CONFIG), [
+            "dtparam=i2c_arm=on", "dtparam=spi=on", "dtoverlay=w1-gpio", "enable_uart=1",
+            "dtoverlay=dwc2,dr_mode=peripheral",
+        ])
+        # Commented out, another overlay, or a line for another board is not
+        # the rpi: section's; any mode of the USB controller's overlay is.
+        self.assertEqual(
+            boot_test.rpi_section_lines("#enable_uart=1\ndtoverlay=dwc2x\n dtoverlay=dwc2 \n"
+                                        "[pi5]\nenable_uart=1\n[all]\ndtparam=spi=on\ndtoverlay=dwc2,dr_mode=host\n"),
+            ["dtoverlay=dwc2", "dtparam=spi=on", "dtoverlay=dwc2,dr_mode=host"],
+        )
+
+    def test_config_txt_is_read_for_the_emulated_board_as_its_firmware_reads_it(self):
+        # Before any filter, [all] and [pi3] apply to a Pi 3 Model B; [cm5],
+        # [pi4] and [pi5] do not. Filters are matched in any case.
+        config = ("enable_uart=1\n[cm5]\ndtoverlay=dwc2,dr_mode=host\n[pi4]\ndtparam=spi=on\n[PI3]\n"
+                  "dtoverlay=w1-gpio\n[pi5]\ndtparam=i2c_arm=on\n[all]\narm_64bit=1\n")
+        self.assertEqual(boot_test.config_lines(config), ["enable_uart=1", "dtoverlay=w1-gpio", "arm_64bit=1"])
 
     def test_no_credential_is_in_the_script(self):
         # The key pair is made for each boot (AGENTS.md).
@@ -395,10 +464,11 @@ class FakeMachineCase(unittest.TestCase):
 class BootTest(FakeMachineCase):
     """The whole test: every check and every time limit."""
 
-    def boot(self, variant="ao", sudo=True, guest=(), limits=QUICK):
+    def boot(self, variant="ao", sudo=True, guest=(), limits=QUICK, interfaces=False):
         """Run the test; return what it printed."""
         self.write_scenario(guest, sudo)
-        options = boot_test.Options(image=self.image, variant=variant, passwordless_sudo=sudo, ao_revision=REVISION)
+        options = boot_test.Options(image=self.image, variant=variant, passwordless_sudo=sudo, ao_revision=REVISION,
+                                    interfaces=interfaces)
         output = io.StringIO()
         try:
             with contextlib.redirect_stdout(output):
@@ -499,6 +569,194 @@ class BootTest(FakeMachineCase):
                 # ssh says why it gave up.
                 self.assertNotIn("LogLevel", " ".join(call))
         self.assertEqual((self.work / "known_hosts").read_text(), f"[127.0.0.1]:2222 {' '.join(HOST_KEY)}\n")
+
+    # ------------------------------------------- Imager's rpi: section
+
+    def boot_interfaces(self, **arguments):
+        """The interfaces case, in a guest that restarts after its first boot."""
+        self.scenario["qemu"] = {"exit": None, "restart": RESTART}
+        return self.boot(interfaces=True, **arguments)
+
+    def qemu_calls(self):
+        return [json.loads(line) for line in (self.state / "qemu-calls").read_text().splitlines()]
+
+    def test_every_interface_and_the_usb_gadget_pass(self):
+        output = self.boot_interfaces(variant="emeet")
+        for line in (
+            "ok: the image's config.txt has, for the board, none of dtparam=i2c_arm=on, dtparam=spi=on, "
+            "dtoverlay=w1-gpio, enable_uart=1 and no dtoverlay=dwc2 overlay",
+            "ok: wrote user-data and network-config as Raspberry Pi Imager does: user imager-test, hostname "
+            "imager-firstboot, passwordless sudo on, every interface, serial Console & Hardware and the USB gadget",
+            "ok: the first boot restarted the guest ('reboot: Restarting system', QEMU ended with exit code 0)",
+            "ok: cloud-init ran cc_raspberry_pi, and raspi-config says I2C, SPI, 1-Wire, the serial console and the "
+            "UART are on",
+            "ok: config.txt has dtparam=i2c_arm=on, dtparam=spi=on, dtoverlay=w1-gpio, enable_uart=1, and "
+            "cmdline.txt the serial console console=serial0,115200",
+            "ok: the USB gadget is on: `rpi-usb-gadget status` says so, config.txt has "
+            "dtoverlay=dwc2,dr_mode=peripheral, /etc/modules-load.d/usb-gadget.conf loads g_ether, and "
+            "rpi-usb-gadget-ics.service enabled",
+            # The other checks run after the restart as in any boot.
+            "ok: passwordless sudo is on, and `sudo -n` runs as root",
+            "ok: one emeet-pixyd runs, as pixy",
+            "ok: pi-forge-agent.service runs",
+        ):
+            self.assertIn(line, output)
+        self.assertEqual(output.count("Starting QEMU: "), 2)
+        self.assertLess(output.index("ok: the first boot restarted the guest"), output.index("ok: sshd answers"))
+        # The first boot with the image's cmdline.txt, the second with the one
+        # the first boot left, each with its own console.
+        first, second = self.qemu_calls()
+
+        def option(call, name):
+            return call[call.index(name) + 1]
+
+        self.assertEqual(option(first, "-append"), boot_test.kernel_command_line(CMDLINE))
+        self.assertEqual(option(second, "-append"), boot_test.kernel_command_line(RESTARTED_CMDLINE))
+        self.assertEqual([arg for arg in first if arg.startswith("file:")], [f"file:{self.work / 'console.log'}"])
+        self.assertEqual([arg for arg in second if arg.startswith("file:")],
+                         [f"file:{self.work / 'console-restarted.log'}"])
+        self.assertEqual(first[:first.index("-append")], second[:second.index("-append")])
+        self.assertIn("rpi:\n  enable_usb_gadget: true\n", (self.state / "written-user-data").read_text())
+        self.assertIn("reboot: Restarting system", (self.work / "console.log").read_text())
+
+    def test_the_interfaces_case_reports_the_restart_as_a_phase(self):
+        self.scenario["qemu"] = {"exit": None, "restart": RESTART}
+        self.write_scenario((), True)
+        options = boot_test.Options(image=self.image, variant="ao", passwordless_sudo=True, ao_revision=REVISION,
+                                    interfaces=True)
+        with contextlib.redirect_stdout(io.StringIO()):
+            times = boot_test.boot_test(options, QUICK, self.work)
+        self.assert_qemu_stopped()
+        self.assertEqual(list(times), ["prepare", "boot until the restart", "boot", "checks"])
+
+    def test_the_usb_gadget_of_rpi_usb_gadget_1_1(self):
+        # A configfs gadget (libcomposite) and a unit of its own.
+        output = self.boot_interfaces(guest=[
+            answer(r"^cat /etc/modules-load\.d/usb-gadget\.conf$", "libcomposite\n"),
+            answer(r"^systemctl list-unit-files ", "rpi-usb-gadget-ics.service enabled enabled\n"
+                                                   "rpi-usb-gadget.service enabled enabled\n"),
+        ])
+        self.assertIn("/etc/modules-load.d/usb-gadget.conf loads libcomposite, and rpi-usb-gadget-ics.service, "
+                      "rpi-usb-gadget.service enabled", output)
+
+    def test_a_host_mode_of_the_usb_controller_for_another_board_is_no_gadget(self):
+        # The image's config.txt (CONFIG) has dtoverlay=dwc2,dr_mode=host
+        # under [cm5]: it doesn't apply to the board, so the test boots.
+        self.assertIn("[cm5]\ndtoverlay=dwc2,dr_mode=host\n", CONFIG)
+        self.assertIn("ok: the first boot restarted the guest", self.boot_interfaces())
+
+    def test_a_host_mode_of_the_usb_controller_for_every_board_fails_before_it_boots(self):
+        self.scenario["boot_files"]["config.txt"] = CONFIG + "dtoverlay=dwc2,dr_mode=host\n"  # under [all]
+        self.scenario["qemu"] = {"exit": None, "restart": RESTART}
+        with self.assertRaises(Failure) as raised:
+            self.boot(interfaces=True)
+        self.assertEqual(str(raised.exception), "the image's config.txt already has dtoverlay=dwc2,dr_mode=host")
+        self.assertFalse((self.state / "qemu-arguments").exists())
+
+    def test_an_image_whose_config_txt_has_the_rpi_section_already_fails_before_it_boots(self):
+        for line in ("enable_uart=1", "dtoverlay=dwc2"):
+            with self.subTest(line=line):
+                self.scenario["boot_files"]["config.txt"] = CONFIG + f"{line}\n"  # under [all]
+                self.scenario["qemu"] = {"exit": None, "restart": RESTART}
+                with self.assertRaises(Failure) as raised:
+                    self.boot(interfaces=True)
+                self.assertEqual(str(raised.exception), f"the image's config.txt already has {line}")
+                self.assertFalse((self.state / "qemu-arguments").exists())
+
+    def test_a_guest_that_never_restarts_fails_within_the_limit(self):
+        started = time.monotonic()
+        with self.assertRaises(Failure) as raised:
+            self.boot(interfaces=True)
+        self.assertIn("the guest did not restart (cc_raspberry_pi restarts it once it has applied the rpi: section) "
+                      "within 2 s: the guest is still running, cloud-init is not reachable", str(raised.exception))
+        self.assertLess(time.monotonic() - started, 10)
+
+    def test_a_cloud_init_that_finishes_without_the_restart_fails_with_what_it_logged(self):
+        # cc_raspberry_pi failed: cloud-init says so, and the test shows why.
+        log = ("2027-01-02 05:40:01,123 - cc_raspberry_pi.py[DEBUG]: Enable rpi-usb-gadget mode: True\n"
+               "2027-01-02 05:40:16,456 - util.py[WARNING]: Running module raspberry_pi failed\n"
+               "Traceback (most recent call last):\n"
+               "subprocess.TimeoutExpired: Command '['/usr/bin/rpi-usb-gadget', 'on', '-f']' timed out after 15 seconds\n")
+        guest = [
+            answer(r"^cloud-init status$", "status: error\n", code=1),
+            answer(r"^cloud-init status --long$", "status: error\nerrors:\n\t- Running module raspberry_pi failed\n",
+                   code=1),
+            answer(r"^sudo -n grep -E 'raspberry_pi\|.*' /var/log/cloud-init\.log$", log),
+        ]
+        started = time.monotonic()
+        with self.assertRaises(Failure) as raised:
+            self.boot(interfaces=True, guest=guest)
+        message = str(raised.exception)
+        self.assertTrue(message.startswith("cloud-init finished (error) and the guest did not restart within 0.3 s:\n"
+                                           "status: error\nerrors:\n\t- Running module raspberry_pi failed\n"
+                                           "cloud-init.log:\n"), message)
+        self.assertIn("timed out after 15 seconds", message)
+        self.assertLess(time.monotonic() - started, 10)
+        # sudo for the log, which only root may read; the login key and the host key checked.
+        grep = [call for call in self.ssh_calls() if call[-1].startswith("sudo -n grep")]
+        self.assertEqual(len(grep), 1)
+        self.assertIn("StrictHostKeyChecking=yes", grep[0])
+
+    def test_the_restart_is_awaited_while_cloud_init_runs(self):
+        with self.assertRaises(Failure) as raised:
+            self.boot(interfaces=True, guest=[answer(r"^cloud-init status$", "status: running\n")])
+        self.assertIn("within 2 s: the guest is still running, cloud-init is running", str(raised.exception))
+
+    def test_a_guest_that_stops_without_restarting_fails(self):
+        self.scenario["qemu"] = {"exit": None, "restart": RESTART, "restart_line": False}
+        with self.assertRaises(Failure) as raised:
+            self.boot(interfaces=True)
+        self.assertEqual(str(raised.exception), "QEMU ended with exit code 0 before the guest restarted: (no output)")
+        self.assertEqual(len(self.qemu_calls()), 1)
+
+    def test_what_cc_raspberry_pi_did_not_set_fails(self):
+        for guest, message in (
+            ([answer(r"^sudo -n ls /var/lib/cloud/instance/sem$", "config_locale\n")],
+             "cloud-init has not run cc_raspberry_pi: no semaphore of it among ['config_locale']"),
+            ([answer(r"^sudo -n raspi-config nonint get_spi$", "1\n"),
+              answer(r"^sudo -n raspi-config nonint get_serial_hw$", "1\n")],
+             "raspi-config says these are off: SPI (get_spi says '1'), the UART (get_serial_hw says '1')"),
+            ([answer(r"^cat /boot/firmware/config\.txt$", CONFIG + "#dtoverlay=w1-gpio\ndtparam=i2c_arm=on\n")],
+             "config.txt lacks dtparam=spi=on, dtoverlay=w1-gpio, enable_uart=1"),
+            # The lines, but for another board only.
+            ([answer(r"^cat /boot/firmware/config\.txt$", RESTARTED_CONFIG.replace("dtoverlay=w1-gpio", "[pi5]\ndtoverlay=w1-gpio"))],
+             "config.txt lacks dtoverlay=w1-gpio, enable_uart=1"),
+            ([answer(r"^cat /boot/firmware/cmdline\.txt$", "console=tty1 root=PARTUUID=2c066f07-02 rootwait\n")],
+             "cmdline.txt has no serial console console=serial0,115200: console=tty1 root=PARTUUID=2c066f07-02 "
+             "rootwait"),
+            ([answer(r"^cat /boot/firmware/config\.txt$", CONFIG + "\n".join(boot_test.INTERFACE_LINES))],
+             "config.txt has no dtoverlay=dwc2,dr_mode=peripheral for the board, for the USB gadget: no overlay"),
+            # Only the Compute Module 5's host mode, which is not for the board.
+            ([answer(r"^cat /boot/firmware/config\.txt$", RESTARTED_CONFIG.replace(
+                "dtoverlay=dwc2,dr_mode=peripheral\n", "[cm5]\ndtoverlay=dwc2,dr_mode=peripheral\n"))],
+             "config.txt has no dtoverlay=dwc2,dr_mode=peripheral for the board, for the USB gadget: no overlay"),
+            ([answer(r"^sudo -n rpi-usb-gadget status$", "USB Gadget mode is off\n")],
+             "`rpi-usb-gadget status` does not say it is on: USB Gadget mode is off"),
+            ([answer(r"^cat /etc/modules-load\.d/usb-gadget\.conf$", code=1, stderr="No such file or directory\n")],
+             "`cat /etc/modules-load.d/usb-gadget.conf` failed in the guest with exit code 1"),
+            ([answer(r"^cat /etc/modules-load\.d/usb-gadget\.conf$", "i2c-dev\n")],
+             "/etc/modules-load.d/usb-gadget.conf loads no gadget module (g_ether or libcomposite)"),
+            ([answer(r"^systemctl list-unit-files ", "rpi-usb-gadget-ics.service disabled enabled\n"
+                                                     "rpi-usb-gadget.service enabled enabled\n")],
+             "the USB gadget's units are not all enabled: {'rpi-usb-gadget-ics.service': 'disabled'}"),
+            ([answer(r"^systemctl list-unit-files ", "")], "the image has no rpi-usb-gadget-ics.service: {}"),
+        ):
+            with self.subTest(message=message):
+                with self.assertRaises(Failure) as raised:
+                    self.boot_interfaces(guest=guest)
+                self.assertIn(message, str(raised.exception))
+                self.assert_qemu_stopped()
+
+    def test_a_discarded_boot_of_the_interfaces_case_keeps_both_consoles_and_starts_from_a_new_card(self):
+        self.scenario["guest_once"] = [NO_LOGIND]
+        output = self.boot_interfaces()
+        self.assertIn("Discarding this boot and booting the image once more.", output)
+        self.assertEqual(output.count("ok: the first boot restarted the guest"), 2)
+        self.assertEqual(output.count("Starting QEMU: "), 4)
+        self.assertLessEqual(
+            {"console-discarded.log", "console-restarted-discarded.log", "console.log", "console-restarted.log"},
+            {path.name for path in self.work.iterdir()},
+        )
 
     # --------------------------------------------------------- the boot
 
@@ -1021,6 +1279,12 @@ class CommandLineTest(FakeMachineCase):
             with self.subTest(arguments=arguments):
                 self.assertEqual(self.run_script(*arguments).returncode, 2)
 
+    def test_the_interfaces_need_passwordless_sudo(self):
+        result = self.run_script("ao", "--interfaces", sudo="off")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--interfaces needs --passwordless-sudo on: raspi-config runs as root", result.stderr)
+        self.assertFalse((self.state / "qemu-arguments").exists())
+
     def test_a_missing_image_fails(self):
         self.image.unlink()
         result = self.run_script("emeet")
@@ -1035,7 +1299,7 @@ class VerifyActionTest(unittest.TestCase):
     def setUpClass(cls):
         cls.steps = steps(action("raspios", "verify"))
 
-    def test_the_image_boots_once_for_each_sudo_choice_after_its_contents_are_checked(self):
+    def test_the_image_boots_for_each_sudo_choice_and_with_every_interface_after_its_contents_are_checked(self):
         self.assertEqual(
             [step.name for step in self.steps],
             [
@@ -1043,11 +1307,12 @@ class VerifyActionTest(unittest.TestCase):
                 "Install QEMU and mtools",
                 "Boot the image with passwordless sudo",
                 "Boot the image without passwordless sudo",
+                "Boot the image with every interface and the USB gadget",
             ],
         )
-        for step, choice in zip(self.steps[2:], ("on", "off")):
+        for step, options in zip(self.steps[2:], ("on", "off", "on --interfaces")):
             self.assertEqual(
-                step.script, f'python3 os/raspios/boot-test.py "$IMAGE" "$VARIANT" --passwordless-sudo {choice}\n'
+                step.script, f'python3 os/raspios/boot-test.py "$IMAGE" "$VARIANT" --passwordless-sudo {options}\n'
             )
 
     def test_the_boots_need_no_root(self):
@@ -1059,14 +1324,18 @@ class VerifyActionTest(unittest.TestCase):
         for step in self.steps[2:]:
             self.assertNotIn("sudo ", step.script.replace("--passwordless-sudo", ""))
 
-    def test_both_boots_fit_the_time_limit_of_the_job(self):
-        # Each boot ends within its own limit, so the job's is never what ends it.
+    def test_every_boot_test_fits_the_time_limit_of_the_job(self):
+        # Each boot test ends within its own limit, so the job's is never what ends it.
         (minutes,) = re.findall(r"timeout-minutes: (\d+)", job_block(BUILD_OS, "verify"))
-        self.assertLess(2 * boot_test.Limits.total / 60 + 5, int(minutes))
+        totals = [boot_test.INTERFACES_TOTAL if "--interfaces" in step.script else boot_test.Limits.total
+                  for step in self.steps[2:]]
+        self.assertLess(sum(totals) / 60 + 5, int(minutes))
 
     def test_a_discarded_boot_and_the_one_after_it_fit_the_whole_test(self):
         limits = boot_test.Limits()
         self.assertLess(2 * limits.boot, limits.total)
+        # The interfaces case boots twice in each try.
+        self.assertLess(3 * limits.boot, boot_test.INTERFACES_TOTAL)
 
     def test_no_step_may_take_longer_than_the_whole_test(self):
         limits = boot_test.Limits()

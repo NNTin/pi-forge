@@ -293,8 +293,9 @@ quoted ([#54](https://github.com/NNTin/pi-forge/issues/54)). A device's own valu
 where they allow it. `check` and `apply` take the capabilities that `shared/create-imager-manifest.py` declares for
 each family (`OS_CAPABILITIES`) and for the Raspberry Pi 4 (`DEVICE_CAPABILITIES`): a family that declares
 `user_required` needs `user.password_hash` for each of its devices, and the error says to add one, such as
-`mkpasswd -m yescrypt` prints. No family declares it yet; [#114](https://github.com/NNTin/pi-forge/issues/114) does. The
-server checks the same against the release it installs ([#116](https://github.com/NNTin/pi-forge/issues/116)).
+`mkpasswd -m yescrypt` prints. Both families declare it since [#114](https://github.com/NNTin/pi-forge/issues/114), as
+Imager does for images without a default login, so every device needs one. The server checks the same against the
+release it installs ([#116](https://github.com/NNTin/pi-forge/issues/116)).
 
 | Field | Value |
 | --- | --- |

@@ -238,7 +238,7 @@ class StagesTest(unittest.TestCase):
                 # identity, as build-os.yml wrote it, and the agent with its units.
                 common = stage / "01-pi-forge"
                 self.assertEqual(sorted(p.name for p in stage.iterdir() if p.is_dir()), [f"00-{variant}", "01-pi-forge"])
-                self.assertEqual(sorted(p.name for p in common.iterdir()), ["01-run.sh", "02-run-chroot.sh", "files"])
+                self.assertEqual(sorted(p.name for p in common.iterdir()), ["00-packages-nr", "00-patches", "01-run.sh", "02-run-chroot.sh", "files"])
                 self.assertEqual(
                     sorted(p.name for p in (common / "files").iterdir()),
                     ["image.json", "pi-forge-agent", "pi-forge-agent.path", "pi-forge-agent.service"],
@@ -252,6 +252,30 @@ class StagesTest(unittest.TestCase):
                         (stage / "00-emeet/files/70-emeet-pixy.rules").read_bytes(),
                         (RASPIOS / "70-emeet-pixy.rules").read_bytes(),
                     )
+
+    def test_the_common_stage_names_what_the_rpi_section_needs(self):
+        # pi-forge#114: cc_raspberry_pi runs raspi-config and rpi-usb-gadget.
+        # pi-gen drops the comments of a package list.
+        text = (RASPIOS / "stage-common/00-packages-nr").read_text()
+        packages = " ".join(line.split("#", 1)[0] for line in text.splitlines()).split()
+        self.assertEqual(packages, ["cloud-init", "raspi-config", "rpi-usb-gadget"])
+
+    def test_the_common_stage_raises_the_usb_gadget_timeout_of_cc_raspberry_pi(self):
+        # pi-forge#114: beyond cloud-init#6823's 30 s, for the archive's
+        # 25.2-1~bpo13+1+rpt20.
+        # pi-gen applies the series with quilt, which strips one directory.
+        patches = RASPIOS / "stage-common/00-patches"
+        self.assertEqual((patches / "series").read_text(), "01-rpi-usb-gadget-timeout.diff\n")
+        diff = (patches / "01-rpi-usb-gadget-timeout.diff").read_text()
+        header, hunks = diff.split("\n--- ", 1)
+        self.assertIn("canonical/cloud-init 1d48a14460", header)
+        self.assertIn("cloud-init 25.2-1~bpo13+1+rpt20", header)
+        module = "rootfs/usr/lib/python3/dist-packages/cloudinit/config/cc_raspberry_pi.py"
+        lines = ("--- " + hunks).splitlines()
+        self.assertEqual(lines[:2], [f"--- a/{module}", f"+++ b/{module}"])
+        changed = [line for line in lines[2:] if line[:1] in "-+"]
+        self.assertEqual(changed, ["-            timeout=15,", "+            timeout=120,"])
+        self.assertEqual(sum(line.startswith("@@ ") for line in lines), 1)
 
     def test_the_common_stage_installs_the_agent_and_enables_only_its_path_unit(self):
         run = (RASPIOS / "stage-common/01-run.sh").read_text()

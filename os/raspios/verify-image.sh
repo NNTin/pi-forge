@@ -118,10 +118,8 @@ check_emeet() {
 		fail "the web page does not listen on 127.0.0.1:8090 only"
 	echo "ok: unit enabled, ConditionUser=pixy, web page on 127.0.0.1:8090 only"
 
-	# The last checks run programs from the image; the runner is ARM64 too.
-	mount_runtime "$root"
+	# The last checks run programs from the image.
 	mkdir -m 700 "$root/tmp/runtime"
-	in_image() { chroot "$root" env -i PATH=/usr/bin:/bin HOME=/tmp XDG_RUNTIME_DIR=/tmp/runtime "$@"; }
 
 	# Without --recursive-errors, systemd-analyze exits 0 despite warnings.
 	in_image systemd-analyze verify --user --man=no --recursive-errors=no "$unit" ||
@@ -132,5 +130,23 @@ check_emeet() {
 	check_emeet_pixyd_version "$reported"
 }
 
+# check_rpi_section: the image applies Imager's rpi: section, the interfaces
+# and the USB gadget (pi-forge#114): cloud-init runs cc_raspberry_pi, which
+# sets them with raspi-config and rpi-usb-gadget.
+check_rpi_section() {
+	local program
+	for program in /usr/bin/raspi-config /usr/bin/rpi-usb-gadget; do
+		[[ -f "$root$program" && -x "$root$program" ]] || fail "$program is missing"
+	done
+	echo "ok: raspi-config and rpi-usb-gadget are in /usr/bin"
+	install -m 644 "$script_dir/cloud-init-check.py" "$root/tmp/cloud-init-check.py"
+	in_image python3 /tmp/cloud-init-check.py || fail "the image's cloud-init does not apply the rpi: section"
+}
+
+# Some checks run programs from the image; the runner is ARM64 too.
+mount_runtime "$root"
+in_image() { chroot "$root" env -i PATH=/usr/bin:/bin HOME=/tmp XDG_RUNTIME_DIR=/tmp/runtime "$@"; }
+
 check_components "$variant"
+check_rpi_section
 echo "$variant image contents verified"

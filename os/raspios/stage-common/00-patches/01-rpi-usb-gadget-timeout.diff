@@ -1,0 +1,29 @@
+cc_raspberry_pi: wait 120 s, not 15 s, for rpi-usb-gadget (pi-forge#114)
+
+cloud-init 25.2-1~bpo13+1+rpt20, which Raspberry Pi's archive ships,
+allows `rpi-usb-gadget on -f` 15 s. It can take longer at first boot
+(raspberrypi/rpi-imager#1403): cloud-init then raises TimeoutExpired,
+which cc_raspberry_pi does not catch, so the module fails before it sets
+the interfaces, and the device does not restart to apply the rpi: section.
+
+Upstream raised the limit to 30 s (canonical/cloud-init 1d48a14460,
+cloud-init#6823). The pi-forge images allow 120 s: rpi-usb-gadget 1.0.6
+alone may wait 15 s on nmcli (NM_WAIT_DOWN 5, NM_WAIT_UP 10) besides its
+other nmcli and systemctl calls, and 30 s was too short for the AO image's
+first boot in the emulated Pi 3 Model B of the boot test. The limit still
+bounds a hung command.
+
+pi-gen applies this with quilt and the build fails if it does not apply:
+revisit it when the archive's cloud-init changes that line.
+
+--- a/rootfs/usr/lib/python3/dist-packages/cloudinit/config/cc_raspberry_pi.py
++++ b/rootfs/usr/lib/python3/dist-packages/cloudinit/config/cc_raspberry_pi.py
+@@ -57,7 +57,7 @@
+                 "-f",
+             ],
+             capture=False,
+-            timeout=15,
++            timeout=120,
+         )
+ 
+         return True

@@ -5,18 +5,27 @@ import hashlib
 import json
 import lzma
 import re
+import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import imager_settings  # noqa: E402
+
 # The OS capabilities of each family's entries, by init_format: Raspberry Pi
-# OS (cloudinit-rpi) and NixOS (cloudinit). Imager 2.0.11 and later write
-# `sudo: null` for the login user, which removes the default user's NOPASSWD
-# rule, unless "Enable passwordless sudo" is ticked. Imager offers that
-# checkbox only for entries with passwordless_sudo. netinstall_devices.py's
-# check reads these too: a setting a family's capabilities gate, such as
-# user_required, applies to the devices of that family's images.
+# OS (cloudinit-rpi) and NixOS (cloudinit). They come from the registry
+# (shared/imager_settings.py): every capability that gates a setting pi-forge
+# supports on that family. So both declare passwordless_sudo (Imager 2.0.11
+# and later remove the default user's NOPASSWD rule unless "Enable
+# passwordless sudo" is ticked, and offer it only with this capability) and
+# user_required (Imager then writes no image without a user and a password);
+# only Raspberry Pi OS declares the interfaces and the USB gadget, since only
+# its cloud-init has cc_raspberry_pi for Imager's rpi: section.
+# netinstall_devices.py's check reads these too: a setting a family's
+# capabilities gate, such as user_required, applies to the devices of that
+# family's images.
 OS_CAPABILITIES = {
-    "cloudinit-rpi": ["passwordless_sudo"],
-    "cloudinit": ["passwordless_sudo"],
+    init_format: list(imager_settings.family_capabilities(init_format))
+    for init_format in imager_settings.PI_FORGE_FORMATS
 }
 
 # The boards, by the suffix of the NixOS image names: (name, description,
@@ -25,11 +34,26 @@ BOARDS = {
     "rpi3": ("Raspberry Pi 3 Model B", "Model B v1.2", "pi3-64bit"),
     "rpi4": ("Raspberry Pi 4", "Model B", "pi4-64bit"),
 }
+# What each board lacks of the device capabilities pi-forge supports, and why.
+_NO_CONSOLE_ONLY = (
+    "only a Pi 5 has a UART of its own for the console: on any other board cc_raspberry_pi turns the UART on "
+    "together with the console, so Imager's \"Console\" mode doesn't exist there"
+)
+BOARD_LACKS = {
+    "rpi3": {
+        "usb_otg": "its USB ports sit behind the USB hub and Ethernet chip, which is a host only: it has no "
+                   "USB OTG port to be a USB gadget on",
+        "serial_on_console_only": _NO_CONSOLE_ONLY,
+    },
+    "rpi4": {
+        "serial_on_console_only": _NO_CONSOLE_ONLY,
+    },
+}
 # The device capabilities of each board's imager.devices entry, the same in
-# both manifests; an entry without any has no capabilities key.
+# both manifests: site/build.py merges the devices of both by equality.
 DEVICE_CAPABILITIES = {
-    "rpi3": [],
-    "rpi4": [],
+    board: [name for name in imager_settings.supported_device_capabilities() if name not in BOARD_LACKS[board]]
+    for board in BOARDS
 }
 
 
@@ -76,8 +100,7 @@ def main():
 
     boards = BOARDS
     devices = [
-        {"name": name, "description": description, "tags": [tag],
-         **({"capabilities": list(DEVICE_CAPABILITIES[board])} if DEVICE_CAPABILITIES[board] else {})}
+        {"name": name, "description": description, "tags": [tag], "capabilities": list(DEVICE_CAPABILITIES[board])}
         for board, (name, description, tag) in boards.items()
     ]
     all_tags = [tag for _, _, tag in boards.values()]

@@ -464,9 +464,21 @@ def build_site(
                     "devices", []
                 )
 
+                # Both manifests describe each board alike (its
+                # capabilities included), so a board is listed once. One
+                # that differs would be listed twice, with either's
+                # capabilities: refuse it.
                 for device in value:
-                    if device not in existing:
-                        existing.append(device)
+                    if device in existing:
+                        continue
+                    for other in existing:
+                        shared = set(device.get("tags", [])) & set(other.get("tags", []))
+                        if shared:
+                            raise ValueError(
+                                "Conflicting Imager devices for "
+                                f"{', '.join(sorted(shared))}: {name}"
+                            )
+                    existing.append(device)
             else:
                 if (
                     key in combined_manifest["imager"]
