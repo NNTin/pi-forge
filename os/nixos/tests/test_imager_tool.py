@@ -213,6 +213,31 @@ class MainTest(unittest.TestCase):
         self.assertEqual((self.directory / "run" / imager.DROP_IN).read_text(), "PasswordAuthentication no\n")
         self.assertFalse((self.directory / "state").exists())
 
+    def test_an_unreadable_cloud_config_turns_ssh_off_without_a_traceback(self):
+        run = self.directory / "run"
+        for name, data, reason in (
+            ("not UTF-8", b"#cloud-config\ntimezone: Europe/Berlin\nuser: {name: \"\xff\xfe\"}\n", "is not UTF-8"),
+            ("not YAML", b"#cloud-config\nruncmd: [systemctl enable --now ssh\n", "is not valid YAML"),
+        ):
+            with self.subTest(name):
+                # A flag left from an earlier boot with SSH on.
+                (run / imager.FLAG).parent.mkdir(parents=True, exist_ok=True)
+                (run / imager.FLAG).write_text("")
+                (self.directory / "cloud-config.txt").write_bytes(data)
+                result = self.run_tool(None)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertIn(f"cloud-init's cloud-config {reason} and could not be read; SSH stays off",
+                              result.stderr)
+                self.assertIn("SSH off", result.stdout)
+                self.assertFalse((run / imager.FLAG).exists())
+                self.assertEqual((run / imager.DROP_IN).read_text(), "PasswordAuthentication no\n")
+                # No value of the file is logged, and nothing else is applied.
+                self.assertNotIn("Europe/Berlin", result.stdout + result.stderr)
+                self.assertNotIn("0xff", result.stdout + result.stderr)
+                self.assertEqual(self.commands(), [])
+                self.assertFalse((self.directory / "state").exists())
+
     def test_a_failing_step_is_reported_and_the_other_still_applied(self):
         (self.directory / "timedatectl").write_text("#!/bin/sh\nexit 1\n")
         result = self.run_tool(OFF)

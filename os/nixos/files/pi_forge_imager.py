@@ -50,11 +50,13 @@ DROP_IN = "sshd_config.d/pi-forge-imager.conf"
 
 
 def load_cloud_config(path):
-    """The instance's cloud-config as a dict: empty without one."""
+    """The instance's cloud-config as a dict: empty without one. Raises
+    UnicodeDecodeError for a file that is not UTF-8, which cloud-init writes,
+    and yaml.YAMLError for one that is not YAML."""
     path = Path(path)
     if not path.is_file():
         return {}
-    config = yaml.safe_load(path.read_text())
+    config = yaml.safe_load(path.read_text(encoding="utf-8"))
     return config if isinstance(config, dict) else {}
 
 
@@ -256,8 +258,10 @@ def main():
 
     try:
         config = load_cloud_config(args.cloud_config)
-    except yaml.YAMLError:
-        print("cloud-init's cloud-config could not be read; SSH stays off", file=sys.stderr)
+    except (UnicodeDecodeError, yaml.YAMLError) as error:
+        # The error's text could quote the file: name only what went wrong.
+        reason = "is not UTF-8" if isinstance(error, UnicodeDecodeError) else "is not valid YAML"
+        print(f"cloud-init's cloud-config {reason} and could not be read; SSH stays off", file=sys.stderr)
         config = {}
     on, password = apply_ssh(config, args.runtime)
     if on:
