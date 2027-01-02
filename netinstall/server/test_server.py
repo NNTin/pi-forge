@@ -22,7 +22,9 @@ from image_cache import ImageCache  # noqa: E402
 from install_state import InstallRecord, Installs  # noqa: E402
 from kube_api import Conflict, Kubernetes, KubernetesError  # noqa: E402
 import pi_forge_netinstall as server  # noqa: E402
+from releases import GitHub, Releases  # noqa: E402
 from rollouts import RolloutsSecret  # noqa: E402
+from test_install_state import with_password  # noqa: E402
 
 NETWORK = ipaddress.IPv4Interface("192.168.1.23/24")
 EXAMPLE = (ROOT / "netinstall" / "devices.example.yaml").read_text(encoding="utf-8")
@@ -265,7 +267,8 @@ class WatchTest(unittest.TestCase):
         hosts = dnsmasq_config.Hosts(directory / "install-hosts", server.log)
         # As serve() starts: nobody, until the record is read.
         hosts.set(())
-        installs = Installs(InstallRecord(kube, "netinstall-installed", server.log), hosts, server.log)
+        installs = Installs(InstallRecord(kube, "netinstall-installed", server.log), hosts, server.log,
+                            Releases(GitHub(fakes.base_url, "NNTin/pi-forge")))
         cache = ImageCache(directory / "images", 1 << 20, None, server.log)
         cache.wipe()
         stopping = threading.Event()
@@ -315,7 +318,8 @@ class WatchRecordTest(unittest.TestCase):
         kube = Kubernetes(self.fakes.base_url, directory / "token", None, fake_services.NAMESPACE)
         self.hosts = dnsmasq_config.Hosts(directory / "install-hosts", server.log)
         self.hosts.set(())
-        self.installs = Installs(InstallRecord(kube, "netinstall-installed", server.log), self.hosts, server.log)
+        self.installs = Installs(InstallRecord(kube, "netinstall-installed", server.log), self.hosts, server.log,
+                                 Releases(GitHub(self.fakes.base_url, "NNTin/pi-forge")))
         self.cache = ImageCache(directory / "images", 1 << 20, None, server.log)
         self.cache.wipe()
         self.fakes.add_configmap(VIEW)
@@ -369,6 +373,9 @@ class WatchRecordTest(unittest.TestCase):
             "dc-a6-32-00-00-01": json.dumps({"token_sha256": digest, "attempts": 1, "done": True})}
         rollout = json.dumps({"image": "pi-forge-emeet", "channel": "nightly",
                               "install_token": "rollout-token-SECRET-0000001"}).encode()
+        # The release the rollout installs, which requires a login password.
+        self.fakes.releases = [fake_services.pi_forge_release("nightly", {"pi-forge-emeet.img.xz": b"emeet"})]
+        (self.directory / "devices.yaml").write_text(with_password(EXAMPLE), encoding="utf-8")
         answered = []
 
         def between(round):

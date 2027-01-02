@@ -17,9 +17,23 @@ from install_state import (  # noqa: E402
 )
 from kube_api import Conflict, KubernetesError  # noqa: E402
 import netinstall_devices  # noqa: E402
-from releases import ReleaseImage  # noqa: E402
+from releases import ReleaseError, ReleaseImage  # noqa: E402
 
-EXAMPLE = (ROOT / "netinstall" / "devices.example.yaml").read_text(encoding="utf-8")
+# The example's devices with a login password, which the images require
+# (user_required): the example itself has none.
+PASSWORD_HASH = "$y$j9T$testtesttesttesttestt.$0000000000000000000000000000000000000000000"
+
+
+def with_password(text):
+    """Device settings text with PASSWORD_HASH as every device's login password."""
+    replaced = text.replace("  user:\n    name: pi-forge\n", f"  user:\n    name: pi-forge\n    password_hash: \"{PASSWORD_HASH}\"\n")
+    assert replaced != text
+    return replaced
+
+
+EXAMPLE = with_password((ROOT / "netinstall" / "devices.example.yaml").read_text(encoding="utf-8"))
+# The capabilities the manifests declare (shared/create-imager-manifest.py).
+DECLARED = netinstall_devices.declared_capabilities()
 ONE, TWO = "dc:a6:32:00:00:01", "dc:a6:32:00:00:02"
 TOKEN_ONE, TOKEN_TWO = "placeholder-token-000000000001", "placeholder-token-000000000002"
 RECORD = "netinstall-installed"
@@ -38,6 +52,31 @@ def release_image(mac, device):
     return ReleaseImage(tag="v0.3.1", commit=COMMIT, name=device.image.asset, url="https://example.invalid/",
                         size=1, sha256=sha(mac), extract_sha256="e" * 64, extract_size=1,
                         init_format=device.image.init_format)
+
+
+def declared_image(channel, name, init_format, **changes):
+    """The ReleaseImage a channel resolves to, as the current manifests
+    describe it: their capabilities, and a date of 2026."""
+    values = dict(tag=channel, commit=COMMIT, name=name, url="https://example.invalid/", size=1, sha256="d" * 64,
+                  extract_sha256="e" * 64, extract_size=1, init_format=init_format,
+                  os_capabilities=DECLARED.os[init_format], device_capabilities=DECLARED.device,
+                  release_date="2026-12-29")
+    return ReleaseImage(**{**values, **changes})
+
+
+class FakeReleases:
+    """releases.Releases for the install state: every channel resolves to
+    declared_image, but for what a test changes in images ({channel:
+    {field: value}}) or errors ({channel: ReleaseError})."""
+
+    def __init__(self):
+        self.images, self.errors, self.asked = {}, {}, []
+
+    def image(self, channel, name, init_format):
+        self.asked.append(channel)
+        if channel in self.errors:
+            raise self.errors[channel]
+        return declared_image(channel, name, init_format, **self.images.get(channel, {}))
 
 
 def devices(**tokens):
@@ -96,6 +135,8 @@ class InstallsFixture(unittest.TestCase):
         self.logs = []
         self.reloads = 0
         self.rollouts = {}
+        self.releases = FakeReleases()
+        self.now = NOW
         self.installs = self.pod()
 
     def log(self, event, **fields):
@@ -109,10 +150,13 @@ class InstallsFixture(unittest.TestCase):
         hosts = dnsmasq_config.Hosts(self.hosts_path, self.log)
         hosts.set(())
         hosts.started(self.reload)
-        installs = Installs(InstallRecord(self.kube, RECORD, self.log), hosts, self.log, clock=lambda: NOW)
+        installs = Installs(InstallRecord(self.kube, RECORD, self.log), hosts, self.log, self.releases,
+                            clock=lambda: self.now)
         installs.load_record()
         installs.set_rollouts(self.rollouts)
         installs.set_devices(settings if settings is not None else devices())
+        # As the watcher does each round.
+        installs.check_releases()
         return installs
 
     def answered(self):
@@ -133,7 +177,7 @@ class InstallsTest(InstallsFixture):
     def test_nobody_gets_an_answer_before_the_record_is_read(self):
         self.kube.failures = 1
         hosts = dnsmasq_config.Hosts(self.hosts_path, self.log)
-        installs = Installs(InstallRecord(self.kube, RECORD, self.log), hosts, self.log)
+        installs = Installs(InstallRecord(self.kube, RECORD, self.log), hosts, self.log, self.releases)
         installs.set_devices(devices())
         with self.assertRaises(KubernetesError):
             installs.load_record()
@@ -363,6 +407,49 @@ class InstallsTest(InstallsFixture):
         self.installs.set_devices({})
         self.assertEqual(self.installs.wanted_images(), set())
 
+    def test_a_refused_install_is_in_the_record_until_one_is_handed_out(self):
+        device = self.installs.begin(ONE)
+        image = declared_image("latest", device.image.asset, device.image.init_format, tag="v0.3.1")
+        problem = "passwordless_sudo: pi-forge-nixos-ao-rpi4 of release v0.3.1 doesn't offer it"
+        errors = self.installs.refuse(ONE, device, image, [problem])
+        self.assertEqual(errors, (f"device {ONE}: {problem}",))
+        self.assertEqual(self.kube.data()["dc-a6-32-00-00-01"], {
+            "token_sha256": token_sha256(TOKEN_ONE), "attempts": 0, "done": False, "refused": list(errors)})
+        self.assertIn({"event": "install-refused", "device": ONE, "image": "pi-forge-nixos-ao-rpi4",
+                       "channel": "latest", "release": "v0.3.1", "errors": list(errors)}, self.logs)
+        # It costs no attempt, and the device is still answered: its settings
+        # or the release may change.
+        self.assertEqual(self.installs.state(ONE), ("pending", 0))
+        self.assertEqual(self.answered(), [ONE, TWO])
+        # The same refusal again writes nothing.
+        puts = self.kube.puts
+        self.installs.refuse(ONE, device, image, [problem])
+        self.assertEqual(self.kube.puts, puts)
+        # A restart reads it back; the next install handed out clears it.
+        self.assertEqual(self.pod().record.entries[ONE].refused, errors)
+        self.assertEqual(self.attempt(), 1)
+        self.assertNotIn("refused", self.kube.data()["dc-a6-32-00-00-01"])
+        self.installs.refuse(ONE, device, image, [problem])
+        self.installs.done(ONE, TOKEN_ONE)
+        self.assertNotIn("refused", self.kube.data()["dc-a6-32-00-00-01"])
+        self.assertNotIn(TOKEN_ONE, json.dumps(self.logs))
+
+    def test_a_refusal_the_record_cannot_hold_still_refuses(self):
+        device = self.installs.begin(ONE)
+        self.kube.failures = 1
+        image = declared_image("latest", device.image.asset, device.image.init_format)
+        self.assertEqual(self.installs.refuse(ONE, device, image, ["user.password_hash: missing"]),
+                         (f"device {ONE}: user.password_hash: missing",))
+        self.assertEqual([line["event"] for line in self.logs[-2:]], ["record-failed", "install-refused"])
+
+    def test_a_refusal_for_settings_that_changed_meanwhile_is_not_recorded(self):
+        device = self.installs.begin(ONE)
+        self.installs.set_devices(devices(one="a-new-token-for-device-1"))
+        image = declared_image("latest", device.image.asset, device.image.init_format)
+        self.installs.refuse(ONE, device, image, ["user.password_hash: missing"])
+        self.assertNotIn("dc-a6-32-00-00-01", self.kube.data())
+
+
 INSTALLED_ONE = {"image": "pi-forge-nixos-ao-rpi4", "channel": "latest", "release": "v0.3.1", "commit": COMMIT,
                  "image_sha256": sha(ONE), "disk": "sd", "finished": "2026-12-30T10:38:00Z"}
 
@@ -374,6 +461,16 @@ class EntryTest(unittest.TestCase):
         entry = Entry(token_sha256="a" * 64, attempts=1, done=True, install=Install.from_json(INSTALLED_ONE))
         self.assertEqual(Entry.from_text(entry.to_text()), entry)
         self.assertEqual(json.loads(entry.to_text())["install"], INSTALLED_ONE)
+
+    def test_refused(self):
+        entry = Entry(token_sha256="a" * 64, refused=("device x: user.password_hash: missing",))
+        self.assertEqual(Entry.from_text(entry.to_text()), entry)
+        # Without a refusal, the entry is as an older server wrote it.
+        self.assertNotIn("refused", json.loads(Entry(token_sha256="a" * 64).to_text()))
+        for refused in ("missing", [1], {}):
+            with self.subTest(refused=refused), self.assertRaises(ValueError):
+                Entry.from_text(json.dumps({"token_sha256": "a" * 64, "attempts": 0, "done": False,
+                                            "refused": refused}))
 
     def test_invalid_installs(self):
         base = {"token_sha256": "a" * 64, "attempts": 1, "done": True}

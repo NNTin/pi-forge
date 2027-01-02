@@ -33,8 +33,10 @@ from kube_api import Kubernetes  # noqa: E402
 import netinstall_devices  # noqa: E402
 from releases import GitHub, Releases  # noqa: E402
 from rollouts import RolloutsSecret  # noqa: E402
+from test_install_state import PASSWORD_HASH, with_password  # noqa: E402
 
-EXAMPLE = (ROOT / "netinstall" / "devices.example.yaml").read_text(encoding="utf-8")
+# With a login password: the manifests declare user_required.
+EXAMPLE = with_password((ROOT / "netinstall" / "devices.example.yaml").read_text(encoding="utf-8"))
 ONE, TWO = "dc:a6:32:00:00:01", "dc:a6:32:00:00:02"
 TOKEN_ONE = "placeholder-token-000000000001"
 RECORD = "netinstall-installed"
@@ -47,7 +49,7 @@ IMAGES = {NIXOS: b"nixos image " * 50000, EMEET: b"emeet image " * 1000}
 # What no log line may hold: the example's secret values.
 ROLLOUT_TOKEN = "rollout-token-SECRET-0000001"
 SECRETS = (TOKEN_ONE, "placeholder-token-000000000002", "example-passphrase", "Example network",
-           "AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", ROLLOUT_TOKEN)
+           "AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", ROLLOUT_TOKEN, PASSWORD_HASH)
 
 
 class HttpServiceFixture(unittest.TestCase):
@@ -75,11 +77,13 @@ class HttpServiceFixture(unittest.TestCase):
         self.hosts = dnsmasq_config.Hosts(self.temp / "install-hosts", self.log)
         self.hosts.set(())
         self.hosts.started(lambda: None)
-        self.installs = Installs(InstallRecord(kube, RECORD, self.log), self.hosts, self.log)
+        github = GitHub(self.fakes.base_url, "NNTin/pi-forge")
+        self.now = 0
+        self.releases = Releases(github, clock=lambda: self.now, log=self.log)
+        self.installs = Installs(InstallRecord(kube, RECORD, self.log), self.hosts, self.log, self.releases)
         self.installs.load_record()
         self.installs.set_rollouts({})
         self.installs.set_devices(netinstall_devices.load(EXAMPLE))
-        github = GitHub(self.fakes.base_url, "NNTin/pi-forge")
         self.cache = ImageCache(self.temp / "images", 10 << 20, github.open, self.log)
         self.cache.wipe()
         self.healthy = True
@@ -88,7 +92,7 @@ class HttpServiceFixture(unittest.TestCase):
                                     self.installs, self.log)
         self.device_api.load()
         self.device_api.set_approvals(self.device_api.approvals_reader.read())
-        self.app = App(self.installs, Releases(github), self.cache, self.device_api, SERVER,
+        self.app = App(self.installs, self.releases, self.cache, self.device_api, SERVER,
                        ipaddress.IPv4Network("127.0.0.0/8"), lambda: self.healthy, self.log)
         self.httpd = Server(("127.0.0.1", 0), self.app)
         self.addCleanup(self.httpd.server_close)
@@ -97,10 +101,12 @@ class HttpServiceFixture(unittest.TestCase):
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
 
     def tearDown(self):
-        # Secret values never appear in the log.
+        # Secret values never appear in the log, nor in the record.
         text = "\n".join(self.lines)
+        records = json.dumps(self.fakes.configmaps)
         for secret in SECRETS:
             self.assertNotIn(secret, text)
+            self.assertNotIn(secret, records)
 
     def log(self, event, **fields):
         with self.lines_lock:
@@ -190,6 +196,7 @@ class HttpServiceTest(HttpServiceFixture):
         self.fakes.set_secret("netinstall-rollouts", {"dc-a6-32-00-00-01": json.dumps(
             {"image": "pi-forge-emeet", "channel": "nightly", "install_token": ROLLOUT_TOKEN}).encode()})
         self.installs.set_rollouts(self.rollouts.read())
+        self.installs.check_releases()
         status, install = self.install()
         self.assertEqual(status, 200)
         self.assertEqual((install["token"], install["disk"]), (ROLLOUT_TOKEN, "sd"))
@@ -207,6 +214,88 @@ class HttpServiceTest(HttpServiceFixture):
         record = json.loads(self.fakes.configmaps[RECORD]["data"]["dc-a6-32-00-00-01"])
         self.assertEqual((record["install"]["image"], record["install"]["channel"]), ("pi-forge-emeet", "nightly"))
         self.assertNotIn(ROLLOUT_TOKEN, json.dumps(self.fakes.configmaps))
+
+    def nightly(self, **manifest):
+        """Publish a new nightly whose manifests are changed as given, and let the old one expire."""
+        self.fakes.releases[1] = fake_services.pi_forge_release("nightly", IMAGES, "2026-12-31T03:00:00Z", id=3,
+                                                                **manifest)
+        self.now += 301
+
+    def record(self, mac):
+        return json.loads(self.fakes.configmaps[RECORD]["data"][mac.replace(":", "-")])
+
+    def test_a_nightly_that_loses_a_capability_between_arm_and_install(self):
+        # pi-forge#116: device 1 is installed; a rollout of nightly turns I2C on, which nightly allows.
+        self.install()
+        self.call("/install/done", {"mac": ONE, "token": TOKEN_ONE})
+        self.fakes.set_secret("netinstall-rollouts", {"dc-a6-32-00-00-01": json.dumps(
+            {"image": "pi-forge-emeet", "channel": "nightly", "install_token": ROLLOUT_TOKEN,
+             "interfaces": {"i2c": True}}).encode()})
+        self.installs.set_rollouts(self.rollouts.read())
+        self.installs.check_releases()
+        self.assertEqual(self.installs.rollout_state(ONE), "armed")
+        # A new nightly drops i2c before the Pi asks for its install.
+        self.nightly(os_capabilities={"cloudinit-rpi": [
+            name for name in fake_services.MANIFEST.OS_CAPABILITIES["cloudinit-rpi"] if name != "i2c"]})
+        status, text = self.install()
+        error = (f"rollout {ONE}: interfaces.i2c: pi-forge-emeet of release nightly doesn't offer it: the image "
+                 "doesn't declare the capability i2c")
+        self.assertEqual(status, 404)
+        self.assertEqual(text, f"pi-forge-emeet (nightly): release nightly doesn't allow the settings: {error}\n")
+        # The rollout is invalid, and no install was handed out: the Pi keeps its system.
+        state = json.loads(self.fakes.configmaps[RECORD]["data"]["dc-a6-32-00-00-01.rollout"])
+        self.assertEqual((state["state"], state["errors"]), ("invalid", [error]))
+        self.assertEqual(self.record(ONE)["attempts"], 1)
+        self.assertEqual(self.record(ONE)["install"]["image"], "pi-forge-nixos-ao-rpi4")
+        self.assertNotIn(EMEET, self.fakes.downloads)
+        self.assertIsNone(self.installs.rollout_command(ONE))
+        refused = [line for line in map(json.loads, self.lines) if line["event"] == "install-refused"]
+        self.assertEqual(refused, [{"event": "install-refused", "device": ONE, "image": "pi-forge-emeet",
+                                    "channel": "nightly", "release": "nightly", "errors": [error]}])
+        self.assertEqual(self.requests()[-1]["status"], 404)
+        # The next round checks it again: still invalid, and nothing is answered.
+        self.installs.check_releases()
+        self.assertEqual(self.installs.rollout_state(ONE), "invalid")
+        self.assertEqual(self.install()[0], 404)
+        self.assertNotIn(ONE, self.hosts.path.read_text())
+
+    def test_device_settings_the_release_does_not_allow(self):
+        # Device 2 has I2C on, and installs nightly, which no longer offers it.
+        self.nightly(device_capabilities=["spi", "onewire", "serial", "usb_otg"])
+        status, text = self.install(TWO)
+        error = (f"device {TWO}: interfaces.i2c: pi-forge-emeet of release nightly doesn't offer it: the device "
+                 "doesn't declare the capability i2c")
+        self.assertEqual((status, text), (404, f"pi-forge-emeet (nightly): release nightly doesn't allow the "
+                                               f"settings: {error}\n"))
+        # The errors are in the record for the page; no attempt is counted.
+        self.assertEqual(self.record(TWO), {"token_sha256": token_sha256("placeholder-token-000000000002"),
+                                            "attempts": 0, "done": False, "refused": [error]})
+        self.assertEqual(self.installs.state(TWO), ("pending", 0))
+        self.assertNotIn(EMEET, self.fakes.downloads)
+        # A nightly that allows it again installs, and the refusal is gone.
+        self.nightly()
+        self.assertEqual(self.install(TWO)[0], 200)
+        self.assertNotIn("refused", self.record(TWO))
+
+    def test_user_required_without_a_password_hash_is_no_install(self):
+        self.installs.set_devices(netinstall_devices.load(
+            (ROOT / "netinstall" / "devices.example.yaml").read_text(encoding="utf-8")))
+        status, text = self.install()
+        self.assertEqual(status, 404)
+        self.assertIn(f"device {ONE}: user.password_hash: missing; pi-forge-nixos-ao-rpi4 of release v0.3.1 requires "
+                      "a user name and a login password (user_required)", text)
+
+    def test_an_older_release_without_capabilities(self):
+        # latest is a v0.3.1 from before pi-forge#114.
+        self.fakes.releases[0] = fake_services.pi_forge_release("v0.3.1", IMAGES, "2026-12-29T13:34:59Z", id=1,
+                                                                legacy=True)
+        status, text = self.install()
+        self.assertEqual(status, 404)
+        self.assertIn("passwordless_sudo: pi-forge-nixos-ao-rpi4 of release v0.3.1 doesn't offer it: the image "
+                      "doesn't declare the capability passwordless_sudo", text)
+        self.assertIn("user.password_hash: a yescrypt hash, and pi-forge-nixos-ao-rpi4 of release v0.3.1 is dated "
+                      "before 2023-01-01 or not dated", text)
+        self.assertEqual(len(self.record(ONE)["refused"]), 2)
 
     def test_the_image_of_another_channel(self):
         status, install = self.install(TWO)
@@ -364,11 +453,18 @@ class DeviceApiOverHttpTest(HttpServiceFixture):
         request.add_header("X-Pi-Forge-Signature", base64.b64encode(signature).decode())
         if method == "POST":
             request.add_header("Content-Type", content_type)
+        logged = len(self.requests())
         try:
             with urllib.request.urlopen(request, timeout=10) as response:
-                return response.status, response.read()
+                result = response.status, response.read()
         except urllib.error.HTTPError as error:
-            return error.code, error.read()
+            result = error.code, error.read()
+        # The server logs a request once it has answered it, as call() waits for.
+        for _ in range(500):
+            if len(self.requests()) > logged:
+                break
+            time.sleep(0.01)
+        return result
 
     def enrollment(self, proof=None, macs=(TWO,)):
         body = {"public_key": self.public_key, "macs": list(macs), "hostname": "pi-forge-example-2"}
@@ -447,6 +543,7 @@ class DeviceApiOverHttpTest(HttpServiceFixture):
         self.fakes.set_secret("netinstall-rollouts", {"dc-a6-32-00-00-01": json.dumps(
             {"image": "pi-forge-emeet", "channel": "nightly", "install_token": ROLLOUT_TOKEN}).encode()})
         self.installs.set_rollouts(self.rollouts.read())
+        self.installs.check_releases()
         (command,) = json.loads(self.signed("GET", "commands")[1])["commands"]
         self.assertEqual(command["command"], "reboot-for-install")
         self.assertEqual(self.signed("POST", "commands", {"id": command["id"], "result": "accepted"})[0], 204)

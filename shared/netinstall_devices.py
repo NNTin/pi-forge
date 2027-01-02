@@ -1153,6 +1153,62 @@ def rollout_conflicts(key, merged, devices, rollout_values):
     return errors
 
 
+# The crypt(3) methods of the yescrypt family, which Imager writes only for
+# a release dated YESCRYPT_SINCE or later (osUsesYescrypt).
+YESCRYPT_PREFIXES = ("$y$", "$gy$")
+
+
+def release_problems(device, release):
+    """"FIELD: problem" for each of a device's merged settings that the
+    release it installs doesn't allow, checked through the registry's
+    gating function (imager_settings.offer) as Imager would offer them for
+    that manifest entry (pi-forge#116); empty when it allows them all.
+
+    release is the image of the release the device's channel resolved to
+    (the server's releases.ReleaseImage): its tag, and from the manifest its
+    init_format, OS capabilities, the board's device capabilities and its
+    release_date. The rules:
+
+      - every setting the device sets is offered, and so is its choice;
+      - with user_required, the device has a user name and a password hash;
+      - a yescrypt hash needs a release dated YESCRYPT_SINCE or later,
+        as Imager's osUsesYescrypt picks the hash.
+
+    A manifest without capabilities, as of older releases, offers the
+    settings that need none and nothing else; an unknown capability offers
+    nothing. The problems name the field and the release, never a value.
+    """
+    offer = imager_settings.offer(release.init_format, release.os_capabilities, release.device_capabilities)
+    settings = device.imager_settings()
+    image = f"{device.image.name} of release {release.tag}"
+    problems = []
+    for setting_offer in offer.settings:
+        setting = setting_offer.setting
+        if setting.field.kind == imager_settings.NONE or not setting.port or not setting.devices_field:
+            continue
+        value = getattr(settings, setting.port)
+        if not _is_set(setting, value):
+            continue
+        if setting_offer.state != imager_settings.OFFERED:
+            problems.append(f"{setting.devices_field}: {image} doesn't offer it: {setting_offer.reason}")
+            continue
+        for choice in setting.field.choices:
+            if choice.value == value and choice not in setting_offer.choices:
+                problems.append(f"{setting.devices_field}: {image} doesn't offer the mode that is set: it needs "
+                                f"the capability {choice.gate.capability}")
+    if offer.setting("user_required").state == imager_settings.OFFERED:
+        for path, missing in (("user.name", not device.user), ("user.password_hash", not device.password_hash)):
+            if missing:
+                problems.append(f"{path}: missing; {image} requires a user name and a login password "
+                                "(user_required)")
+    if device.password_hash.startswith(YESCRYPT_PREFIXES) and (
+            imager_settings.password_hashing(release.release_date) != imager_settings.YESCRYPT):
+        problems.append(f"user.password_hash: a yescrypt hash, and {image} is dated before "
+                        f"{imager_settings.YESCRYPT_SINCE} or not dated: Imager gives its images a sha256-crypt "
+                        "($5$) hash (osUsesYescrypt)")
+    return problems
+
+
 def load_file(path, capabilities=None):
     path = Path(path)
     try:

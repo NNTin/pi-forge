@@ -465,6 +465,7 @@ class DeviceApiTest(InstallsFixture):
         self.installs.done(mac, devices()[mac].install_token)
         self.rollouts = parse(secret(**{mac: rollout()}), self.log)
         self.installs.set_rollouts(self.rollouts)
+        self.installs.check_releases()
         self.send("POST", "enroll", self.device.enrollment(macs=(mac, "b8:27:eb:00:00:01")))
         self.approve(self.device)
         return self.installs.record.rollouts[mac].token_sha256
@@ -493,6 +494,7 @@ class DeviceApiTest(InstallsFixture):
         self.installs.done(TWO, devices()[TWO].install_token)
         self.rollouts = parse(secret(**{TWO: rollout()}), self.log)
         self.installs.set_rollouts(self.rollouts)
+        self.installs.check_releases()
         command = self.installs.record.rollouts[TWO].token_sha256
         self.approved()
         refused = (HTTPStatus.CONFLICT, "the MACs of an enrolled key don't change; enroll a new key")

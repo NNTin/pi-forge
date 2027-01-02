@@ -5,10 +5,15 @@ import json
 import struct
 import unittest
 
-from test_install_state import InstallsFixture, ONE, RECORD, TOKEN_ONE, TOKEN_TWO, TWO, devices  # sets the path
+from test_install_state import (  # sets the path
+    DECLARED, InstallsFixture, ONE, PASSWORD_HASH, RECORD, TOKEN_ONE, TOKEN_TWO, TWO, devices,
+)
 
-from install_state import LAST_ATTEMPT_TIMEOUT, MAX_ATTEMPTS, Refused, token_sha256  # noqa: E402
+from install_state import (  # noqa: E402
+    LAST_ATTEMPT_TIMEOUT, MAX_ATTEMPTS, RELEASE_RECHECK, RELEASE_RETRY, Refused, token_sha256,
+)
 from kube_api import KubernetesError  # noqa: E402
+from releases import ReleaseError  # noqa: E402
 import netinstall_devices  # noqa: E402
 import rollouts  # noqa: E402
 from rollouts import RolloutState, RolloutsSecret, parse  # noqa: E402
@@ -84,8 +89,8 @@ class RolloutStateTest(unittest.TestCase):
                 RolloutState.from_text(json.dumps(value))
 
 
-class RolloutsTest(InstallsFixture):
-    """The rules of pi-forge#87's requirement 4, on the install state."""
+class RolloutsFixture(InstallsFixture):
+    """Device 1 installed with its settings, and rollouts written; no tests of its own."""
 
     def setUp(self):
         super().setUp()
@@ -97,6 +102,8 @@ class RolloutsTest(InstallsFixture):
         """Write the rollouts Secret; a server reads it. A restarted pod reads the same."""
         self.rollouts = parse(secret(**rollouts_by_mac), self.log)
         (installs or self.installs).set_rollouts(self.rollouts)
+        # As the watcher does next: the rollouts arm once their releases allow them.
+        (installs or self.installs).check_releases()
 
     def recorded(self, mac=ONE):
         text = self.kube.configmaps[RECORD].get("data", {}).get(mac.replace(":", "-") + ".rollout")
@@ -106,6 +113,10 @@ class RolloutsTest(InstallsFixture):
         for token in (ROLLOUT_TOKEN, ROLLOUT_TOKEN_2, TOKEN_ONE, TOKEN_TWO, NEW_SECRET_TOKEN):
             self.assertNotIn(token, json.dumps(self.kube.configmaps))
             self.assertNotIn(token, json.dumps(self.logs))
+
+
+class RolloutsTest(RolloutsFixture):
+    """The rules of pi-forge#87's requirement 4, on the install state."""
 
     def test_the_merge(self):
         self.assertEqual(self.answered(), [TWO])
@@ -437,8 +448,8 @@ class RolloutsTest(InstallsFixture):
         self.assertEqual(self.answered(), [TWO])
         self.assertEqual(self.installs.begin(TWO).install_token, TOKEN_TWO)
         self.assertIn("record-failed", [line["event"] for line in self.logs])
-        # The next round writes it.
-        self.installs.sync()
+        # The next round checks its release again, and writes it.
+        self.installs.check_releases()
         self.assertEqual(self.recorded()["state"], "armed")
         self.assertEqual(self.answered(), [ONE, TWO])
 
@@ -460,6 +471,150 @@ class RolloutsTest(InstallsFixture):
         installs = self.pod()
         self.assertEqual(installs.record.rollouts, self.installs.record.rollouts)
         self.assertEqual(sorted(installs.record.entries), [ONE])
+
+
+SHA256_HASH = "$5$testsalt$0000000000000000000000000000000000000000000"
+# The manifest of a release from before pi-forge#114.
+OLDER = {"os_capabilities": (), "device_capabilities": (), "release_date": ""}
+
+
+class RolloutReleaseTest(RolloutsFixture):
+    """A rollout arms only once the release its channel resolves to allows
+    its merged settings (pi-forge#116)."""
+
+    def tearDown(self):
+        # No value in the record or the log: no token, hash, network or passphrase.
+        for text in (json.dumps(self.kube.configmaps), json.dumps(self.logs)):
+            for value in (ROLLOUT_TOKEN, TOKEN_ONE, TOKEN_TWO, PASSWORD_HASH, SHA256_HASH, "SECRET"):
+                self.assertNotIn(value, text)
+
+    def assertInvalid(self, errors):
+        self.assertEqual(self.recorded()["state"], "invalid")
+        self.assertEqual(self.recorded()["errors"], errors)
+        # The agent is never told to reboot, and the device gets nothing.
+        self.assertIsNone(self.installs.rollout_command(ONE))
+        self.assertEqual(self.answered(), [TWO])
+        with self.assertRaises(Refused):
+            self.installs.begin(ONE)
+
+    def test_a_rollout_the_release_allows_arms(self):
+        self.roll(**{ONE: rollout(interfaces={"i2c": True})})
+        self.assertEqual(self.recorded()["state"], "armed")
+        self.assertEqual(self.releases.asked, ["v0.3.1"])
+        self.assertIsNotNone(self.installs.rollout_command(ONE))
+
+    def test_i2c_on_a_nixos_image_is_invalid_at_arm(self):
+        self.roll(**{ONE: rollout(image="pi-forge-nixos-ao-rpi4", interfaces={"i2c": True})})
+        self.assertEqual(self.recorded()["state"], "invalid")
+        self.assertIn("interfaces.i2c: needs a cloudinit-rpi image", self.recorded()["errors"][0])
+        self.assertIsNone(self.installs.rollout_command(ONE))
+
+    def test_a_capability_the_release_lacks_is_invalid_at_arm(self):
+        lacking = tuple(name for name in DECLARED.os["cloudinit-rpi"] if name != "i2c")
+        self.releases.images["v0.3.1"] = {"os_capabilities": lacking}
+        self.roll(**{ONE: rollout(interfaces={"i2c": True})})
+        self.assertInvalid([f"rollout {ONE}: interfaces.i2c: pi-forge-emeet of release v0.3.1 doesn't offer it: "
+                            "the image doesn't declare the capability i2c"])
+        # Checked again only after RELEASE_RECHECK seconds, not every round.
+        del self.releases.images["v0.3.1"]
+        self.installs.check_releases()
+        self.assertEqual((self.recorded()["state"], self.releases.asked), ("invalid", ["v0.3.1"]))
+        # The release allows it again: the next check arms it.
+        self.now += RELEASE_RECHECK
+        self.installs.check_releases()
+        self.assertEqual((self.recorded()["state"], self.recorded()["errors"]), ("armed", []))
+
+    def test_user_required_without_a_password_hash(self):
+        self.roll(**{ONE: rollout(user={"password_hash": None})})
+        self.assertInvalid([f"rollout {ONE}: user.password_hash: missing; pi-forge-emeet of release v0.3.1 "
+                            "requires a user name and a login password (user_required)"])
+
+    def test_an_older_release_without_capabilities(self):
+        self.releases.images["v0.3.1"] = OLDER
+        # The settings' passwordless sudo needs a capability, and their
+        # yescrypt hash a release_date of 2023 or later.
+        self.roll(**{ONE: rollout()})
+        self.assertInvalid([
+            f"rollout {ONE}: passwordless_sudo: pi-forge-emeet of release v0.3.1 doesn't offer it: the image "
+            "doesn't declare the capability passwordless_sudo",
+            f"rollout {ONE}: user.password_hash: a yescrypt hash, and pi-forge-emeet of release v0.3.1 is dated "
+            "before 2023-01-01 or not dated: Imager gives its images a sha256-crypt ($5$) hash (osUsesYescrypt)"])
+        # What it allows: no passwordless sudo, a sha256-crypt hash, and no
+        # user_required, which it doesn't declare.
+        self.roll(**{ONE: rollout(token=ROLLOUT_TOKEN_2, passwordless_sudo=False,
+                                  user={"password_hash": SHA256_HASH})})
+        self.assertEqual(self.recorded()["state"], "armed")
+
+    def test_an_unknown_capability_offers_nothing(self):
+        renamed = tuple("i2c-bus" if name == "i2c" else name for name in DECLARED.os["cloudinit-rpi"])
+        self.releases.images["v0.3.1"] = {"os_capabilities": renamed}
+        self.roll(**{ONE: rollout(interfaces={"i2c": True})})
+        self.assertInvalid([f"rollout {ONE}: interfaces.i2c: pi-forge-emeet of release v0.3.1 doesn't offer it: "
+                            "the image doesn't declare the capability i2c"])
+
+    def test_a_release_that_does_not_exist_is_invalid(self):
+        self.releases.errors["v0.3.1"] = ReleaseError("there is no release v0.3.1")
+        self.roll(**{ONE: rollout()})
+        self.assertInvalid([f"rollout {ONE}: image: pi-forge-emeet (v0.3.1): there is no release v0.3.1"])
+        # GitHub is asked again only after RELEASE_RECHECK seconds, not every round.
+        for _ in range(3):
+            self.installs.check_releases()
+        self.assertEqual(self.releases.asked, ["v0.3.1"])
+        # A new rollout is checked at once.
+        self.roll(**{ONE: rollout(token=ROLLOUT_TOKEN_2)})
+        self.assertEqual(self.releases.asked, ["v0.3.1", "v0.3.1"])
+
+    def test_a_release_the_server_cannot_reach_yet_leaves_the_rollout_waiting(self):
+        self.releases.errors["v0.3.1"] = ReleaseError("cannot reach GitHub: timed out", transient=True)
+        self.roll(**{ONE: rollout()})
+        # Requested: the record has no state of it, and the device keeps its settings.
+        self.assertIsNone(self.recorded())
+        self.assertIsNone(self.installs.rollout_command(ONE))
+        self.assertEqual(self.answered(), [TWO])
+        self.assertEqual([line for line in self.logs if line["event"] == "rollout-waiting"],
+                         [{"event": "rollout-waiting", "device": ONE, "reason": "cannot reach GitHub: timed out"}])
+        # Not asked again before RELEASE_RETRY seconds, nor logged again.
+        self.installs.check_releases()
+        self.assertEqual(self.releases.asked, ["v0.3.1"])
+        self.now += RELEASE_RETRY
+        self.installs.check_releases()
+        self.assertEqual(self.releases.asked, ["v0.3.1", "v0.3.1"])
+        self.assertEqual(len([line for line in self.logs if line["event"] == "rollout-waiting"]), 1)
+        # Reached: it arms.
+        del self.releases.errors["v0.3.1"]
+        self.now += RELEASE_RETRY
+        self.installs.check_releases()
+        self.assertEqual(self.recorded()["state"], "armed")
+        self.assertEqual(self.answered(), [ONE, TWO])
+
+    def test_an_invalid_rollout_stays_invalid_while_its_release_cannot_be_reached(self):
+        self.releases.images["v0.3.1"] = OLDER
+        self.roll(**{ONE: rollout()})
+        errors = self.recorded()["errors"]
+        self.releases.errors["v0.3.1"] = ReleaseError("cannot reach GitHub: timed out", transient=True)
+        self.now += RELEASE_RECHECK
+        self.installs.check_releases()
+        self.assertEqual(self.releases.asked, ["v0.3.1", "v0.3.1"])
+        self.assertInvalid(errors)
+
+    def test_an_armed_rollout_is_not_checked_again_until_its_install(self):
+        self.roll(**{ONE: rollout()})
+        self.releases.images["v0.3.1"] = OLDER
+        self.installs.check_releases()
+        self.assertEqual(self.recorded()["state"], "armed")
+        self.assertEqual(self.releases.asked, ["v0.3.1"])
+
+    def test_a_rollout_an_older_server_armed_stays_armed(self):
+        # Stored before pi-forge#116: the install's check still applies.
+        identity = token_sha256(ROLLOUT_TOKEN)
+        self.kube.configmaps[RECORD]["data"]["dc-a6-32-00-00-01.rollout"] = RolloutState(
+            identity, token_sha256(TOKEN_ONE), rollouts.ARMED).to_text()
+        self.rollouts = parse(secret(**{ONE: rollout()}), self.log)
+        self.releases.errors["v0.3.1"] = ReleaseError("cannot reach GitHub: timed out", transient=True)
+        installs = self.pod()
+        self.assertEqual(installs.rollout_state(ONE), "armed")
+        self.assertEqual(installs.rollout_command(ONE), identity)
+        self.assertEqual(self.releases.asked, [])
 
 
 if __name__ == "__main__":

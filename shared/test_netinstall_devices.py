@@ -977,6 +977,111 @@ class MergeEverySetting(unittest.TestCase):
                     self.assertEqual(merged.wifi, device.wifi)
 
 
+class ReleaseProblems(unittest.TestCase):
+    """The check of a device's settings against the release it installs (pi-forge#116)."""
+
+    DECLARED = nd.declared_capabilities()
+    SHA256_HASH = "$5$secretsalt$SECRETSECRETSECRETSECRETSECRETSECRETSECRET1"
+
+    def release(self, init_format="cloudinit", tag="nightly", **changes):
+        """An image of a release as the current manifests describe it (releases.ReleaseImage's fields)."""
+        values = {"tag": tag, "init_format": init_format, "os_capabilities": self.DECLARED.os[init_format],
+                  "device_capabilities": self.DECLARED.device, "release_date": "2026-12-29"}
+        values.update(changes)
+        return type("ReleaseImage", (), values)()
+
+    def problems(self, device, release):
+        problems = nd.release_problems(device, release)
+        # No value: only fields, the image, the release and capabilities.
+        for secret in (HASH, self.SHA256_HASH, TOKEN, SSID, PASSPHRASE, KEY.split()[1], "pi-1"):
+            self.assertNotIn(secret, "\n".join(problems))
+        return problems
+
+    def device(self, device=None, defaults=None):
+        return nd.load(document(device, defaults))[MAC]
+
+    def test_the_current_manifests_allow_every_setting_of_each_family(self):
+        raspios = self.device({"image": "pi-forge-ao", "passwordless_sudo": True, "timezone": "Europe/Berlin",
+                               "keyboard": "de", "interfaces": {"i2c": True, "spi": True, "onewire": True,
+                                                                "serial": "hardware", "usb_gadget": True},
+                               "ssh": {"enabled": True, "password_authentication": True},
+                               "wifi": {"ssid": SSID, "password": PASSPHRASE, "country": "DE", "hidden": True,
+                                        "wpa3_only": True}})
+        self.assertEqual(self.problems(raspios, self.release("cloudinit-rpi")), [])
+        nixos = self.device({"passwordless_sudo": True, "wifi": {"ssid": SSID, "country": "DE", "open": True}})
+        self.assertEqual(self.problems(nixos, self.release()), [])
+
+    def test_interfaces_need_a_raspberry_pi_os_entry(self):
+        # A Raspberry Pi OS device whose release describes its image as NixOS's.
+        device = self.device({"image": "pi-forge-ao", "interfaces": {"i2c": True}})
+        self.assertEqual(self.problems(device, self.release("cloudinit")), [
+            "interfaces.i2c: pi-forge-ao of release nightly doesn't offer it: needs a cloudinit-rpi image "
+            "(Raspberry Pi OS): only its cloud-init applies Imager's rpi: section"])
+
+    def test_a_capability_the_release_lacks(self):
+        device = self.device({"image": "pi-forge-ao", "interfaces": {"i2c": True, "spi": True}})
+        release = self.release("cloudinit-rpi", os_capabilities=("user_required", "passwordless_sudo", "spi"),
+                               device_capabilities=("spi",))
+        self.assertEqual(self.problems(device, release), [
+            "interfaces.i2c: pi-forge-ao of release nightly doesn't offer it: the device doesn't declare the "
+            "capability i2c; the image doesn't declare the capability i2c"])
+
+    def test_a_mode_the_board_lacks(self):
+        device = self.device({"image": "pi-forge-ao", "interfaces": {"serial": "console"}})
+        self.assertEqual(self.problems(device, self.release("cloudinit-rpi")), [
+            "interfaces.serial: pi-forge-ao of release nightly doesn't offer the mode that is set: it needs the "
+            "capability serial_on_console_only"])
+        board = (*self.DECLARED.device, "serial_on_console_only")
+        self.assertEqual(self.problems(device, self.release("cloudinit-rpi", device_capabilities=board)), [])
+
+    def test_user_required_needs_a_password_hash(self):
+        device = self.device({"user": {"name": "pi-forge"}})
+        self.assertEqual(self.problems(device, self.release()), [
+            "user.password_hash: missing; pi-forge-nixos-ao-rpi4 of release nightly requires a user name and a "
+            "login password (user_required)"])
+        # Without user_required, no password is fine.
+        release = self.release(os_capabilities=("passwordless_sudo",))
+        self.assertEqual(self.problems(device, release), [])
+
+    def test_an_older_release_without_capabilities(self):
+        # Before pi-forge#114: settings that need no capability only.
+        release = self.release(os_capabilities=(), device_capabilities=(), release_date="")
+        device = self.device({"passwordless_sudo": False, "user": {"name": "pi-forge"}})
+        self.assertEqual(self.problems(device, release), [])
+        device = self.device({"passwordless_sudo": True, "user": {"name": "pi-forge"}})
+        self.assertEqual(self.problems(device, release), [
+            "passwordless_sudo: pi-forge-nixos-ao-rpi4 of release nightly doesn't offer it: the image doesn't "
+            "declare the capability passwordless_sudo"])
+
+    def test_an_unknown_capability_offers_nothing(self):
+        device = self.device({"image": "pi-forge-ao", "interfaces": {"i2c": True}})
+        os_capabilities = tuple("i2c-bus" if name == "i2c" else name for name in self.DECLARED.os["cloudinit-rpi"])
+        problems = self.problems(device, self.release("cloudinit-rpi", os_capabilities=os_capabilities))
+        self.assertEqual(problems, [
+            "interfaces.i2c: pi-forge-ao of release nightly doesn't offer it: the image doesn't declare the "
+            "capability i2c"])
+
+    def test_a_yescrypt_hash_needs_a_release_of_2023_or_later(self):
+        yescrypt = self.device()
+        expected = ["user.password_hash: a yescrypt hash, and pi-forge-nixos-ao-rpi4 of release nightly is dated "
+                    "before 2023-01-01 or not dated: Imager gives its images a sha256-crypt ($5$) hash "
+                    "(osUsesYescrypt)"]
+        for date, problems in (("2023-01-01", []), ("2022-12-31", expected), ("", expected), ("soon", expected)):
+            with self.subTest(date=date):
+                self.assertEqual(self.problems(yescrypt, self.release(release_date=date)), problems)
+        sha256 = self.device(defaults={"user": {"name": "pi-forge", "password_hash": self.SHA256_HASH}})
+        self.assertEqual(self.problems(sha256, self.release(release_date="2022-12-31")), [])
+
+    def test_an_entry_imager_does_not_customise_allows_nothing(self):
+        release = self.release()
+        release.init_format = "none"
+        problems = self.problems(self.device(), release)
+        self.assertIn("hostname: pi-forge-nixos-ao-rpi4 of release nightly doesn't offer it: Imager customises "
+                      "nothing for an image with init_format none", problems)
+        self.assertIn("user.password_hash: pi-forge-nixos-ao-rpi4 of release nightly doesn't offer it: Imager "
+                      "customises nothing for an image with init_format none", problems)
+
+
 class RolloutConflicts(unittest.TestCase):
     """A rollout's hostname and install_token must not be another device's,
     in the settings or in their rollouts."""

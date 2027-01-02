@@ -2,7 +2,8 @@
 """Fakes of GitHub's releases and of the Kubernetes API, for the server's
 unit tests and for the container test of netinstall.yml.
 
-    fake_services.py ADDRESS PORT CERT KEY [--release TAG] [--configmap NAME]
+    fake_services.py ADDRESS PORT CERT KEY [--release TAG] [--legacy-release TAG]
+                     [--configmap NAME]
 
 serves both over HTTPS with CERT and KEY, with the bearer token fake-token,
 for the repository NNTin/pi-forge and the namespace pi-forge:
@@ -18,7 +19,11 @@ for the repository NNTin/pi-forge and the namespace pi-forge:
                                                         one, 409
 
 --release adds a release with small stand-ins for the four Pi 4 images, its
-SHA256SUMS and its two Imager manifests; --configmap adds an empty one.
+SHA256SUMS and its two Imager manifests, which declare the capabilities of
+shared/create-imager-manifest.py and a release_date, as images.yml
+publishes them (pi-forge#114); --legacy-release adds one whose manifests
+have neither, as the releases before, published before every --release.
+--configmap adds an empty one.
 It is no image of the server: the Dockerfile copies the server's modules
 by name.
 """
@@ -28,7 +33,9 @@ from dataclasses import dataclass, field
 import hashlib
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib.util
 import json
+from pathlib import Path
 import re
 import ssl
 import threading
@@ -38,6 +45,19 @@ REPOSITORY = "NNTin/pi-forge"
 TOKEN = "fake-token"
 NAMESPACE = "pi-forge"
 PI4_IMAGES = ("pi-forge-ao", "pi-forge-emeet", "pi-forge-nixos-ao-rpi4", "pi-forge-nixos-emeet-rpi4")
+
+
+def _manifest_script():
+    """shared/create-imager-manifest.py, which says what the real manifests
+    declare: its OS_CAPABILITIES, BOARDS and DEVICE_CAPABILITIES."""
+    path = Path(__file__).resolve().parents[2] / "shared" / "create-imager-manifest.py"
+    spec = importlib.util.spec_from_file_location("create_imager_manifest", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+MANIFEST = _manifest_script()
 
 
 @dataclass
@@ -61,24 +81,45 @@ def extract_of(data):
     return hashlib.sha256(b"extract:" + data).hexdigest(), 1000 + len(data)
 
 
-def pi_forge_release(tag, images, published_at="2026-12-29T13:34:59Z", id=1):
+def pi_forge_release(tag, images, published_at="2026-12-29T13:34:59Z", id=1, os_capabilities=None,
+                     device_capabilities=None, release_date=None, legacy=False):
     """A release as images.yml publishes it: {asset name: bytes} of the
-    images, their SHA256SUMS and the Imager manifest of each family."""
+    images, their SHA256SUMS and the Imager manifest of each family.
+
+    The manifests declare what create-imager-manifest.py does: each
+    family's OS capabilities, and an imager.devices entry per board with
+    its device capabilities; os_capabilities ({init_format: [names]}) and
+    device_capabilities (the Pi 4's [names]) replace them. release_date is
+    the day of published_at unless given. legacy: manifests without
+    capabilities, release_date or devices, as before pi-forge#114."""
     assets = dict(images)
+    os_capabilities = {**MANIFEST.OS_CAPABILITIES, **(os_capabilities or {})}
+    devices = [
+        {"name": name, "description": description, "tags": [board_tag],
+         "capabilities": list(device_capabilities if board == "rpi4" and device_capabilities is not None
+                              else MANIFEST.DEVICE_CAPABILITIES[board])}
+        for board, (name, description, board_tag) in MANIFEST.BOARDS.items()
+    ]
     for manifest, nixos in (("pi-forge.rpi-imager-manifest", False), ("pi-forge-nixos.rpi-imager-manifest", True)):
         entries = []
+        init_format = "cloudinit" if nixos else "cloudinit-rpi"
         for name, data in images.items():
             if ("-nixos-" in name) != nixos:
                 continue
             extract_sha256, extract_size = extract_of(data)
-            entries.append({
+            entry = {
                 "name": name, "url": f"https://github.com/{REPOSITORY}/releases/download/{tag}/{name}",
                 "extract_size": extract_size, "extract_sha256": extract_sha256,
                 "image_download_size": len(data), "image_download_sha256": hashlib.sha256(data).hexdigest(),
-                "init_format": "cloudinit" if nixos else "cloudinit-rpi",
-            })
+                "init_format": init_format,
+            }
+            if not legacy:
+                entry["release_date"] = release_date or published_at[:10]
+                entry["capabilities"] = list(os_capabilities[init_format])
+            entries.append(entry)
         if entries:
-            assets[manifest] = (json.dumps({"imager": {"devices": []}, "os_list": entries}, indent=2) + "\n").encode()
+            manifest_json = {"imager": {"devices": [] if legacy else devices}, "os_list": entries}
+            assets[manifest] = (json.dumps(manifest_json, indent=2) + "\n").encode()
     assets["SHA256SUMS"] = "".join(
         f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in assets.items()).encode()
     return Release(tag=tag, published_at=published_at, assets=assets, id=id, commit=commit_of(tag))
@@ -296,12 +337,15 @@ def main():
     parser.add_argument("cert")
     parser.add_argument("key")
     parser.add_argument("--release", action="append", default=[])
+    parser.add_argument("--legacy-release", action="append", default=[])
     parser.add_argument("--configmap", action="append", default=[])
     arguments = parser.parse_args()
     fakes = Fakes()
-    for number, tag in enumerate(arguments.release, 1):
+    legacy = [(tag, True) for tag in arguments.legacy_release]
+    for number, (tag, old) in enumerate(legacy + [(tag, False) for tag in arguments.release], 1):
         images = {f"{name}.img.xz": hashlib.sha256(f"{tag}/{name}".encode()).digest() * 4096 for name in PI4_IMAGES}
-        fakes.releases.append(pi_forge_release(tag, images, published_at=f"2026-12-{number:02}T00:00:00Z", id=number))
+        fakes.releases.append(pi_forge_release(tag, images, published_at=f"2026-12-{number:02}T00:00:00Z", id=number,
+                                               legacy=old))
     for name in arguments.configmap:
         fakes.add_configmap(name)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
