@@ -193,7 +193,8 @@ def seed(public_key, passwordless_sudo):
     exist; the guest's Ethernet is eth0.
     """
     settings = imager_cloudinit.Settings(
-        hostname=HOSTNAME, user=LOGIN_USER, ssh_keys=(public_key,), passwordless_sudo=passwordless_sudo,
+        hostname=HOSTNAME, user=LOGIN_USER, ssh_enabled=True, ssh_keys=(public_key,),
+        passwordless_sudo=passwordless_sudo,
         wifi_ssid="Example SSID", wifi_password="example-passphrase-not-real", wifi_country="DE",
     )
     return imager_cloudinit.files(settings, imager_cloudinit.RASPBERRY_PI_OS)

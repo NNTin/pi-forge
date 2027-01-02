@@ -152,8 +152,11 @@ class HttpServiceTest(HttpServiceFixture):
                       "extract_sha256": extract_sha256, "extract_size": extract_size},
             "disk": "sd",
             "cloud_init": device.cloud_init(),
+            "cmdline_append": device.cmdline_append(),
         })
         self.assertEqual(set(install["cloud_init"]), {"user-data", "network-config"})
+        # The example's device 1 sets its Wi-Fi country, which Imager appends to cmdline.txt.
+        self.assertRegex(install["cmdline_append"], r"^ cfg80211\.ieee80211_regdom=[A-Za-z]{2}$")
         line = self.requests()[-1]
         self.assertEqual((line["status"], line["device"], line["serial"], line["release"], line["attempt"]),
                          (200, ONE, "10000000ad0e968c", "v0.3.1", 1))
@@ -211,6 +214,8 @@ class HttpServiceTest(HttpServiceFixture):
         self.assertEqual((install["disk"], self.requests()[-1]["release"]), ("usb", "nightly"))
         # The example's device 2 has wifi: null.
         self.assertEqual(set(install["cloud_init"]), {"user-data"})
+        # Without a Wi-Fi country, nothing is appended to cmdline.txt.
+        self.assertEqual(install["cmdline_append"], "")
         self.assertEqual(self.call(install["image"]["url"])[1], IMAGES[EMEET])
 
     def test_reports_with_a_wrong_token_change_nothing(self):

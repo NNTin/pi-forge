@@ -299,9 +299,11 @@ jobs:
           # The settings, then the image, which matches SHA256SUMS.
           curl -fsS "$server/install?mac=$one&serial=10000000ad0e968c" -o install.json
           # Device 1's agent is off: its user-data is Imager's, without write_files.
+          # Its Wi-Fi country goes on cmdline.txt, as Imager appends it.
           jq -e --arg token "$token" '.token == $token and .disk == "sd" and
             (.cloud_init | keys) == ["network-config", "user-data"] and
-            (.cloud_init["user-data"] | contains("write_files") | not)' install.json
+            (.cloud_init["user-data"] | contains("write_files") | not) and
+            .cmdline_append == " cfg80211.ieee80211_regdom=DE"' install.json
           url=$(jq -r .image.url install.json)
           [[ $url == /images/*/pi-forge-nixos-ao-rpi4.img.xz?mac=$one ]]
           curl -fsS "$server$url" -o pi-forge-nixos-ao-rpi4.img.xz

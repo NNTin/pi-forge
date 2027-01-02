@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
 """Imager's own generator as the reference for imager_cloudinit (pi-forge#111).
 
-    imager_reference.py ORACLE [--cases FILE] [--fixture DIR]
+    imager_reference.py ORACLE [--cases FILE] [--fixture DIR] [--golden DIR]
 
 ORACLE is the harness of shared/imager-oracle/, built from the rpi-imager
 commit that shared/pins.json pins: Imager's CustomisationGenerator, compiled
 as it is. This runs it on
 
   - every case of shared/imager-oracle/cases.json, for both cloud-init
-    formats (cloudinit-rpi and cloudinit), and
+    formats (cloudinit-rpi and cloudinit) or those the case names, and
   - every device of the golden files' fixture
     (shared/testdata/netinstall/devices.yaml), for its image's format,
 
 and fails, printing a diff, unless for each the files Imager writes are
-byte for byte those of imager_cloudinit.files and, for a device, its golden
-files in expected/HOSTNAME/. The settings reach Imager through
+byte for byte those of imager_cloudinit.files, and what Imager appends to
+cmdline.txt that of imager_cloudinit.cmdline_append. The cloud-init files
+of a device must be its golden files in expected/HOSTNAME/ too, and those
+of a golden case of the cases file its golden files in
+shared/testdata/imager/expected/NAME/. The settings reach Imager through
 imager_settings.imager_customization, so a wrong mapping fails too.
 
 It also has Imager hash each password of the cases' "hashes" and checks
@@ -44,9 +47,16 @@ import netinstall_devices
 HERE = Path(__file__).resolve().parent
 CASES = HERE / "imager-oracle" / "cases.json"
 FIXTURE = HERE / "testdata" / "netinstall"
-# The harness writes these, each only when Imager writes it.
-FILE_NAMES = ("user-data", "network-config")
+# The golden files of the cases file's golden cases, in expected/NAME/.
+GOLDEN = HERE / "testdata" / "imager"
+# The files Imager writes to the boot partition, and what it appends to
+# cmdline.txt; the harness writes each only when Imager writes it.
+CLOUD_INIT_FILES = ("user-data", "network-config")
+CMDLINE_APPEND = "cmdline-append"
+FILE_NAMES = CLOUD_INIT_FILES + (CMDLINE_APPEND,)
 SETTINGS_FIELDS = {field.name: field.type for field in fields(imager_cloudinit.Settings)}
+# How a cases file writes each type of a field of Settings.
+JSON_TYPES = {str: (str, "a string"), bool: (bool, "true or false"), tuple: (list, "a list of strings")}
 # A case's name: a directory name of the harness's output.
 NAME = re.compile(r"[a-z0-9][a-z0-9-]*")
 # The hash of both algorithms: 32 bytes, encoded as 43 characters.
@@ -69,6 +79,17 @@ class Case:
 
 
 @dataclass(frozen=True)
+class Entry:
+    """A case of the cases file."""
+
+    settings: imager_cloudinit.Settings
+    # The formats it runs for: both, unless the case names them.
+    init_formats: tuple = imager_cloudinit.INIT_FORMATS
+    # Whether its files are golden files, in GOLDEN/expected/NAME/.
+    golden: bool = False
+
+
+@dataclass(frozen=True)
 class Hash:
     name: str
     password: str
@@ -83,17 +104,20 @@ def _settings(value, where):
         raise Invalid(f"{where}: {', '.join(unknown)} is no field of imager_cloudinit.Settings")
     settings = {}
     for name, item in value.items():
-        if name == "ssh_keys":
-            if not isinstance(item, list) or not all(isinstance(key, str) for key in item):
-                raise Invalid(f"{where}: ssh_keys must be a list of strings")
-            item = tuple(item)
-        elif name == "passwordless_sudo":
-            if not isinstance(item, bool):
-                raise Invalid(f"{where}: passwordless_sudo must be true or false")
-        elif not isinstance(item, str):
-            raise Invalid(f"{where}: {name} must be a string")
-        settings[name] = item
+        json_type, described = JSON_TYPES[SETTINGS_FIELDS[name]]
+        # bool is an int, but no str or list: isinstance is enough.
+        if not isinstance(item, json_type) or (json_type is list and not all(isinstance(i, str) for i in item)):
+            raise Invalid(f"{where}: {name} must be {described}")
+        settings[name] = tuple(item) if json_type is list else item
     return imager_cloudinit.Settings(**settings)
+
+
+def _init_formats(value, where):
+    if (not isinstance(value, list) or not value or len(set(value)) != len(value)
+            or not set(value) <= set(imager_cloudinit.INIT_FORMATS)):
+        raise Invalid(f"{where}: init_formats must list some of {', '.join(imager_cloudinit.INIT_FORMATS)}")
+    # In the order of INIT_FORMATS.
+    return tuple(fmt for fmt in imager_cloudinit.INIT_FORMATS if fmt in value)
 
 
 def _name(value, where, seen):
@@ -113,16 +137,24 @@ def _entries(document, key):
 
 
 def load_cases(path=CASES):
-    """(the cases' settings by name, the hashes) of a cases file."""
+    """(the cases' entries by name, the hashes) of a cases file."""
     document = json.loads(Path(path).read_text(encoding="utf-8"))
     if not isinstance(document, dict) or set(document) - {"comment", "cases", "hashes"}:
         raise Invalid("the cases file holds comment, cases and hashes")
     cases, seen = {}, set()
     for index, entry in enumerate(_entries(document, "cases")):
         where = f"cases[{index}]"
-        if set(entry) != {"name", "settings"}:
-            raise Invalid(f"{where}: a case holds a name and settings")
-        cases[_name(entry["name"], where, seen)] = _settings(entry["settings"], where)
+        if not {"name", "settings"} <= set(entry) <= {"name", "settings", "init_formats", "golden"}:
+            raise Invalid(f"{where}: a case holds a name and settings, and may hold init_formats and golden")
+        init_formats = imager_cloudinit.INIT_FORMATS
+        if "init_formats" in entry:
+            init_formats = _init_formats(entry["init_formats"], where)
+        golden = entry.get("golden", False)
+        if not isinstance(golden, bool):
+            raise Invalid(f"{where}: golden must be true or false")
+        if golden and len(init_formats) != 1:
+            raise Invalid(f"{where}: a golden case names the one init_format of its golden files")
+        cases[_name(entry["name"], where, seen)] = Entry(_settings(entry["settings"], where), init_formats, golden)
     hashes, seen = [], set()
     for index, entry in enumerate(_entries(document, "hashes")):
         where = f"hashes[{index}]"
@@ -134,10 +166,11 @@ def load_cases(path=CASES):
     return cases, hashes
 
 
-def matrix(cases):
-    """Each case for both cloud-init formats."""
-    return [Case(f"{name}.{init_format}", init_format, settings)
-            for name, settings in cases.items() for init_format in imager_cloudinit.INIT_FORMATS]
+def matrix(cases, golden=GOLDEN):
+    """Each case for each of its cloud-init formats."""
+    return [Case(f"{name}.{init_format}", init_format, entry.settings,
+                 Path(golden) / "expected" / name if entry.golden else None)
+            for name, entry in cases.items() for init_format in entry.init_formats]
 
 
 def golden_cases(fixture=FIXTURE):
@@ -158,13 +191,18 @@ def oracle_input(cases, hashes):
     }
 
 
-def _read_files(directory):
-    """{file name: bytes} of a directory of cloud-init files."""
+def _read_files(directory, names=FILE_NAMES):
+    """{file name: bytes} of a directory of the files names lists."""
     found = {path.name: path.read_bytes() for path in Path(directory).iterdir()}
-    unexpected = sorted(set(found) - set(FILE_NAMES))
+    unexpected = sorted(set(found) - set(names))
     if unexpected:
-        raise RuntimeError(f"{directory} holds {', '.join(unexpected)}, which is no cloud-init file")
+        raise RuntimeError(f"{directory} holds {', '.join(unexpected)}, which is no file Imager writes")
     return found
+
+
+def cloud_init_files(files):
+    """Of {file name: bytes}, the cloud-init files: what golden files hold."""
+    return {name: data for name, data in files.items() if name in CLOUD_INIT_FILES}
 
 
 def run_oracle(oracle, cases, hashes, workdir):
@@ -186,9 +224,14 @@ def run_oracle(oracle, cases, hashes, workdir):
 
 
 def port_files(case):
-    """{file name: bytes} that pi-forge's port writes for a case."""
-    return {name: text.encode("utf-8")
-            for name, text in imager_cloudinit.files(case.settings, case.init_format).items()}
+    """{file name: bytes} that pi-forge's port writes for a case, with what
+    it appends to cmdline.txt as CMDLINE_APPEND."""
+    files = {name: text.encode("utf-8")
+             for name, text in imager_cloudinit.files(case.settings, case.init_format).items()}
+    append = imager_cloudinit.cmdline_append(case.settings, case.init_format)
+    if append:
+        files[CMDLINE_APPEND] = append.encode("utf-8")
+    return files
 
 
 def _visible(line):
@@ -264,17 +307,18 @@ def hash_problems(item, result):
     return problems
 
 
-def check(oracle, cases_path=CASES, fixture=FIXTURE):
+def check(oracle, cases_path=CASES, fixture=FIXTURE, golden=GOLDEN):
     """(the problems, how many cases and hashes were checked)."""
     cases, hashes = load_cases(cases_path)
-    every_case = matrix(cases) + golden_cases(fixture)
+    every_case = matrix(cases, golden) + golden_cases(fixture)
     with tempfile.TemporaryDirectory(prefix="imager-reference-") as workdir:
         imager, hashed = run_oracle(oracle, every_case, hashes, workdir)
     problems = []
     for case in every_case:
         problems += differences(case.name, imager[case.name], port_files(case), "imager", "imager_cloudinit")
         if case.golden is not None:
-            problems += differences(case.name, imager[case.name], _read_files(case.golden), "imager",
+            problems += differences(case.name, cloud_init_files(imager[case.name]),
+                                    _read_files(case.golden, CLOUD_INIT_FILES), "imager",
                                     f"expected/{case.golden.name}")
     for item in hashes:
         problems += hash_problems(item, hashed[item.name])
@@ -286,8 +330,9 @@ def main(argv=None):
     parser.add_argument("oracle", type=Path, help="the harness built from shared/imager-oracle")
     parser.add_argument("--cases", type=Path, default=CASES)
     parser.add_argument("--fixture", type=Path, default=FIXTURE)
+    parser.add_argument("--golden", type=Path, default=GOLDEN)
     args = parser.parse_args(argv)
-    problems, case_count, hash_count = check(args.oracle, args.cases, args.fixture)
+    problems, case_count, hash_count = check(args.oracle, args.cases, args.fixture, args.golden)
     for problem in problems:
         print(problem, end="\n\n")
     if problems:

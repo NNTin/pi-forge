@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 )
@@ -47,6 +49,34 @@ func WriteCloudInit(dir string, install *Install) error {
 		if err := writeSynced(path, []byte(install.CloudInit[name])); err != nil {
 			return fmt.Errorf("cannot write %s to the boot partition: %w", name, err)
 		}
+	}
+	return nil
+}
+
+// CmdlineFile is the kernel command line on the boot partition.
+const CmdlineFile = "cmdline.txt"
+
+// asciiSpace is what QByteArray::trimmed takes off both ends.
+const asciiSpace = " \t\n\v\f\r"
+
+// AppendCmdline appends the install's kernel parameters to cmdline.txt on
+// the mounted boot partition, as Raspberry Pi Imager's
+// DownloadThread::_customizeImage does: the file without the white space
+// at its ends, then the parameters, with no newline. A boot partition
+// without cmdline.txt gets one with the parameters alone, as Imager reads a
+// missing file as empty. Nothing to append leaves the file alone.
+func AppendCmdline(dir string, install *Install) error {
+	if install.CmdlineAppend == "" {
+		return nil
+	}
+	path := filepath.Join(dir, CmdlineFile)
+	current, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("cannot read %s on the boot partition: %w", CmdlineFile, err)
+	}
+	line := append(bytes.Trim(current, asciiSpace), install.CmdlineAppend...)
+	if err := writeSynced(path, line); err != nil {
+		return fmt.Errorf("cannot write %s to the boot partition: %w", CmdlineFile, err)
 	}
 	return nil
 }

@@ -15,7 +15,10 @@
 // network-config, each only when Imager writes it, as
 // ImageWriter::_applyCloudInitCustomisationFromSettings and
 // DownloadThread::_customizeImage do: user-data with the "#cloud-config"
-// line that _customizeImage puts in front of it. For each hash it writes
+// line that _customizeImage puts in front of it. cmdline-append holds what
+// _applyCloudInitCustomisationFromSettings has _customizeImage append to
+// cmdline.txt for the Wi-Fi country, when it appends anything. For each
+// hash it writes
 // cryptPassword's hash, and whether osUsesYescrypt, to
 // OUTPUT-DIRECTORY/hashes.json.
 //
@@ -131,6 +134,17 @@ void writeCase(const QJsonObject& object, const QString& where, const QDir& case
         writeFile(dir.filePath(QStringLiteral("user-data")), QByteArray("#cloud-config\n") + userData);
     if (!networkConfig.isEmpty())
         writeFile(dir.filePath(QStringLiteral("network-config")), networkConfig);
+
+    // As _applyCloudInitCustomisationFromSettings builds cmdlineAppend: only
+    // when there is something to customise, and for a Wi-Fi country that
+    // sanitisedCountryCode keeps.
+    if (!userData.isEmpty() || !networkConfig.isEmpty()) {
+        const QString wifiCountry = settings.value(QStringLiteral("recommendedWifiCountry")).toString().trimmed();
+        const QString regdom = CustomisationGenerator::sanitisedCountryCode(wifiCountry);
+        if (!wifiCountry.isEmpty() && !regdom.isEmpty())
+            writeFile(dir.filePath(QStringLiteral("cmdline-append")),
+                      QByteArray(" ") + QByteArray("cfg80211.ieee80211_regdom=") + regdom.toUtf8());
+    }
 }
 
 QJsonObject hashOf(const QJsonObject& object, const QString& where)

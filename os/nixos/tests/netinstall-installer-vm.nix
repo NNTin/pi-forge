@@ -11,9 +11,10 @@
 { hostPkgs, nodes, ... }:
 let
   # A release image in small: an MBR with a FAT boot partition, which holds
-  # the image's own meta-data, and a second partition of pseudo-random
-  # bytes, compressed as images.yml compresses the images (xz -6, CRC64) in
-  # blocks of 1 MiB, so that the installer's xzcat decodes several.
+  # the image's own meta-data and cmdline.txt, and a second partition of
+  # pseudo-random bytes, compressed as images.yml compresses the images
+  # (xz -6, CRC64) in blocks of 1 MiB, so that the installer's xzcat decodes
+  # several.
   testImage =
     hostPkgs.runCommand "pi-forge-installer-test-image"
       {
@@ -35,7 +36,8 @@ let
         EOF
         mkfs.vfat -C -n FIRMWARE -i 55550001 boot.img 8192
         echo "instance-id: pi-forge-test-image" >meta-data
-        mcopy -i boot.img meta-data ::
+        echo "console=serial0,115200 console=tty1 root=PARTUUID=55550001-02 rootwait" >cmdline.txt
+        mcopy -i boot.img meta-data cmdline.txt ::
         dd if=boot.img of=image.img bs=1M seek=1 conv=notrunc status=none
         python3 -c 'import random, sys; sys.stdout.buffer.write(random.Random(55).randbytes(15 << 20))' |
           dd of=image.img bs=1M seek=9 conv=notrunc status=none
@@ -108,6 +110,9 @@ in
     mib = 1 << 20
 
     USER_DATA = "#cloud-config\nhostname: netinstall-test\n"
+    CMDLINE = "console=serial0,115200 console=tty1 root=PARTUUID=55550001-02 rootwait"
+    # What Imager appends to cmdline.txt for a Wi-Fi country (pi-forge#112).
+    REGULATORY_DOMAIN = " cfg80211.ieee80211_regdom=DE"
     NETWORK_CONFIG = "network:\n  version: 2\n  ethernets:\n    eth0:\n      dhcp4: true\n"
 
     pod.start()
@@ -158,7 +163,7 @@ in
             check=True, capture_output=True, text=True, env={"MTOOLS_SKIP_CHECK": "1"},
         ).stdout
 
-    def install_settings(disk, **image):
+    def install_settings(disk, cmdline_append="", **image):
         return {
             "token": f"token-{disk}",
             "image": {
@@ -169,6 +174,7 @@ in
             },
             "disk": disk,
             "cloud_init": {"user-data": USER_DATA, "network-config": NETWORK_CONFIG},
+            "cmdline_append": cmdline_append,
         }
 
     def set_installs(installs):
@@ -212,12 +218,12 @@ in
         failed = re.search(r"INSTALL FAILED: (.*)", machine.get_console_log())
         return failed.group(1).strip() if failed else None
 
-    def expect_install(target, other, disk):
+    def expect_install(target, other, disk, cmdline_append=""):
         """Installs onto target; other must stay blank."""
         machine, mac = (
             boot_installer(sd=target, usb=[other]) if disk == "sd" else boot_installer(sd=other, usb=[target])
         )
-        set_installs({mac: install_settings(disk)})
+        set_installs({mac: install_settings(disk, cmdline_append)})
         machine.start()
         reason = outcome(machine)
         assert reason is None, f"the install failed: {reason}"
@@ -228,6 +234,11 @@ in
         assert fat_file(target, "network-config") == NETWORK_CONFIG
         # The image's own meta-data stays.
         assert fat_file(target, "meta-data") == "instance-id: pi-forge-test-image\n"
+        # As Imager writes it: trimmed, the parameter appended, no newline;
+        # without one, the image's own.
+        cmdline = fat_file(target, "cmdline.txt")
+        expected = CMDLINE + cmdline_append if cmdline_append else CMDLINE + "\n"
+        assert cmdline == expected, f"cmdline.txt is {cmdline!r}, not {expected!r}"
         assert is_blank(other), f"{other} was written"
         sent = reports()
         assert [r["path"] for r in sent] == ["/install/done"], sent
@@ -260,7 +271,7 @@ in
             assert is_blank(path), f"{path} was written"
 
     with subtest("installs onto the USB drive and leaves the SD card alone"):
-        expect_install(blank("usb1.img", 64), blank("sd1.img", 64), "usb")
+        expect_install(blank("usb1.img", 64), blank("sd1.img", 64), "usb", REGULATORY_DOMAIN)
 
     with subtest("installs onto the SD card and leaves the USB drive alone"):
         expect_install(blank("sd2.img", 64), blank("usb2.img", 64), "sd")

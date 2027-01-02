@@ -168,10 +168,16 @@ func writeBootFiles(config Config, disk Disk, install *Install, logf func(string
 		return err
 	}
 	writeErr := WriteCloudInit(config.Boot, install)
+	if writeErr == nil {
+		writeErr = AppendCmdline(config.Boot, install)
+	}
 	if err := errors.Join(writeErr, Unmount(config.Boot)); err != nil {
 		return err
 	}
 	logf("wrote %s to %s", strings.Join(install.CloudInitNames(), ", "), boot)
+	if install.CmdlineAppend != "" {
+		logf("appended the Wi-Fi country's regulatory domain to %s", CmdlineFile)
+	}
 	return nil
 }
 
