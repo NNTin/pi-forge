@@ -22,12 +22,20 @@ For each setting the registry holds:
   - an explanation, its default, and its effect on Raspberry Pi OS and on
     NixOS;
   - its status: supported, excluded (with the reason) or unported (known,
-    not supported yet).
+    not supported yet);
+  - its port: the field of imager_cloudinit.Settings that renders it. A
+    setting is supported exactly when imager_cloudinit renders it; until
+    then it is unported, and the page and the server say so.
+
+A capability's status follows from the settings it gates: supported when it
+gates a supported setting, excluded for the two exclusions, and unported
+otherwise.
 
 offer() answers "which settings, for this manifest entry": given its
 init_format, its OS capabilities and the device's capabilities, it reports
 each setting as offered, excluded, not offered or not supported yet, each
-with a reason, and each capability as supported, excluded or unknown.
+with a reason, and each capability as supported, excluded, unported or
+unknown.
 """
 from dataclasses import dataclass
 
@@ -43,8 +51,7 @@ STATUSES = (SUPPORTED, EXCLUDED, UNPORTED)
 
 # Secrecy: what the page and the device view may show of a setting's value.
 SHOWN = "shown"
-# Only whether it is set, or for SSH keys their fingerprints. A setting whose
-# field is a secret's (the open network, of wifi.password) is a fact too.
+# Only whether it is set, or for SSH keys their fingerprints.
 FACT = "fact"
 # Never shown, pre-filled, returned or logged: it is only ever written.
 WRITE_ONLY = "write_only"
@@ -88,7 +95,7 @@ NOT_CUSTOMISED = ("", "none")
 # rpi: section, for the interfaces page.
 CC_RPI = RASPBERRY_PI_OS
 
-# ------------------------------------------------------------ capabilities
+# ----------------------------------------- capability sides and exclusions
 
 OS = "os"
 DEVICE = "device"
@@ -109,42 +116,6 @@ EXCLUSIONS = {
 }
 
 
-@dataclass(frozen=True)
-class Capability:
-    name: str
-    # OS: an os_list entry's capabilities; DEVICE: an imager.devices entry's.
-    side: str
-    status: str
-    explanation: str
-    reason: str = ""
-
-
-def _capabilities(side, entries):
-    return {name: Capability(name, side, status, explanation, EXCLUSIONS.get(name, ""))
-            for name, status, explanation in entries}
-
-
-OS_CAPABILITIES = _capabilities(OS, (
-    ("passwordless_sudo", SUPPORTED, "the image honours Imager's passwordless sudo choice"),
-    ("user_required", SUPPORTED, "the image needs a user name and a password to be written"),
-    ("i2c", SUPPORTED, "the image can turn on I2C"),
-    ("spi", SUPPORTED, "the image can turn on SPI"),
-    ("onewire", SUPPORTED, "the image can turn on 1-Wire"),
-    ("serial", SUPPORTED, "the image can turn on the serial port and console"),
-    ("usb_otg", SUPPORTED, "the image can make the USB port a USB gadget"),
-    ("secure_boot", EXCLUDED, "the image supports Imager's secure boot signing"),
-    ("rpi_connect", EXCLUDED, "the image supports Raspberry Pi Connect"),
-))
-DEVICE_CAPABILITIES = _capabilities(DEVICE, (
-    ("i2c", SUPPORTED, "the board has I2C"),
-    ("spi", SUPPORTED, "the board has SPI"),
-    ("onewire", SUPPORTED, "the board has 1-Wire"),
-    ("serial", SUPPORTED, "the board has a serial port"),
-    ("serial_on_console_only", SUPPORTED,
-     "the board can put the serial console on the port without the UART (Imager's \"Console\" mode)"),
-    ("usb_otg", SUPPORTED, "the board's USB port can be a USB gadget"),
-))
-CAPABILITIES = {OS: OS_CAPABILITIES, DEVICE: DEVICE_CAPABILITIES}
 
 # ------------------------------------------------------------- the gating
 
@@ -216,8 +187,11 @@ class Setting:
     default: str
     raspberry_pi_os: str
     nixos: str
-    status: str = SUPPORTED
+    status: str = UNPORTED
     reason: str = ""
+    # The field of imager_cloudinit.Settings that renders it; empty until
+    # it is ported.
+    port: str = ""
 
 
 BOTH = PI_FORGE_FORMATS
@@ -247,7 +221,7 @@ SERIAL_CHOICES = (
 
 _SETTINGS = (
     Setting(
-        name="hostname", label="Hostname", page="HostnameCustomizationStep", imager_keys=("hostname",),
+        name="hostname", status=SUPPORTED, port="hostname", label="Hostname", page="HostnameCustomizationStep", imager_keys=("hostname",),
         gate=EVERY, init_formats=BOTH,
         field=Field(TEXT, (
             "Imager: a letter or digit, then up to 62 letters, digits and hyphens",
@@ -261,7 +235,7 @@ _SETTINGS = (
         nixos="cloud-init's update_hostname writes /etc/hostname, which hostnamed and avahi publish",
     ),
     Setting(
-        name="timezone", label="Time zone", page="LocaleCustomizationStep", imager_keys=("timezone",),
+        name="timezone", status=SUPPORTED, port="timezone", label="Time zone", page="LocaleCustomizationStep", imager_keys=("timezone",),
         gate=EVERY, init_formats=BOTH,
         field=Field(TEXT, ("a tz database name such as Europe/Berlin",)),
         secrecy=SHOWN, devices_field="timezone", rollout_field="timezone",
@@ -271,7 +245,7 @@ _SETTINGS = (
         nixos="cloud-init sets /etc/localtime on first boot, which NixOS leaves mutable and keeps",
     ),
     Setting(
-        name="keyboard", label="Keyboard layout", page="LocaleCustomizationStep", imager_keys=("keyboard",),
+        name="keyboard", status=SUPPORTED, port="keyboard", label="Keyboard layout", page="LocaleCustomizationStep", imager_keys=("keyboard",),
         gate=EVERY, init_formats=BOTH,
         field=Field(TEXT, ("an XKB layout name such as de or us",)),
         secrecy=SHOWN, devices_field="keyboard", rollout_field="keyboard",
@@ -281,7 +255,7 @@ _SETTINGS = (
         nixos="the console keymap and the X layout, set on first boot and kept across reboots",
     ),
     Setting(
-        name="user_name", label="User name", page="UserCustomizationStep", imager_keys=("sshUserName",),
+        name="user_name", status=SUPPORTED, port="user", label="User name", page="UserCustomizationStep", imager_keys=("sshUserName",),
         gate=EVERY, init_formats=BOTH,
         field=Field(TEXT, (
             "Imager: a lower-case letter or _ first, then lower-case letters, digits, _ and -",
@@ -295,7 +269,7 @@ _SETTINGS = (
               "networkmanager, ...)",
     ),
     Setting(
-        name="password", label="Login password", page="UserCustomizationStep", imager_keys=("sshUserPassword",),
+        name="password", status=SUPPORTED, port="password_hash", label="Login password", page="UserCustomizationStep", imager_keys=("sshUserPassword",),
         gate=EVERY, init_formats=BOTH,
         field=Field(SECRET, (
             "typed twice, and stored only as its crypt(3) hash",
@@ -309,7 +283,7 @@ _SETTINGS = (
         nixos="cloud-init sets the user's password hash and unlocks the account (lock_passwd: false)",
     ),
     Setting(
-        name="passwordless_sudo", label="Passwordless sudo", page="UserCustomizationStep",
+        name="passwordless_sudo", status=SUPPORTED, port="passwordless_sudo", label="Passwordless sudo", page="UserCustomizationStep",
         imager_keys=("passwordlessSudo",), gate=Gate(OS_CAPABILITY, "passwordless_sudo"), init_formats=BOTH,
         field=Field(BOOLEAN, ("true or false",)),
         secrecy=SHOWN, devices_field="passwordless_sudo", rollout_field="passwordless_sudo",
@@ -331,7 +305,7 @@ _SETTINGS = (
         nixos="on: sshd runs, reachable from the LAN only; off: sshd doesn't start",
     ),
     Setting(
-        name="ssh_authorized_keys", label="SSH public keys", page="RemoteAccessStep",
+        name="ssh_authorized_keys", status=SUPPORTED, port="ssh_keys", label="SSH public keys", page="RemoteAccessStep",
         imager_keys=("sshAuthorizedKeys",), gate=EVERY, init_formats=BOTH,
         field=Field(KEYS, (
             "one OpenSSH public key per line: ssh-ed25519, ssh-rsa, ecdsa-sha2-nistp256/384/521, "
@@ -355,7 +329,7 @@ _SETTINGS = (
         nixos="on: sshd accepts the user's password; root login stays off",
     ),
     Setting(
-        name="wifi_ssid", label="Wi-Fi network", page="WifiCustomizationStep",
+        name="wifi_ssid", status=SUPPORTED, port="wifi_ssid", label="Wi-Fi network", page="WifiCustomizationStep",
         imager_keys=("wifiSSID", "wifiConfigured"), gate=EVERY, init_formats=BOTH,
         field=Field(TEXT, ("1 to 32 bytes, without control characters",)),
         secrecy=SHOWN, devices_field="wifi.ssid", rollout_field="wifi.ssid",
@@ -365,7 +339,7 @@ _SETTINGS = (
         nixos="pi-forge-network turns network-config into a NetworkManager connection",
     ),
     Setting(
-        name="wifi_password", label="Wi-Fi passphrase", page="WifiCustomizationStep",
+        name="wifi_password", status=SUPPORTED, port="wifi_password", label="Wi-Fi passphrase", page="WifiCustomizationStep",
         imager_keys=("wifiPassword",), gate=EVERY, init_formats=BOTH,
         field=Field(SECRET, (
             "8 to 63 printable ASCII characters, or a key of 64 hex digits",
@@ -378,18 +352,19 @@ _SETTINGS = (
         nixos="NetworkManager joins the network with it (WPA-PSK, or SAE with WPA3-only)",
     ),
     Setting(
-        name="wifi_open", label="Open Wi-Fi network", page="WifiCustomizationStep",
+        name="wifi_open", status=SUPPORTED, port="wifi_password", label="Open Wi-Fi network", page="WifiCustomizationStep",
         imager_keys=("wifiMode",), gate=EVERY, init_formats=BOTH,
-        field=Field(BOOLEAN, ("a network without a passphrase: wifi.password left out",)),
-        # Only whether wifi.password is set: the field is the passphrase's.
-        secrecy=FACT, devices_field="wifi.password", rollout_field="wifi.password",
+        field=Field(BOOLEAN, ("true or false", "true: the network has no passphrase, and wifi.password is left out")),
+        # A field of its own: one field never has two secrecies, and
+        # wifi.password is the passphrase's, which is write-only.
+        secrecy=SHOWN, devices_field="wifi.open", rollout_field="wifi.open",
         explanation="The network has no passphrase (Imager's wifiMode open).",
         default="off: the network has a passphrase",
         raspberry_pi_os="NetworkManager joins the network without a passphrase",
         nixos="NetworkManager joins the network without a passphrase",
     ),
     Setting(
-        name="wifi_country", label="Wi-Fi country", page="LocaleCustomizationStep",
+        name="wifi_country", status=SUPPORTED, port="wifi_country", label="Wi-Fi country", page="LocaleCustomizationStep",
         imager_keys=("recommendedWifiCountry",), gate=EVERY, init_formats=BOTH,
         field=Field(TEXT, ("a two-letter country code such as DE",)),
         secrecy=SHOWN, devices_field="wifi.country", rollout_field="wifi.country",
@@ -476,6 +451,65 @@ _SETTINGS = (
 )
 SETTINGS = {setting.name: setting for setting in _SETTINGS}
 
+# ------------------------------------------------------------ capabilities
+
+@dataclass(frozen=True)
+class Capability:
+    name: str
+    # OS: an os_list entry's capabilities; DEVICE: an imager.devices entry's.
+    side: str
+    status: str
+    explanation: str
+    reason: str = ""
+
+
+def _gated(side):
+    """{capability: the statuses of the settings and choices it gates} of a side."""
+    sides = {OS_CAPABILITY: (OS,), DEVICE_CAPABILITY: (DEVICE,), DEVICE_AND_OS_CAPABILITY: (OS, DEVICE)}
+    gated = {}
+    for setting in SETTINGS.values():
+        gates = [setting.gate] + [choice.gate for choice in setting.field.choices if choice.gate]
+        for gate in gates:
+            if side in sides.get(gate.rule, ()):
+                gated.setdefault(gate.capability, set()).add(setting.status)
+    return gated
+
+
+def _capabilities(side, entries):
+    gated = _gated(side)
+
+    def status(name):
+        if name in EXCLUSIONS:
+            return EXCLUDED
+        return SUPPORTED if SUPPORTED in gated.get(name, ()) else UNPORTED
+
+    return {name: Capability(name, side, status(name), explanation, EXCLUSIONS.get(name, ""))
+            for name, explanation in entries}
+
+
+OS_CAPABILITIES = _capabilities(OS, (
+    ("passwordless_sudo", "the image honours Imager's passwordless sudo choice"),
+    ("user_required", "the image needs a user name and a password to be written"),
+    ("i2c", "the image can turn on I2C"),
+    ("spi", "the image can turn on SPI"),
+    ("onewire", "the image can turn on 1-Wire"),
+    ("serial", "the image can turn on the serial port and console"),
+    ("usb_otg", "the image can make the USB port a USB gadget"),
+    ("secure_boot", "the image supports Imager's secure boot signing"),
+    ("rpi_connect", "the image supports Raspberry Pi Connect"),
+))
+DEVICE_CAPABILITIES = _capabilities(DEVICE, (
+    ("i2c", "the board has I2C"),
+    ("spi", "the board has SPI"),
+    ("onewire", "the board has 1-Wire"),
+    ("serial", "the board has a serial port"),
+    ("serial_on_console_only",
+     "the board can put the serial console on the port without the UART (Imager's \"Console\" mode)"),
+    ("usb_otg", "the board's USB port can be a USB gadget"),
+))
+CAPABILITIES = {OS: OS_CAPABILITIES, DEVICE: DEVICE_CAPABILITIES}
+
+
 # Keys Imager reads or writes that are no setting of their own, and why
 # pi-forge never gives them.
 UNUSED_KEYS = {
@@ -519,7 +553,7 @@ class SettingOffer:
 class CapabilityOffer:
     name: str
     side: str
-    # SUPPORTED, EXCLUDED or UNKNOWN.
+    # SUPPORTED, EXCLUDED, UNPORTED (known, not supported yet) or UNKNOWN.
     state: str
     reason: str = ""
 
@@ -552,6 +586,9 @@ class Offer:
 
     def unknown_capabilities(self):
         return tuple(capability for capability in self.capabilities if capability.state == UNKNOWN)
+
+    def unported_capabilities(self):
+        return tuple(capability for capability in self.capabilities if capability.state == UNPORTED)
 
 
 def _normalise(capabilities, what):
@@ -606,6 +643,8 @@ def _capability_offer(side, name):
     known = CAPABILITIES[side].get(name)
     if known is None:
         return CapabilityOffer(name, side, UNKNOWN, "not supported yet")
+    if known.status == UNPORTED:
+        return CapabilityOffer(name, side, UNPORTED, "not supported by pi-forge yet")
     return CapabilityOffer(name, side, known.status, known.reason)
 
 

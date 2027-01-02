@@ -1,9 +1,11 @@
 """shared/imager_settings.py: the registry of Imager's settings, and offer()."""
+import contextlib
 import copy
 import dataclasses
 import unittest
 from unittest import mock
 
+import imager_cloudinit
 import imager_contract
 import imager_settings as registry
 from imager_settings import (
@@ -20,6 +22,28 @@ EVERY_FORMAT = (
     "ssh_password_authentication", "wifi_ssid", "wifi_password", "wifi_open", "wifi_country", "wifi_hidden",
     "wifi_wpa3_only",
 )
+
+
+# What imager_cloudinit renders today: the supported settings. #112 ports
+# the rest, and moves each here as it does.
+RENDERED = (
+    "hostname", "timezone", "keyboard", "user_name", "password", "passwordless_sudo", "ssh_authorized_keys",
+    "wifi_ssid", "wifi_password", "wifi_open", "wifi_country",
+)
+
+
+def imager_offered(name):
+    """pi-forge's state for a setting that Imager offers: offered once it is
+    ported, not supported yet before."""
+    return OFFERED if registry.SETTINGS[name].status == SUPPORTED else NOT_SUPPORTED_YET
+
+
+@contextlib.contextmanager
+def ported(*names):
+    """The registry with these settings supported, as once they are ported."""
+    changed = {name: dataclasses.replace(registry.SETTINGS[name], status=SUPPORTED) for name in names}
+    with mock.patch.dict(registry.SETTINGS, changed):
+        yield
 
 
 def states(offer):
@@ -106,20 +130,25 @@ class SnapshotCoverageTest(unittest.TestCase):
                     self.assertTrue(fmt.description.startswith("not used by pi-forge images"))
 
     def test_every_capability_is_classified(self):
-        supported = {"passwordless_sudo", "user_required", "i2c", "spi", "onewire", "serial", "usb_otg"}
-        self.assertEqual({n for n, c in registry.OS_CAPABILITIES.items() if c.status == SUPPORTED}, supported)
-        self.assertEqual({n for n, c in registry.OS_CAPABILITIES.items() if c.status == EXCLUDED},
-                         {"secure_boot", "rpi_connect"})
-        self.assertEqual(
-            {n for n, c in registry.DEVICE_CAPABILITIES.items() if c.status == SUPPORTED},
-            {"i2c", "spi", "onewire", "serial", "serial_on_console_only", "usb_otg"},
-        )
+        def status(capabilities, *statuses):
+            return {n for n, c in capabilities.items() if c.status in statuses}
+
+        # The epic's: every capability but the two exclusions is supported,
+        # once its settings are ported.
+        self.assertEqual(status(registry.OS_CAPABILITIES, SUPPORTED, UNPORTED),
+                         {"passwordless_sudo", "user_required", "i2c", "spi", "onewire", "serial", "usb_otg"})
+        self.assertEqual(status(registry.OS_CAPABILITIES, EXCLUDED), {"secure_boot", "rpi_connect"})
+        self.assertEqual(status(registry.DEVICE_CAPABILITIES, SUPPORTED, UNPORTED),
+                         {"i2c", "spi", "onewire", "serial", "serial_on_console_only", "usb_otg"})
+        # Today: only passwordless sudo gates a setting that is rendered.
+        self.assertEqual(status(registry.OS_CAPABILITIES, SUPPORTED), {"passwordless_sudo"})
+        self.assertEqual(status(registry.DEVICE_CAPABILITIES, SUPPORTED), set())
         for side, capabilities in registry.CAPABILITIES.items():
             for capability in capabilities.values():
                 with self.subTest(side=side, capability=capability.name):
                     self.assertEqual(capability.side, side)
                     self.assertTrue(capability.explanation)
-                    self.assertIn(capability.status, (SUPPORTED, EXCLUDED))
+                    self.assertIn(capability.status, (SUPPORTED, EXCLUDED, UNPORTED))
 
     def test_every_unused_key_says_why(self):
         for key, reason in registry.UNUSED_KEYS.items():
@@ -177,9 +206,14 @@ class ImagerGatingTest(unittest.TestCase):
     src/test/qml/tst_wizard_gating.qml and tst_interfaces_step.qml."""
 
     def assert_states(self, offer, expected):
+        """OFFERED in expected means that Imager offers the setting: pi-forge
+        then offers it when it is ported, and says "not supported yet"
+        before."""
         actual = states(offer)
         for name, state in expected.items():
             with self.subTest(setting=name):
+                if state == OFFERED:
+                    state = imager_offered(name)
                 self.assertEqual(actual[name], state, offer.setting(name).reason)
 
     def test_the_gating_table(self):
@@ -232,7 +266,8 @@ class ImagerGatingTest(unittest.TestCase):
                     with self.subTest(init_format=init_format, setting=name, os=os_caps, device=device_caps):
                         item = registry.offer(init_format, os_caps, device_caps).setting(name)
                         expected = init_format == "cloudinit-rpi" and os_caps and device_caps
-                        self.assertEqual(item.state == OFFERED, bool(expected), item.reason)
+                        self.assertEqual(item.state, imager_offered(name) if expected else NOT_OFFERED,
+                                         item.reason)
                         imager, _ = registry.imager_offers(registry.SETTINGS[name].gate, init_format,
                                                            set(os_caps), set(device_caps))
                         self.assertEqual(imager, bool(expected))
@@ -257,12 +292,13 @@ class ImagerGatingTest(unittest.TestCase):
             ("on the image", ["serial", "serial_on_console_only"], ["serial"], modes),
         )
         for case, os_caps, device_caps, expected in cases:
-            with self.subTest(case=case):
+            with self.subTest(case=case), ported("serial"):
                 item = registry.offer("cloudinit-rpi", os_caps, device_caps).setting("serial")
                 self.assertEqual(item.state, OFFERED)
                 self.assertEqual([choice.value for choice in item.choices], expected)
         # Without serial itself, no mode at all.
-        item = registry.offer("cloudinit-rpi", [], ["serial_on_console_only"]).setting("serial")
+        with ported("serial"):
+            item = registry.offer("cloudinit-rpi", [], ["serial_on_console_only"]).setting("serial")
         self.assertEqual((item.state, item.choices), (NOT_OFFERED, ()))
         imager = {choice.value: choice.imager for choice in registry.SETTINGS["serial"].field.choices}
         self.assertEqual(imager, {"disabled": "Disabled", "default": "Default",
@@ -305,8 +341,9 @@ class ImagerGatingTest(unittest.TestCase):
     def test_capabilities_are_compared_as_imager_compares_them(self):
         # Trimmed and in lower case, on both sides, and duplicates are one.
         offer = registry.offer("cloudinit-rpi", [" I2C", "i2c "], ["I2c"])
-        self.assertEqual(offer.setting("i2c").state, OFFERED)
-        self.assertEqual(capability_states(offer), {(OS, "i2c"): SUPPORTED, (DEVICE, "i2c"): SUPPORTED})
+        self.assertEqual(offer.setting("i2c").state, imager_offered("i2c"))
+        self.assertEqual(capability_states(offer), {(OS, "i2c"): registry.OS_CAPABILITIES["i2c"].status,
+                                                    (DEVICE, "i2c"): registry.DEVICE_CAPABILITIES["i2c"].status})
 
     def test_an_unknown_capability_is_not_supported_yet_and_offers_nothing(self):
         plain = states(registry.offer("cloudinit-rpi", ["passwordless_sudo"], []))
@@ -336,9 +373,68 @@ class ImagerGatingTest(unittest.TestCase):
 
     def test_it_reads_a_manifest_entry_and_a_device(self):
         entry = {"init_format": "cloudinit-rpi", "capabilities": ["i2c"]}
-        self.assertEqual(registry.offer_for_entry(entry, {"capabilities": ["i2c"]}).setting("i2c").state, OFFERED)
+        self.assertEqual(registry.offer_for_entry(entry, {"capabilities": ["i2c"]}).setting("i2c").state,
+                         imager_offered("i2c"))
         self.assertEqual(registry.offer_for_entry(entry).setting("i2c").state, NOT_OFFERED)
         self.assertEqual(registry.offer_for_entry({}).offered(), ())
+
+
+# For each rendered setting: imager_cloudinit.Settings without and with it.
+SAMPLES = {
+    "hostname": ({}, {"hostname": "pi-forge-test"}),
+    "timezone": ({}, {"timezone": "Europe/Berlin"}),
+    "keyboard": ({}, {"keyboard": "de"}),
+    "user_name": ({"password_hash": "$y$j9T$" + "a" * 43}, {"user": "alice", "password_hash": "$y$j9T$" + "a" * 43}),
+    "password": ({"user": "alice"}, {"user": "alice", "password_hash": "$y$j9T$" + "a" * 43}),
+    "passwordless_sudo": ({"user": "alice", "ssh_keys": ("ssh-ed25519 AAAA test",)},
+                          {"user": "alice", "ssh_keys": ("ssh-ed25519 AAAA test",), "passwordless_sudo": True}),
+    "ssh_authorized_keys": ({"user": "alice"}, {"user": "alice", "ssh_keys": ("ssh-ed25519 AAAA test",)}),
+    "wifi_ssid": ({}, {"wifi_ssid": "net", "wifi_country": "DE"}),
+    "wifi_password": ({"wifi_ssid": "net", "wifi_country": "DE"},
+                      {"wifi_ssid": "net", "wifi_country": "DE", "wifi_password": "passphrase"}),
+    # An open network: the same network, without its passphrase.
+    "wifi_open": ({"wifi_ssid": "net", "wifi_country": "DE", "wifi_password": "passphrase"},
+                  {"wifi_ssid": "net", "wifi_country": "DE"}),
+    "wifi_country": ({"wifi_ssid": "net", "wifi_country": "DE"}, {"wifi_ssid": "net", "wifi_country": "FR"}),
+}
+
+
+class RenderedTest(unittest.TestCase):
+    """A setting is supported exactly when imager_cloudinit renders it, so
+    none is offered that the files Imager writes would silently drop."""
+
+    def test_the_supported_settings_are_those_rendered_today(self):
+        self.assertEqual([n for n, s in registry.SETTINGS.items() if s.status == SUPPORTED], list(RENDERED))
+        self.assertEqual(
+            {n for n, s in registry.SETTINGS.items() if s.status == UNPORTED},
+            {"ssh_enabled", "ssh_password_authentication", "wifi_hidden", "wifi_wpa3_only", "i2c", "spi",
+             "onewire", "serial", "usb_gadget", "user_required"},
+        )
+
+    def test_a_setting_has_a_port_exactly_when_it_is_supported(self):
+        fields = {field.name for field in dataclasses.fields(imager_cloudinit.Settings)}
+        for setting in registry.SETTINGS.values():
+            with self.subTest(setting=setting.name):
+                self.assertEqual(bool(setting.port), setting.status == SUPPORTED)
+                if setting.port:
+                    self.assertIn(setting.port, fields)
+
+    def test_everything_the_port_renders_is_a_supported_setting(self):
+        ports = {s.port for s in registry.SETTINGS.values() if s.status == SUPPORTED}
+        self.assertEqual({field.name for field in dataclasses.fields(imager_cloudinit.Settings)}, ports)
+
+    def test_each_supported_setting_changes_the_files_it_is_rendered_in(self):
+        self.assertEqual(set(SAMPLES), set(RENDERED))
+        for name, (without, with_it) in SAMPLES.items():
+            setting = registry.SETTINGS[name]
+            # The sample varies the setting's own field of the port.
+            changed = {field for field in {*without, *with_it} if without.get(field) != with_it.get(field)}
+            self.assertIn(setting.port, changed, name)
+            for init_format in setting.init_formats:
+                with self.subTest(setting=name, init_format=init_format):
+                    before = imager_cloudinit.files(imager_cloudinit.Settings(**without), init_format)
+                    after = imager_cloudinit.files(imager_cloudinit.Settings(**with_it), init_format)
+                    self.assertNotEqual(before, after)
 
 
 class RegistryTest(unittest.TestCase):
@@ -396,8 +492,7 @@ class RegistryTest(unittest.TestCase):
                 "password": "user.password_hash", "passwordless_sudo": "passwordless_sudo",
                 "ssh_enabled": "ssh.enabled", "ssh_authorized_keys": "ssh_authorized_keys",
                 "ssh_password_authentication": "ssh.password_authentication", "wifi_ssid": "wifi.ssid",
-                # An open network is a wifi without a password.
-                "wifi_password": "wifi.password", "wifi_open": "wifi.password", "wifi_country": "wifi.country",
+                "wifi_password": "wifi.password", "wifi_open": "wifi.open", "wifi_country": "wifi.country",
                 "wifi_hidden": "wifi.hidden", "wifi_wpa3_only": "wifi.wpa3_only", "i2c": "interfaces.i2c",
                 "spi": "interfaces.spi", "onewire": "interfaces.onewire", "serial": "interfaces.serial",
                 "usb_gadget": "interfaces.usb_gadget",
@@ -407,22 +502,21 @@ class RegistryTest(unittest.TestCase):
     def test_the_secrets_are_write_only_and_the_keys_a_fact(self):
         secrecy = {name: s.secrecy for name, s in registry.SETTINGS.items()}
         self.assertEqual({n for n, s in secrecy.items() if s == registry.WRITE_ONLY}, {"password", "wifi_password"})
-        self.assertEqual({n for n, s in secrecy.items() if s == registry.FACT}, {"ssh_authorized_keys", "wifi_open"})
+        self.assertEqual({n for n, s in secrecy.items() if s == registry.FACT}, {"ssh_authorized_keys"})
         for setting in registry.SETTINGS.values():
             with self.subTest(setting=setting.name):
                 self.assertEqual(setting.field.kind == registry.SECRET, setting.secrecy == registry.WRITE_ONLY)
 
-    def test_no_field_of_a_secret_is_shown(self):
-        # A consumer that shows each SHOWN setting's value by its field must
-        # never show a write-only one: a setting that shares a secret's field
-        # says only whether it is set.
-        secret_fields = {field for s in registry.SETTINGS.values() if s.secrecy == registry.WRITE_ONLY
-                         for field in (s.devices_field, s.rollout_field)}
-        self.assertEqual(secret_fields, {"user.password_hash", "wifi.password"})
+    def test_no_field_has_two_secrecies(self):
+        # A consumer that shows each shown setting by its field must never
+        # reach a write-only value through another setting of that field.
+        secrecies = {}
         for setting in registry.SETTINGS.values():
-            with self.subTest(setting=setting.name):
-                if {setting.devices_field, setting.rollout_field} & secret_fields:
-                    self.assertIn(setting.secrecy, (registry.WRITE_ONLY, registry.FACT))
+            for field in filter(None, (setting.devices_field, setting.rollout_field)):
+                secrecies.setdefault(field, set()).add(setting.secrecy)
+        self.assertEqual({field: s for field, s in secrecies.items() if len(s) > 1}, {})
+        self.assertEqual(secrecies["wifi.password"], {registry.WRITE_ONLY})
+        self.assertEqual(secrecies["user.password_hash"], {registry.WRITE_ONLY})
 
     def test_the_interfaces_are_for_raspberry_pi_os_only(self):
         for name in INTERFACES:
@@ -456,7 +550,7 @@ class RegistryTest(unittest.TestCase):
                  for s in registry.SETTINGS.values() if s.gate.capability and s.status == SUPPORTED
                  for side in ((registry.OS,) if s.gate.rule == registry.OS_CAPABILITY else (registry.OS, registry.DEVICE))}
         gated |= {(registry.DEVICE, c.gate.capability) for s in registry.SETTINGS.values()
-                  for c in s.field.choices if c.gate}
+                  if s.status == SUPPORTED for c in s.field.choices if c.gate}
         supported = {(side, name) for side, capabilities in registry.CAPABILITIES.items()
                      for name, capability in capabilities.items() if capability.status == SUPPORTED}
         self.assertEqual(supported, gated)
