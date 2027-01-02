@@ -257,7 +257,8 @@ _SETTINGS = (
         explanation="The time zone of the system clock.",
         default="not set: the image keeps its time zone",
         raspberry_pi_os="cloud-init's timezone module sets /etc/localtime and /etc/timezone",
-        nixos="cloud-init sets /etc/localtime on first boot, which NixOS leaves mutable and keeps",
+        nixos="pi-forge-imager sets it with timedatectl on first boot, from the cloud-config cloud-init "
+              "records; NixOS leaves /etc/localtime mutable and keeps it",
     ),
     Setting(
         name="keyboard", status=SUPPORTED, port="keyboard", label="Keyboard layout", page="LocaleCustomizationStep", imager_keys=("keyboard",),
@@ -267,7 +268,9 @@ _SETTINGS = (
         explanation="The layout of a keyboard plugged into the device, on the console and in X.",
         default="not set: the image keeps its layout",
         raspberry_pi_os="cloud-init's keyboard module sets the layout, with model pc105",
-        nixos="the console keymap and the X layout, set on first boot and kept across reboots",
+        nixos="pi-forge-imager writes the console keymap, converted as systemd-localed does, and the X "
+              "layout (XKBLAYOUT, XKBMODEL pc105) to /etc/vconsole.conf on first boot, kept across reboots; "
+              "the images have no X server",
     ),
     Setting(
         name="user_name", status=SUPPORTED, port="user", label="User name", page="UserCustomizationStep", imager_keys=("sshUserName",),
@@ -318,7 +321,8 @@ _SETTINGS = (
         explanation="Whether the device runs an SSH server, on the LAN.",
         default="off",
         raspberry_pi_os="on: Imager's runcmd enables and starts ssh.service; off: sshd stays off",
-        nixos="on: sshd runs, reachable from the LAN only; off: sshd doesn't start",
+        nixos="on: sshd runs, reachable from the LAN only; off: sshd doesn't start (pi-forge-imager reads "
+              "Imager's runcmd and SSH keys)",
     ),
     Setting(
         name="ssh_authorized_keys", status=SUPPORTED, port="ssh_keys", label="SSH public keys", page="RemoteAccessStep",

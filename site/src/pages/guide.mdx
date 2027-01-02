@@ -38,8 +38,10 @@ holds your settings, so keep it private.
 
 <When image="pi-forge-nixos-">
 
-On NixOS images, SSH accepts public keys only, from the Pi's own network. To
-allow other networks, list them in `allowed-subnets` on the boot partition.
+On NixOS images, SSH is reachable from the Pi's own network only. To allow
+other networks, list them in `allowed-subnets` on the boot partition. It accepts
+passwords only if you allow password authentication in Imager, and stays off
+if you don't enable SSH.
 
 </When>
 
