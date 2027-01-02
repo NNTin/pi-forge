@@ -24,20 +24,54 @@ GROUP = "pi-forge-admins"
 POSTS = ("/rollouts/start", "/rollouts/cancel", "/keys/approve", "/keys/reject", "/keys/forget")
 
 
+# How long a request's handler may take to finish after its answer.
+FINISH_TIMEOUT = 10
+
+
+class FinishingServer(Server):
+    """The page's server, counting the connections it has finished handling.
+
+    A handler writes its request log line after the answer, so a client that
+    has read the answer may still be ahead of it (pi-forge#131). ThreadingMixIn
+    calls shutdown_request in the handler's thread once the handler has
+    returned, log line included.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.finished = 0
+        self.finishing = threading.Condition()
+
+    def shutdown_request(self, request):
+        super().shutdown_request(request)
+        with self.finishing:
+            self.finished += 1
+            self.finishing.notify_all()
+
+    def wait_finished(self, count):
+        """Wait until count connections are finished, or fail."""
+        with self.finishing:
+            if not self.finishing.wait_for(lambda: self.finished >= count, timeout=FINISH_TIMEOUT):
+                raise AssertionError(f"the server finished {self.finished} of {count} requests "
+                                     f"within {FINISH_TIMEOUT} seconds")
+
+
 class WebFixture(Fixture):
     def start_server(self):
         self.setup()
         self.app = App(self.control, HOST, GROUP, self.log, csrf=Csrf(b"k" * 32))
-        self.server = Server(("127.0.0.1", 0), self.app)
+        self.server = FinishingServer(("127.0.0.1", 0), self.app)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
         self.answers = []
+        self.connections = 0
 
     def request(self, method, path, headers=None, body=None, user="owner", groups=GROUP):
         """(status, headers, text) of a request with Authentik's headers for
         user and groups (None leaves a header out)."""
         connection = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=10)
+        self.connections += 1
         all_headers = {}
         if user is not None:
             all_headers[control_web.USERNAME] = user
@@ -48,6 +82,9 @@ class WebFixture(Fixture):
         response = connection.getresponse()
         text = response.read().decode()
         connection.close()
+        # One request per connection (HTTP/1.0): once the server has finished
+        # this one, its handler has written the request's log line.
+        self.server.wait_finished(self.connections)
         self.answers.append(text)
         return response.status, dict(response.getheaders()), text
 
