@@ -1,0 +1,23 @@
+cc_raspberry_pi: wait 30 s, not 15 s, for rpi-usb-gadget (pi-forge#114)
+
+Backport of canonical/cloud-init 1d48a14460 ("fix: increase raspberry pi
+usb timeout", cloud-init#6823, for raspberrypi/rpi-imager#1403) to the
+cloud-init 25.2-1~bpo13+1+rpt20 that Raspberry Pi's archive ships.
+`rpi-usb-gadget on -f` can take longer than 15 s at first boot; cloud-init
+then raises TimeoutExpired, which cc_raspberry_pi does not catch, so the
+module fails before it sets the interfaces, and the device does not
+restart to apply the rpi: section. pi-gen applies this with quilt and the
+build fails if it does not apply: drop it when the archive's cloud-init
+has the fix.
+
+--- a/rootfs/usr/lib/python3/dist-packages/cloudinit/config/cc_raspberry_pi.py
++++ b/rootfs/usr/lib/python3/dist-packages/cloudinit/config/cc_raspberry_pi.py
+@@ -57,7 +57,7 @@
+                 "-f",
+             ],
+             capture=False,
+-            timeout=15,
++            timeout=30,
+         )
+ 
+         return True
