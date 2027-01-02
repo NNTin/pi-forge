@@ -85,10 +85,10 @@ in
     )
     public_key = key.with_suffix(".pub").read_text().strip()
     # A test password, hashed as Imager hashes one for a recent release.
-    password = "imager-test-password"
+    test_password = "imager-test-password"
     password_hash = subprocess.run(
         ["${hostPkgs.mkpasswd}/bin/mkpasswd", "--method=yescrypt", "--stdin"],
-        input=password, capture_output=True, text=True, check=True,
+        input=test_password, capture_output=True, text=True, check=True,
     ).stdout.strip()
     user = dict(user="imager-test", password_hash=password_hash, user_required=True)
 
@@ -186,7 +186,7 @@ in
 
     def password_ssh(login):
         return (
-            f"SSHPASS={password} sshpass -e ssh " + ssh_options
+            f"SSHPASS={test_password} sshpass -e ssh " + ssh_options
             + "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "
             "-o PreferredAuthentications=password -o PubkeyAuthentication=no "
             f"{login}@127.0.0.1 id -un"
