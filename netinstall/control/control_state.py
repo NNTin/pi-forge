@@ -11,19 +11,24 @@ and reads and writes
 
     <release>-approvals     ConfigMap  {fingerprint: approved or rejected}
     <release>-rollouts      Secret     {MAC with - for :: {image, channel,
-                                       install_token}}
+                                       install_token, and the settings the
+                                       rollout sets}}
 
 and nothing else: never the device Secret pi-forge-devices, which holds
-password hashes, Wi-Fi settings, SSH keys and install tokens. The formats are
-those of the netinstall server (netinstall/README.md), whose modules this
-one uses to read them.
+password hashes, Wi-Fi passphrases, SSH keys and install tokens. The formats
+are those of the netinstall server (netinstall/README.md), whose modules this
+one uses to read them. It reads the Imager manifest entry of the image a
+rollout installs from the release its channel resolves to, with the server's
+releases.py, for the rollout form (rollout_form, pi-forge#117).
 
 Nothing this module returns holds a secret: no install token or its hash,
 no enrollment proof or its hash, no public key (the page shows keys by
-fingerprint), no password hash and no Wi-Fi setting. A rollout's
-install_token is made here, written to the Secret and never read back into
-anything the page shows: the page tells rollouts apart by the record's
-state only.
+fingerprint), no password hash and no Wi-Fi passphrase. The settings the
+device view shows, the Wi-Fi SSID among them (pi-forge#113), are no secret.
+A rollout's install_token is made here, written to the Secret and never read
+back into anything the page shows: the page tells rollouts apart by the
+record's state only. Of a rollout's settings the page shows the values of
+the shown ones, and only that a passphrase is set.
 
 A rollout, as the page shows it, is
 
@@ -40,7 +45,7 @@ rollout replaces one that is done, failed, superseded or invalid; one that is
 requested, armed or rebooting is cancelled first.
 """
 import base64
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http import HTTPStatus
 import json
 import re
@@ -55,6 +60,8 @@ from install_state import InstallRecord, Refused, record_key
 from kube_api import Conflict, KubernetesError
 import netinstall_devices
 from releases import ReleaseError, list_releases
+import imager_settings
+import rollout_form
 import rollouts
 
 # The images a rollout may install: the four Pi 4 images of the device
@@ -92,9 +99,51 @@ class Names:
     rollouts: str
 
 
+# What the device view holds of the Imager settings (pi-forge#113): each
+# shown setting by its devices.yaml field, and the fact of each other one.
+VIEW_SETTINGS = {path: setting for path, setting in netinstall_devices.SETTING_FIELDS.items()
+                 if setting.secrecy == imager_settings.SHOWN}
+VIEW_FACTS = {setting.fact: setting for setting in netinstall_devices.SETTING_FIELDS.values()
+              if setting.secrecy != imager_settings.SHOWN}
+# An SSH key's fingerprint, as ssh-keygen -l prints it.
+KEY_FINGERPRINT = re.compile(r"SHA256:[A-Za-z0-9+/]{43}")
+
+
+def _view_setting(setting, value):
+    """A shown setting's value of the view, None when it is not set."""
+    kind = setting.field.kind
+    if value is None:
+        return None
+    if kind == imager_settings.BOOLEAN and isinstance(value, bool):
+        return value
+    if kind == imager_settings.CHOICE and value in {choice.value for choice in setting.field.choices}:
+        return value
+    if kind == imager_settings.TEXT and isinstance(value, str):
+        return value
+    raise ValueError(f"{setting.devices_field} is not valid")
+
+
+def _view_fact(setting, value):
+    """A fact of the view: whether it is set, or the SSH keys' fingerprints; None when unknown."""
+    if value is None:
+        return None
+    if setting.field.kind == imager_settings.KEYS:
+        if isinstance(value, list) and all(isinstance(item, str) and KEY_FINGERPRINT.fullmatch(item)
+                                           for item in value):
+            return tuple(value)
+    elif isinstance(value, bool):
+        return value
+    raise ValueError(f"{setting.fact} is not valid")
+
+
 @dataclass(frozen=True)
 class ViewDevice:
-    """A device of the device view; empty strings are unknown (null)."""
+    """A device of the device view; empty strings are unknown (null).
+
+    settings holds every shown Imager setting by its devices.yaml field,
+    such as wifi.ssid, and facts the fact of every other one, such as
+    password_set; None when the view doesn't tell, as a view of before
+    pi-forge#113 doesn't. Fields the page doesn't know are left out."""
 
     hostname: str
     image: str
@@ -102,13 +151,15 @@ class ViewDevice:
     disk: str
     agent: bool
     valid: bool
+    settings: dict = field(default_factory=dict)
+    facts: dict = field(default_factory=dict)
 
     FIELDS = ("hostname", "image", "channel", "disk", "agent", "valid")
 
     @classmethod
     def from_text(cls, text):
         value = json.loads(text)
-        if not isinstance(value, dict) or set(value) != set(cls.FIELDS):
+        if not isinstance(value, dict) or not set(cls.FIELDS) <= set(value):
             raise ValueError("not a device of the view")
         texts = ("hostname", "image", "channel", "disk")
         for name in texts:
@@ -117,7 +168,18 @@ class ViewDevice:
         for name in ("agent", "valid"):
             if not isinstance(value[name], bool):
                 raise ValueError(f"{name} is not true or false")
-        return cls(**{name: value[name] or "" for name in texts}, agent=value["agent"], valid=value["valid"])
+        settings = {}
+        for path, setting in VIEW_SETTINGS.items():
+            top, _, leaf = path.partition(".")
+            item = value.get(top)
+            if leaf:
+                if item is not None and not isinstance(item, dict):
+                    raise ValueError(f"{top} is not a mapping or null")
+                item = (item or {}).get(leaf)
+            settings[path] = _view_setting(setting, item)
+        facts = {name: _view_fact(setting, value.get(name)) for name, setting in VIEW_FACTS.items()}
+        return cls(**{name: value[name] or "" for name in texts}, agent=value["agent"], valid=value["valid"],
+                   settings=settings, facts=facts)
 
 
 def parse_view(configmap, log):
@@ -229,9 +291,9 @@ class RolloutView:
     channel: str
     errors: tuple = ()
     reason: str = ""
-    # Whether the rollout sets the device's Wi-Fi (pi-forge#104): never
-    # its values.
-    wifi: bool = False
+    # ((label, text), ...) of the settings it sets (rollout_form.describe):
+    # the values of the shown ones, never a passphrase or a password.
+    settings: tuple = ()
 
     @property
     def cancellable(self):
@@ -251,17 +313,17 @@ def rollout_view(rollout, recorded):
     values = rollout.values if isinstance(rollout.values, dict) else {}
     image = values.get("image") if isinstance(values.get("image"), str) else ""
     channel = values.get("channel") if isinstance(values.get("channel"), str) else ""
-    wifi = "wifi" in values
+    settings = rollout_form.describe(values)
     if recorded is None or recorded.token_sha256 != rollout.identity:
         # The server has not applied this rollout yet.
-        return RolloutView(REQUESTED, image, channel, wifi=wifi)
+        return RolloutView(REQUESTED, image, channel, settings=settings)
     if recorded.state == rollouts.ARMED and recorded.agent is not None:
         if recorded.agent.result == rollouts.ACCEPTED:
-            return RolloutView(REBOOTING, image, channel, wifi=wifi)
+            return RolloutView(REBOOTING, image, channel, settings=settings)
         return RolloutView(rollouts.ARMED, image, channel, reason=recorded.agent.reason or "no reason given",
-                           wifi=wifi)
+                           settings=settings)
     errors = recorded.errors if recorded.state == rollouts.INVALID else ()
-    return RolloutView(recorded.state, image, channel, errors=tuple(errors), wifi=wifi)
+    return RolloutView(recorded.state, image, channel, errors=tuple(errors), settings=settings)
 
 
 @dataclass(frozen=True)
@@ -300,25 +362,6 @@ class Device:
         device settings."""
         return (image in AO_IMAGES or (self.view is not None and self.view.image in AO_IMAGES)
                 or (self.running is not None and self.running.image in AO_IMAGES))
-
-
-def check_wifi(wifi):
-    """The rollout's wifi value of the page's fields {"ssid", "password",
-    "country"}, as the device settings check it; Refused, without the
-    value, otherwise."""
-    if not isinstance(wifi, dict) or set(wifi) != {"ssid", "password", "country"} \
-            or not all(isinstance(value, str) for value in wifi.values()):
-        raise Refused(HTTPStatus.BAD_REQUEST, "the Wi-Fi fields are not valid")
-    value = {"ssid": wifi["ssid"], "country": wifi["country"].upper()}
-    if wifi["password"]:
-        value["password"] = wifi["password"]
-    try:
-        netinstall_devices.CHECKS["wifi"](value)
-    except netinstall_devices.Invalid as error:
-        name = {"wifi.ssid": "the network name", "wifi.password": "the passphrase",
-                "wifi.country": "the country"}.get(error.path, "the Wi-Fi")
-        raise Refused(HTTPStatus.BAD_REQUEST, f"Wi-Fi: {name} {error}") from None
-    return value
 
 
 def install_reasons(settings_state, view, report, stale=False):
@@ -520,12 +563,28 @@ def published_tags(releases):
     }
 
 
+@dataclass(frozen=True)
+class Confirmation:
+    """A rollout's confirmation: the Device, the image of the release its
+    channel resolves to (releases.ReleaseImage) and the rollout form for
+    that image's manifest entry."""
+
+    device: Device
+    release: object
+    form: rollout_form.Form
+
+
 class Control:
     """Reads the objects and carries out the page's actions. user, in each
-    action, is the person's Authentik username, for the log."""
+    action, is the person's Authentik username, for the log.
 
-    def __init__(self, kube, names, releases, log):
-        self.kube, self.names, self.releases = kube, names, releases
+    releases is the ReleaseList of the channels to choose from; images the
+    server's releases.Releases, which resolves a channel to its release and
+    reads the manifest entry of each image, and keeps each release for 5
+    minutes."""
+
+    def __init__(self, kube, names, releases, log, images):
+        self.kube, self.names, self.releases, self.images = kube, names, releases, images
         self.log = log
         self.read_log = OnceLog(log)
         self.record = InstallRecord(kube, names.install_record, self.read_log)
@@ -626,32 +685,74 @@ class Control:
                 raise Refused(HTTPStatus.BAD_REQUEST, f"release {channel} has no {image}")
         return device
 
-    def start_rollout(self, mac, image, channel, wiped, hostname, user, wifi=None):
-        """Write a new rollout for the device: image, channel and a new
-        install_token, which nothing returns. wiped is the person's
-        confirmation that the disk is wiped; hostname, for the AO images,
-        the device's host name as they typed it. wifi, when given, is the
-        device's Wi-Fi for this install, {"ssid", "password", "country"}
-        with password "" for an open network (pi-forge#104): the page
-        writes it and never shows, returns or logs it."""
+    def release_image(self, image, channel):
+        """The releases.ReleaseImage of the image in the channel's release,
+        with its manifest entry. Refused when it can't be read: without the
+        entry the page can't tell which settings the image allows, so it
+        writes no rollout that the server might refuse later (pi-forge#117).
+        503 when trying again may help, 409 otherwise."""
+        wanted = netinstall_devices.IMAGES[image]
+        try:
+            return self.images.image(channel, wanted.asset, wanted.init_format)
+        except ReleaseError as error:
+            if error.transient:
+                raise Refused(HTTPStatus.SERVICE_UNAVAILABLE, (
+                    f"the release of {channel} can't be read now, so the page can't tell which settings {image} "
+                    "allows, and writes no rollout; try again shortly")) from None
+            raise Refused(HTTPStatus.CONFLICT, f"{image} from {channel} can't be installed: {error}") from None
+
+    def _confirmation(self, snapshot, mac, image, channel):
+        device = self.check_rollout(snapshot, mac, image, channel)
+        release = self.release_image(image, channel)
+        view = device.view
+        form = rollout_form.build(netinstall_devices.release_offer(release), view.settings, view.facts)
+        return Confirmation(device, release, form)
+
+    def confirmation(self, mac, image, channel):
+        """The Confirmation of a rollout of image from channel; Refused with
+        the reason when the device may not get it, or the release can't be
+        read."""
+        return self._confirmation(self.snapshot(), mac, image, channel)
+
+    def start_rollout(self, mac, image, channel, wiped, confirmed_hostname, user, fields=None):
+        """Write a new rollout for the device: image, channel, a new
+        install_token, which nothing returns, and the settings of the
+        rollout form that aren't kept (rollout_form.parse).
+
+        wiped is the person's confirmation that the disk is wiped;
+        confirmed_hostname, for the AO images, the device's current host
+        name as they typed it. fields are the form's other fields {name:
+        text}, checked against the manifest entry of the image in the
+        release the channel resolves to now, through the registry's gating
+        function as the server checks it (pi-forge#116): a field that the
+        entry doesn't allow is refused. Passphrases are written and never
+        shown, returned or logged; the log names the settings set."""
         with self.lock:
             snapshot, secret = self._read()
-            device = self.check_rollout(snapshot, mac, image, channel)
+            confirmation = self._confirmation(snapshot, mac, image, channel)
+            device = confirmation.device
             if not wiped:
                 raise Refused(HTTPStatus.BAD_REQUEST, "confirm that the rollout wipes the disk")
-            if device.wipes_ao(image) and hostname != device.hostname:
-                raise Refused(HTTPStatus.BAD_REQUEST, f"type the device's host name to confirm that {AO_DATA} "
-                                                      "is wiped")
-            values = {"image": image, "channel": channel}
-            if wifi is not None:
-                values["wifi"] = check_wifi(wifi)
+            if device.wipes_ao(image) and confirmed_hostname != device.hostname:
+                raise Refused(HTTPStatus.BAD_REQUEST, f"type the device's current host name to confirm that "
+                                                      f"{AO_DATA} is wiped")
+            settings = rollout_form.parse(confirmation.form, fields or {}, self._taken_hostnames(snapshot, secret, mac))
             token = secrets.token_urlsafe(TOKEN_BYTES)
             if not netinstall_devices.INSTALL_TOKEN.fullmatch(token):
                 raise RuntimeError("the new install_token does not meet the device settings' rules")
-            value = json.dumps({**values, "install_token": token}, sort_keys=True)
+            value = json.dumps({**rollout_form.nest(settings), "image": image, "channel": channel,
+                                "install_token": token}, sort_keys=True)
             self._write_rollout(secret, mac, base64.b64encode(value.encode()).decode())
             self.log("rollout-requested", device=mac, hostname=device.hostname, image=image, channel=channel,
-                     wifi=wifi is not None, user=user)
+                     release=confirmation.release.tag, settings=sorted(settings), user=user)
+
+    def _taken_hostnames(self, snapshot, secret, mac):
+        """The host names of the other devices, in the view and in their rollouts."""
+        taken = {device.hostname for device in snapshot.devices if device.mac and device.mac != mac}
+        for other, rollout in rollouts.parse(secret, self.read_log).items():
+            if other != mac and isinstance(rollout.values, dict) and isinstance(rollout.values.get("hostname"), str):
+                taken.add(rollout.values["hostname"])
+        return taken
 
     def cancel_rollout(self, mac, user):
         with self.lock:

@@ -616,6 +616,10 @@ field in `devices.yaml` (`ROLLOUT_OPTIONAL_FIELDS`: `hostname`, `timezone`, `key
   `ssh.enabled` false is SSH off, an interface `false` or `null` is off, `passwordless_sudo` `null` is off, and `null`
   removes a value such as `timezone` or `user.password_hash`.
 
+The control page's rollout form ([#117](https://github.com/NNTin/pi-forge/issues/117)) writes exactly these fields, and
+only those you change: it offers the settings of the image's manifest entry in the channel's release, through the same
+gating function as the release check below ([the rollout form](control/README.md#the-rollout-form)).
+
 A rollout's `wifi.ssid` keeps the device's passphrase, `hidden` and `wpa3_only` only for the device's own network:
 another network gets them only from the rollout. A network without a passphrase is open, as in the settings, and
 `wifi.open: true` says so explicitly. The rollouts of before, with `image`, `channel`,
@@ -950,13 +954,20 @@ Both reports are JSON (`Content-Type: application/json`) and are tried again lik
 - The control page's unit tests (`control/test_*.py`), against fake Kubernetes objects: the identity headers and the
   group, the `Origin` and the CSRF token on every form, the rules of a network install and every reason against one,
   the rollout state machine and when a rollout can be cancelled or replaced, the writes of the rollouts and the
-  approvals, and a check that no page, answer or log line holds a token, a token's hash, a proof, a key or the device
-  Secret, which the page never reads. The chart's tests check that the page is off by default, its RBAC, its hardened
+  approvals, and a check that no page, answer or log line holds a token, a token's hash, a proof, a key, a Wi-Fi
+  passphrase or the device Secret, which the page never reads. The rollout form
+  ([#117](https://github.com/NNTin/pi-forge/issues/117)): a Raspberry Pi OS entry (the interfaces offered), a NixOS
+  entry (not offered, with the reason), an entry with `secure_boot` and `rpi_connect` (excluded) and one with an unknown
+  capability (flagged); keep, set and clear written to the Secret as `merge_rollout` takes them; refused fields; a
+  release that can't be read or changed since the confirmation; and the contract test, which serves a fixture manifest
+  for every capability and `init_format` the registry supports and fails when a setting it offers has no field. The chart's tests check that the page is off by default, its RBAC, its hardened
   pod and its `ClusterIP` Service, and that the chart has no route.
 - `netinstall.yml`'s control page test starts its image as the chart starts it (read-only, as `nobody`, no
   capability) against `fake_services.py`: requests without Authentik's headers or the group, a form without the
   `Origin`, with another one or with a wrong token, a rollout written to the Secret and its progress from the record,
-  a cancel and an approval; neither its pages nor its log hold the token, a token's hash or a key.
+  a cancel and an approval, the rollout form of a Raspberry Pi OS and a NixOS image, a rollout with settings and a
+  refused one; neither its pages nor its log hold the token, a token's hash, a key or the passphrase. Chrome posts a
+  rollout with settings, and the passphrase is in its POST body only, in no answer, URL or log line.
 - `pi-forge-install`'s unit tests run in its Nix build: the settings' checks, the pod client against a fake pod, the disk
   scan on a fake `/sys/block`, the refusals, the write and read-back check, the stall watchdog and `run`'s failure
   reports.

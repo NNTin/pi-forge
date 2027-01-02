@@ -2,9 +2,11 @@
 
     GET  /                  every Pi, its rollout and the pending keys
     GET  /rollout?device=MAC&image=IMAGE&channel=CHANNEL
-                            the confirmation of a rollout
+                            the confirmation of a rollout, with the form of
+                            every setting the image's manifest entry allows
+                            (rollout_form, pi-forge#117)
     POST /rollouts/start    write the rollout: device, image, channel, wipe,
-                            hostname (AO images)
+                            confirm_hostname (AO images), and the settings
     POST /rollouts/cancel   remove a rollout that is not installing: device
     POST /keys/approve, /keys/reject, /keys/forget   fingerprint
     GET  /style.css         the page's style
@@ -21,8 +23,10 @@ form field csrf: an HMAC of the username with a key the process makes at
 start. A token is valid for its user only, and until the pod restarts.
 
 Every answer has a Content-Security-Policy without scripts, and no answer
-or log line holds a token, a password hash, a Wi-Fi setting or a key
-(control_state).
+or log line holds a token, a password hash, a Wi-Fi passphrase or an SSH key
+(control_state): the page shows keys by their fingerprints, a passphrase only
+as set or not, and its field is always empty. The values of a rollout's
+settings are in the POST body only, and the log names the settings set.
 """
 from dataclasses import dataclass
 import hashlib
@@ -35,9 +39,11 @@ import secrets
 from urllib.parse import parse_qs, urlsplit
 
 from control_state import AO_DATA, IMAGES
+import imager_settings
 from install_state import Refused
 from kube_api import KubernetesError
 import netinstall_devices
+import rollout_form
 
 USERNAME = "X-authentik-username"
 GROUPS = "X-authentik-groups"
@@ -46,8 +52,13 @@ MAX_USERNAME = 150
 MAX_GROUPS = 8192
 # Printable, without control characters: what the log and the page show.
 _USERNAME = re.compile(r"[^\x00-\x1f\x7f]{1,150}")
-MAX_FORM = 4096
-MAX_FIELDS = 16
+# A rollout's form: up to netinstall_devices.MAX_SSH_KEYS SSH keys, which
+# rollouts.MAX_VALUE fits, URL-encoded, and every other setting.
+MAX_FORM = 32 * 1024
+# pi-forge's own fields, a field per rollout setting and each mode group's.
+MAX_FIELDS = 16 + len(netinstall_devices.ROLLOUT_SETTINGS) + len(rollout_form.MODE_GROUPS)
+# The rollout form's fields that are pi-forge's own: every other is a setting.
+ROLLOUT_OWN_FIELDS = ("device", "image", "channel", "wipe", "confirm_hostname", "csrf")
 REFRESH = 10
 FORM_TYPE = "application/x-www-form-urlencoded"
 HEADERS = {
@@ -75,6 +86,11 @@ form { display: inline-block; margin: .15rem 0; }
 .warning { border: 2px solid #b00020; background: #fff0f0; padding: .75rem 1rem; }
 .error { border: 1px solid #b00020; padding: .5rem 1rem; }
 .state { font-weight: bold; }
+fieldset { margin: 1rem 0; background: #fff; }
+.settings th { width: 12rem; }
+.settings td { width: 50%; }
+.settings label { margin-right: .75rem; white-space: nowrap; }
+textarea { width: 100%; font-family: monospace; }
 """
 
 
@@ -213,8 +229,8 @@ class App:
         if rollout is not None:
             parts.append(f'<div><span class="state">{h(rollout.state)}</span>: {h(rollout.image or "?")} from '
                          f'{h(rollout.channel or "?")}</div>')
-            if rollout.wifi:
-                parts.append("<div>Wi-Fi: set with this rollout</div>")
+            for label, text in rollout.settings:
+                parts.append(f"<div>{h(label)}: {h(text)}</div>")
             if rollout.reason:
                 parts.append(f"<div>The agent refused to reboot: {h(rollout.reason)}</div>")
             for error in rollout.errors:
@@ -234,32 +250,144 @@ class App:
 
     def confirm(self, user, query):
         mac, image, channel = (query.get(name, [""])[0] for name in ("device", "image", "channel"))
-        device = self.control.check_rollout(self.control.snapshot(), mac, image, channel)
-        warning = (f"<p>This network installs {h(image)} from {h(channel)} on <strong>{h(device.hostname)}</strong> "
-                   f"({h(device.mac)}). <strong>It wipes the device's disk</strong>: everything on it is lost, "
-                   "and the device gets new SSH host keys.")
+        confirmation = self.control.confirmation(mac, image, channel)
+        device, form = confirmation.device, confirmation.form
+        warning = (f"<p>This network installs {h(image)} from {h(channel)} (release "
+                   f"{h(confirmation.release.tag)}) on <strong>{h(device.hostname)}</strong> ({h(device.mac)}). "
+                   "<strong>It wipes the device's disk</strong>: everything on it is lost, and the device gets new "
+                   "SSH host keys.")
         if device.wipes_ao(image):
             warning += f" That includes AO's data in <code>{h(AO_DATA)}</code>."
         warning += "</p>"
         extra = ('<p><label><input type="checkbox" name="wipe" value="yes" required> '
                  "I understand that the disk is wiped.</label></p>")
         if device.wipes_ao(image):
-            extra += (f'<p><label>Type the host name <code>{h(device.hostname)}</code> to confirm: '
-                      '<input type="text" name="hostname" autocomplete="off" required></label></p>')
-        # pi-forge#104: write-only, in the POST form only; never filled in.
-        extra += ('<fieldset><legend>Wi-Fi for this install (optional)</legend>'
-                  '<p class="muted">Leave it empty to keep the Wi-Fi of the device settings. The page never shows '
-                  "these values again.</p>"
-                  '<p><label>Network name <input type="text" name="wifi_ssid" maxlength="32" autocomplete="off">'
-                  '</label> <label>Passphrase <input type="password" name="wifi_passphrase" maxlength="64" '
-                  'autocomplete="off"></label> <label>Country <input type="text" name="wifi_country" '
-                  'maxlength="2" size="2" placeholder="DE" autocomplete="off"></label></p>'
-                  '<p class="muted">Leave the passphrase empty for an open network.</p></fieldset>')
+            extra += (f'<p><label>Type the current host name <code>{h(device.hostname)}</code> to confirm: '
+                      '<input type="text" name="confirm_hostname" autocomplete="off" required></label></p>')
+        extra += self.settings_form(form)
         body = (f'<div class="warning">{warning}</div>'
+                + self.image_choice(device, image, channel)
                 + self.form(user, "/rollouts/start", {"device": device.mac, "image": image, "channel": channel},
                             "Wipe and install", extra)
+                + self.not_on_the_form(form)
                 + ' <p><a href="/">Back</a></p>')
         return self.page(f"Roll out to {device.hostname}", body, user)
+
+    def image_choice(self, device, image, channel):
+        """A form that reloads the confirmation for another image or channel:
+        the settings differ by image (no scripts, so a button)."""
+        channels, _ = self.control.channels()
+        images = "".join(f'<option value="{h(name)}"{" selected" if name == image else ""}>{h(name)}</option>'
+                         for name in IMAGES)
+        options = "".join(f'<option value="{h(name)}"{" selected" if name == channel else ""}>{h(name)}</option>'
+                          for name in dict.fromkeys((*channels, channel)))
+        return (f'<form method="get" action="/rollout"><input type="hidden" name="device" value="{h(device.mac)}">'
+                f'<select name="image" aria-label="Image">{images}</select> '
+                f'<select name="channel" aria-label="Channel">{options}</select> '
+                '<button type="submit">Show the settings of this image</button></form>'
+                '<p class="muted">The settings below are those this image allows in this release; another image '
+                "may allow others.</p>")
+
+    def settings_form(self, form):
+        """The rollout form's settings, generated from the registry for the
+        manifest entry (rollout_form.Form): a row per field, in the
+        registry's order, each with keep as its default."""
+        rows, grouped = [], set()
+        for field in form.fields:
+            group = form.group(field.group) if field.group else None
+            if group is not None and group.name not in grouped:
+                grouped.add(group.name)
+                rows.append(self.group_row(form, group))
+            rows.append(self.field_row(form, field))
+        for later in form.later:
+            fact = {True: "set", False: "not set"}.get(later.fact, "unknown")
+            rows.append(f"<tr><th>{h(later.setting.label)}</th><td>the device's: {h(fact)}</td>"
+                        f'<td><span class="muted">{h(later.reason)}.</span></td></tr>')
+        for rule in form.rules:
+            setting = rule.setting
+            rows.append(f"<tr><th>{h(setting.label)}</th><td>a rule of this image</td>"
+                        f"<td>{h(setting.explanation)} {h(form.effect(setting))}.</td></tr>")
+        return (f'<fieldset><legend>Settings for this install ({h(form.family)})</legend>'
+                "<p class=\"muted\">Every setting keeps the device's by default. Change only what this install "
+                "should set: the rollout holds only the settings you change, and the device settings the rest. "
+                "The page never shows a passphrase.</p>"
+                f'<table class="settings"><tbody>{"".join(rows)}</tbody></table></fieldset>')
+
+    @staticmethod
+    def explanation(form, setting):
+        return (f"{h(setting.explanation)}<br><span class=\"muted\">Default: {h(setting.default)}. "
+                f"On {h(form.family)}: {h(form.effect(setting))}.</span>")
+
+    def group_row(self, form, group):
+        now = "the device has one" if group.present else "the device has none"
+        radios = " ".join(
+            f'<label><input type="radio" name="{h(group.name)}" value="{value}"{" checked" if value == "keep" else ""}>'
+            f"{h(text)}</label>"
+            for value, text in ((rollout_form.KEEP, f"keep the device's ({now})"),
+                                (rollout_form.SET, "set it as below"), (rollout_form.NO, group.none)))
+        return (f'<tr><th>{h(group.label)}</th><td>{radios}</td><td>To change it, choose "set it as below": the '
+                "fields below apply only then.</td></tr>")
+
+    def field_row(self, form, field):
+        setting, name = field.setting, h(field.name)
+        kind = field.kind
+        # A field of a mode group the device doesn't have, such as its Wi-Fi.
+        absent = bool(field.group) and not form.group(field.group).present
+        if kind == imager_settings.BOOLEAN:
+            now = {True: "on", False: "off"}.get(field.current, "none" if absent else "unknown")
+            control = " ".join(
+                f'<label><input type="radio" name="{name}" value="{value}"{" checked" if value == "keep" else ""}>'
+                f"{h(text)}</label>"
+                for value, text in ((rollout_form.KEEP, f"keep ({now})"), (rollout_form.ON, "on"),
+                                    (rollout_form.OFF, "off")))
+        elif kind == imager_settings.CHOICE:
+            labels = {choice.value: choice.imager for choice in setting.field.choices}
+            now = labels.get(field.current, "unknown")
+            options = "".join(f'<option value="{h(choice.value)}">{h(choice.imager)}</option>'
+                              for choice in field.choices)
+            control = (f'<select name="{name}" aria-label="{h(setting.label)}">'
+                       f'<option value="keep" selected>keep ({h(now)})</option>{options}</select>')
+        elif kind == imager_settings.TEXT:
+            value = field.current if isinstance(field.current, str) else ""
+            hint = "Leave it to keep the device's" + ("; empty: not set." if field.clearable else ".")
+            control = (f'<input type="text" name="{name}" value="{h(value)}" aria-label="{h(setting.label)}" '
+                       f'autocomplete="off"><br><span class="muted">{h(hint)}</span>')
+        elif kind == imager_settings.SECRET:
+            fact = {True: "set", False: "none"}.get(field.current, "unknown")
+            control = (f'<input type="password" name="{name}" aria-label="{h(setting.label)}" '
+                       f'autocomplete="new-password"><br><span class="muted">The device\'s: {h(fact)}. Empty keeps '
+                       "it for the same network.</span>")
+        elif kind == imager_settings.KEYS:
+            fingerprints = field.current if isinstance(field.current, tuple) else None
+            now = ("".join(f"<br><code>{h(fingerprint)}</code>" for fingerprint in fingerprints) or " none") \
+                if fingerprints is not None else " unknown"
+            control = (f'<textarea name="{name}" rows="3" aria-label="{h(setting.label)}" autocomplete="off" '
+                       f'spellcheck="false"></textarea><br><span class="muted">One public key per line; empty keeps '
+                       f"the device's:{now}</span>")
+        else:
+            raise ValueError(f"the page has no field for the kind {kind} of {setting.name}")
+        return f"<tr><th>{h(setting.label)}</th><td>{control}</td><td>{self.explanation(form, setting)}</td></tr>"
+
+    @staticmethod
+    def not_on_the_form(form):
+        """What the entry doesn't offer, what pi-forge excludes and what it
+        doesn't support yet, each with why."""
+        parts = []
+
+        def items(offers):
+            return "".join(f"<li>{h(offer.setting.label)}: {h(offer.reason)}</li>" for offer in offers)
+
+        if form.excluded:
+            parts.append(f"<h2>Not supported by pi-forge</h2><ul>{items(form.excluded)}</ul>")
+        unsupported = items(form.not_supported_yet) + "".join(
+            f"<li>The {h(capability.side)} capability <code>{h(capability.name)}</code>: not supported yet</li>"
+            for capability in form.unsupported_capabilities)
+        if unsupported:
+            parts.append(f"<h2>Not supported yet</h2><p>This image declares them, and pi-forge doesn't support them "
+                         f"yet.</p><ul>{unsupported}</ul>")
+        if form.not_offered:
+            parts.append(f"<h2>Not offered for this image</h2><ul>{items(form.not_offered)}</ul>")
+        return "".join(parts)
 
     def error_page(self, user, status, text):
         body = f'<p class="error">{h(text)}</p><p><a href="/">Back to the devices</a></p>'
@@ -282,16 +410,9 @@ class App:
         if mac and not netinstall_devices.MAC.fullmatch(mac):
             raise Refused(HTTPStatus.BAD_REQUEST, "device must be the MAC of a device")
         if path == "/rollouts/start":
-            wifi = {"ssid": field("wifi_ssid"), "password": field("wifi_passphrase"), "country": field("wifi_country")}
-            if not any(wifi.values()):
-                wifi = None
-            elif not wifi["ssid"] or not wifi["country"]:
-                raise Refused(HTTPStatus.BAD_REQUEST, "Wi-Fi: give the network name and the country, or leave "
-                                                      "all three fields empty")
-            else:
-                wifi["country"] = wifi["country"].strip()
+            settings = {name: field(name) for name in form if name not in ROLLOUT_OWN_FIELDS}
             self.control.start_rollout(mac, field("image"), field("channel"), field("wipe") == "yes",
-                                       field("hostname").strip(), user.name, wifi=wifi)
+                                       field("confirm_hostname").strip(), user.name, settings)
             return device_key(mac)
         if path == "/rollouts/cancel":
             self.control.cancel_rollout(mac, user.name)

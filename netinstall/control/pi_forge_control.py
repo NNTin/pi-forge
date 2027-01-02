@@ -8,7 +8,9 @@ It runs in a pod of its own behind Traefik and Authentik
 (NNTin/lair.nntin.xyz#37), with a ClusterIP Service only. It shows every Pi
 from the netinstall chart's ConfigMaps and starts rollouts by writing the
 rollouts Secret; it never reads the device Secret and never talks to a Pi
-(control_state, control_web).
+(control_state, control_web). Its rollout form offers the settings of the
+image's Imager manifest entry, in the release the channel resolves to
+(rollout_form).
 
 Settings come from the environment (the Helm chart sets them):
 
@@ -36,7 +38,7 @@ import urllib.request
 from control_state import Control, Names, ReleaseList
 from control_web import App, Server
 from kube_api import Kubernetes
-from releases import GitHub
+from releases import GitHub, Releases
 
 OBJECT_NAME = re.compile(r"[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?")
 HOST = re.compile(r"(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*")
@@ -44,6 +46,8 @@ REPOSITORY = re.compile(r"[\w.-]+/[\w.-]+")
 NAMES = {"devices_view": "PI_FORGE_DEVICES_VIEW", "install_record": "PI_FORGE_INSTALL_RECORD",
          "agents": "PI_FORGE_AGENTS", "approvals": "PI_FORGE_APPROVALS", "rollouts": "PI_FORGE_ROLLOUTS"}
 DEFAULT_PORT = "8080"
+# How long the page keeps GitHub's list of releases and each release read.
+RELEASES_TTL = 300
 
 
 def log(event, **fields):
@@ -90,8 +94,12 @@ def serve(env=os.environ):
     kube = Kubernetes.in_cluster(env)
     log("start", public_host=settings.public_host, group=settings.group, port=settings.port,
         repository=settings.repository, **{field: getattr(settings.names, field) for field in NAMES})
-    releases = ReleaseList(GitHub(settings.github_api, settings.repository), log=log)
-    app = App(Control(kube, settings.names, releases, log), settings.public_host, settings.group, log)
+    github = GitHub(settings.github_api, settings.repository)
+    # The channels to choose from, and the manifest entry of each image in
+    # a channel's release, both kept for 5 minutes (pi-forge#117).
+    releases = ReleaseList(github, ttl=RELEASES_TTL, log=log)
+    images = Releases(github, ttl=RELEASES_TTL, log=log)
+    app = App(Control(kube, settings.names, releases, log, images), settings.public_host, settings.group, log)
     # In the pod's own network: the Service and Traefik reach it there.
     httpd = Server(("0.0.0.0", settings.port), app)
     stopping = threading.Event()
