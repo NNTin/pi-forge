@@ -36,8 +36,15 @@ init_format, its OS capabilities and the device's capabilities, it reports
 each setting as offered, excluded, not offered or not supported yet, each
 with a reason, and each capability as supported, excluded, unported or
 unknown.
+
+imager_customization() maps imager_cloudinit's Settings to Imager's
+customizationSettings keys, and password_hashing() says how Imager hashes a
+login password for a release_date. The reference test of pi-forge#111
+(shared/imager_reference.py) checks both against Imager's own generator.
 """
 from dataclasses import dataclass
+import datetime
+import re
 
 # ----------------------------------------------------------- the statuses
 
@@ -526,6 +533,103 @@ UNUSED_KEYS = {
     "capitalCity": "what Imager's locale page suggests the time zone and Wi-Fi country from; the generator "
                    "doesn't read it",
 }
+
+# ---------------------------------------- Imager's keys for pi-forge's port
+
+
+def imager_customization(settings):
+    """Imager's customizationSettings for an imager_cloudinit.Settings: the
+    keys and values Imager's wizard pages write for the same choices, which
+    its generator then reads.
+
+    The reference test (shared/imager_reference.py) gives them to Imager's
+    own generator and compares what it writes with imager_cloudinit's files,
+    so a key or a value mapped wrongly fails there. Like the wizard, it
+    leaves out what is not set.
+    """
+    imager = {}
+
+    def text(key, value):
+        if value:
+            imager[key] = value
+
+    # HostnameCustomizationStep and LocaleCustomizationStep.
+    text("hostname", settings.hostname)
+    text("timezone", settings.timezone)
+    text("keyboard", settings.keyboard)
+    text("recommendedWifiCountry", settings.wifi_country)
+    # UserCustomizationStep: the password only ever as its hash.
+    text("sshUserName", settings.user)
+    text("sshUserPassword", settings.password_hash)
+    if settings.passwordless_sudo:
+        imager["passwordlessSudo"] = True
+    # RemoteAccessStep: the port turns SSH on, with public-key login only,
+    # exactly when there are keys; sshAuthorizedKeys holds one per line.
+    if settings.ssh_keys:
+        imager["sshEnabled"] = True
+        imager["sshPasswordAuth"] = False
+        imager["sshAuthorizedKeys"] = "\n".join(settings.ssh_keys)
+    # WifiCustomizationStep: a network is configured exactly when it has an
+    # SSID; without a passphrase it is open, with one WPA2/WPA3 ("secure").
+    if settings.wifi_ssid:
+        imager["wifiConfigured"] = True
+        imager["wifiSSID"] = settings.wifi_ssid
+        imager["wifiMode"] = "secure" if settings.wifi_password else "open"
+        text("wifiPassword", settings.wifi_password)
+    return imager
+
+
+# ------------------------------------------ Imager's password hashing
+
+@dataclass(frozen=True)
+class PasswordHashing:
+    """How Imager's CustomisationGenerator::cryptPassword hashes a login
+    password: what pi-forge's own hashing of a typed password must produce
+    (pi-forge#118). The reference test checks it against Imager's hashes."""
+
+    algorithm: str
+    # The hash's prefix: the crypt(3) method and, for yescrypt, its
+    # parameters.
+    prefix: str
+    # How many characters of SALT_ALPHABET cryptPassword draws from the
+    # system CSPRNG for the salt.
+    salt_characters: int
+
+
+# cryptPassword's salt characters.
+SALT_ALPHABET = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+# Imager's bundled yescrypt_crypt, given a bare salt, uses YESCRYPT_DEFAULTS
+# with N = 2^14, r = 8 and p = 1, which encode as "jB5". These are not
+# libxcrypt's default ("j9T", N = 2^12 and r = 32), so a setting for them
+# is written out, not left to crypt_gensalt. The 16 salt characters are the
+# salt's raw bytes, which the hash carries encoded as 22 characters.
+YESCRYPT = PasswordHashing("yescrypt", "$y$jB5$", 16)
+# sha256-crypt with the default 5000 rounds: no rounds= in the hash.
+SHA256_CRYPT = PasswordHashing("sha256crypt", "$5$", 10)
+# osUsesYescrypt: yescrypt for an OS released on or after this date.
+YESCRYPT_SINCE = "2023-01-01"
+
+
+def password_to_hash(password):
+    """What cryptPassword hashes of a typed password: the password without
+    CR and LF, which a pasted password can carry and a login never has."""
+    return password.replace("\r", "").replace("\n", "")
+
+
+def password_hashing(release_date):
+    """The hashing of a password for an OS list entry's release_date, as
+    Imager's osUsesYescrypt picks it: yescrypt for a valid yyyy-mm-dd date
+    of 2023-01-01 or later, sha256-crypt for an earlier, empty or invalid
+    one."""
+    if not isinstance(release_date, str):
+        raise TypeError("the release_date must be a string")
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", release_date):
+        return SHA256_CRYPT
+    try:
+        date = datetime.date.fromisoformat(release_date)
+    except ValueError:
+        return SHA256_CRYPT
+    return YESCRYPT if date >= datetime.date.fromisoformat(YESCRYPT_SINCE) else SHA256_CRYPT
 
 # --------------------------------------------------------- the one answer
 

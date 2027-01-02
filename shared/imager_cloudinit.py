@@ -8,7 +8,8 @@ Imager and what pi-forge does with it. The port adds the "#cloud-config" line
 that DownloadThread::_customizeImage puts in front of the user-data. Both the
 Raspberry Pi OS boot test and the network install server render with it, so
 what a network install writes is what Imager would write for the same
-settings.
+settings. Imager's generator, compiled at the pin, is the reference: CI
+compares this port with it byte for byte (shared/imager_reference.py).
 
 It covers the settings pi-forge uses: hostname, time zone, keyboard layout,
 a user with a password hash and SSH public keys, passwordless sudo, and a
@@ -30,6 +31,7 @@ What Imager also does and the files here don't carry:
     set: network-config names the country as the regulatory domain.
 """
 from dataclasses import dataclass
+import unicodedata
 
 # Imager's init_format of each cloud-init image family.
 RASPBERRY_PI_OS = "cloudinit-rpi"
@@ -82,6 +84,26 @@ def yaml_escape(value):
     return "".join(out)
 
 
+# QChar::isSpace beyond the Unicode separators (Zs, Zl, Zp): the ASCII
+# whitespace controls and NEL. Unlike str.strip, not U+001C to U+001F.
+_QT_SPACE_CONTROLS = frozenset("\t\n\v\f\r\x85")
+
+
+def _qt_space(char):
+    return char in _QT_SPACE_CONTROLS or unicodedata.category(char) in ("Zs", "Zl", "Zp")
+
+
+def trimmed(value):
+    """The value without leading and trailing white space, as Imager's
+    QString::trimmed takes it off."""
+    start, end = 0, len(value)
+    while start < end and _qt_space(value[start]):
+        start += 1
+    while end > start and _qt_space(value[end - 1]):
+        end -= 1
+    return value[start:end]
+
+
 def shell_quote(value):
     """One shell word, as Imager's shellQuote writes it."""
     return "'" + value.replace("'", "'\"'\"'") + "'"
@@ -96,7 +118,7 @@ def user_data(settings, init_format):
     """The user-data file, or "" when Imager writes none."""
     _check_format(init_format)
     lines = []
-    hostname = settings.hostname.strip()
+    hostname = trimmed(settings.hostname)
     if hostname:
         lines += [
             f'hostname: "{yaml_escape(hostname)}"',
@@ -110,16 +132,16 @@ def user_data(settings, init_format):
             '      Check-Date "false";',
             "    };",
         ]
-    timezone = settings.timezone.strip()
+    timezone = trimmed(settings.timezone)
     if timezone:
         lines.append(f'timezone: "{yaml_escape(timezone)}"')
-    keyboard = settings.keyboard.strip()
+    keyboard = trimmed(settings.keyboard)
     if keyboard:
         lines += ["keyboard:", "  model: pc105", f'  layout: "{yaml_escape(keyboard)}"']
 
-    user = settings.user.strip()
+    user = trimmed(settings.user)
     password_hash = settings.password_hash
-    keys = [key.strip() for key in settings.ssh_keys]
+    keys = [trimmed(key) for key in settings.ssh_keys]
     if any(not key or "\n" in key or "\r" in key for key in keys):
         # Imager reads one key per line of a .pub file; here each is one item.
         raise ValueError("each SSH key must be one line that is not empty")
@@ -144,7 +166,7 @@ def user_data(settings, init_format):
         lines.append("ssh_pwauth: false")
 
     sudo_runcmd = settings.passwordless_sudo and (has_credentials or ssh)
-    rfkill_runcmd = bool(settings.wifi_country.strip()) and not settings.wifi_ssid
+    rfkill_runcmd = bool(trimmed(settings.wifi_country)) and not settings.wifi_ssid
     if ssh or sudo_runcmd or rfkill_runcmd:
         lines.append("runcmd:")
 
@@ -182,7 +204,7 @@ def network_config(settings):
         "    wlan0:",
         "      dhcp4: true",
     ]
-    country = settings.wifi_country.strip().upper()
+    country = trimmed(settings.wifi_country).upper()
     if country:
         lines.append(f'      regulatory-domain: "{yaml_escape(country)}"')
     lines += ["      access-points:", f'        "{yaml_escape(settings.wifi_ssid)}":']

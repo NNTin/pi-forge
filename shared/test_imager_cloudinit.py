@@ -25,6 +25,15 @@ class YamlEscape(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertEqual(ic.yaml_escape(value), escaped)
 
+    def test_trims_as_qstring_trimmed_does(self):
+        # Unicode separators and the ASCII white space go; the information
+        # separators U+001C to U+001F, which str.strip takes, stay.
+        self.assertEqual(ic.trimmed(" \t\n\v\f\r\x85\xa0\u2003\u2028\u2029\u3000pi\t "), "pi")
+        self.assertEqual(ic.trimmed("\x1fpi\x1c"), "\x1fpi\x1c")
+        self.assertEqual(ic.trimmed("\x1e \x1d"), "\x1e \x1d")
+        self.assertEqual(ic.trimmed(" "), "")
+        self.assertEqual(ic.trimmed("a b"), "a b")
+
     def test_shell_quote(self):
         self.assertEqual(ic.shell_quote("a b"), "'a b'")
         self.assertEqual(ic.shell_quote("o'brien"), "'o'\"'\"'brien'")

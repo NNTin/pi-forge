@@ -308,11 +308,49 @@ has to be at least 22 characters of letters, digits and `. _ ~ -`, and differ be
 **Rendering.** `shared/imager_cloudinit.py` writes the `user-data` and `network-config` that Raspberry Pi Imager 2.1.0
 writes for the same choices, for the image's `init_format`: `cloudinit-rpi` for Raspberry Pi OS and `cloudinit` for
 NixOS, which reads them through NoCloud. Imager writes the same files for both formats unless it adds a `rpi:` section
-for interfaces, which the Secret doesn't offer. The Raspberry Pi OS boot test writes its files with the same code. The
-golden files in `shared/testdata/netinstall/expected/` come from Imager's own generator, compiled from
-[raspberrypi/rpi-imager](https://github.com/raspberrypi/rpi-imager) at `59702384`; the port matched it on 5000 random
-settings. Unlike Imager, the installer leaves `meta-data` and `cmdline.txt` as the image has them: Imager adds a new
-instance ID, which a freshly written image doesn't need, and the Wi-Fi country, which `network-config` also holds.
+for interfaces, which the Secret doesn't offer. The Raspberry Pi OS boot test writes its files with the same code. Unlike
+Imager, the installer leaves `meta-data` and `cmdline.txt` as the image has them: Imager adds a new instance ID, which a
+freshly written image doesn't need, and the Wi-Fi country, which `network-config` also holds.
+
+**The reference test** ([#111](https://github.com/NNTin/pi-forge/issues/111)). Imager's own generator is the reference
+for the port, so a port mistake can't hide in a hand-written golden file. On every pull request, the job "Compare
+imager_cloudinit with Imager's generator" of `.github/workflows/images.yml`:
+
+1. checks out [raspberrypi/rpi-imager](https://github.com/raspberrypi/rpi-imager) at the commit `shared/pins.json`
+   pins (v2.1.0, `59702384`), after checking that the tag still names it;
+2. builds the harness in `shared/imager-oracle/` with Qt 6 base and two build jobs. The harness is
+   `src/customization_generator.cpp` with Imager's bundled sha256crypt and yescrypt, against QtCore alone; nothing else
+   of Imager is built or run;
+3. runs `shared/imager_reference.py`. It maps each case's settings to Imager's keys with
+   `imager_settings.imager_customization`, has the harness write `user-data` (with the `#cloud-config` line Imager
+   adds when it writes the card) and `network-config`, and fails with a diff unless `imager_cloudinit.files` writes the
+   same bytes.
+
+   The cases are those of `shared/imager-oracle/cases.json`, each for `cloudinit-rpi` and `cloudinit`, and every device
+   of `shared/testdata/netinstall/devices.yaml`, whose golden files in `expected/` must be the harness's output too.
+   The password goes in already hashed, so the output is the same on every run.
+
+The harness also hashes the cases' passwords with Imager's `cryptPassword`. The test checks each hash against
+`imager_settings.password_hashing` for its release date: yescrypt `$y$jB5$` (N = 2¹⁴, r = 8) with 16 salt characters from
+2023-01-01 on, sha256-crypt `$5$` with 10 before. It also checks that the hash verifies with libxcrypt's `crypt` for the
+password without its CR and LF.
+
+To run it locally, with Qt 6 base (`qt6-base-dev`), cmake and a C++ compiler, from the repository's root, in a scratch
+directory outside it:
+
+```sh
+commit=$(python3 shared/pins.py get rpi-imager.commit)
+git init -q /tmp/rpi-imager
+git -C /tmp/rpi-imager fetch -q --depth 1 https://github.com/raspberrypi/rpi-imager.git "$commit"
+git -C /tmp/rpi-imager checkout -q FETCH_HEAD
+cmake -S shared/imager-oracle -B /tmp/imager-oracle -DRPI_IMAGER_SOURCE_DIR=/tmp/rpi-imager
+cmake --build /tmp/imager-oracle -j2
+python3 shared/imager_reference.py /tmp/imager-oracle/imager-oracle
+```
+
+It needs PyYAML, as the unit tests do. A new case goes in `cases.json`: the settings are fields of
+`imager_cloudinit.Settings`. `shared/test_imager_reference.py` checks the cases file, the comparison and the hash
+checks without the harness.
 
 NixOS images apply the hostname, the user, its keys and sudo choice, and the Wi-Fi network. Their cloud-init runs no
 `timezone`, `keyboard`, `packages` or `runcmd` (`os/nixos/modules/base.nix`), the same as with Imager.

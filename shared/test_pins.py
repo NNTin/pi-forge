@@ -353,25 +353,38 @@ class RepositoryTest(unittest.TestCase):
         self.assertNotIn("linux_arm64_sha256", text)
         self.assertNotIn("LarsArtmann", text)
 
+    def test_ci_checks_out_the_pinned_imager_alone(self):
+        text = (pins.ROOT / ".github/actions/checkout-rpi-imager/action.yml").read_text(encoding="utf-8")
+        # The pinned commit of the pinned repository, in a directory of its
+        # own next to pi-forge's, without credentials.
+        for pin in ("rpi-imager.repository", "rpi-imager.tag", "rpi-imager.commit"):
+            self.assertIn(f"$(python3 shared/pins.py get {pin})", text)
+        self.assertIn(
+            "    - uses: actions/checkout@v7\n"
+            "      with:\n"
+            "        repository: ${{ steps.pins.outputs.repository }}\n"
+            "        ref: ${{ steps.pins.outputs.commit }}\n"
+            "        path: ${{ inputs.path }}\n"
+            "        persist-credentials: false\n",
+            text,
+        )
+        self.assertIn('"refs/tags/$TAG^{}"', text)
+        self.assertEqual(text.count("actions/checkout@"), 1)
+
     def test_ci_compares_the_pinned_imager_with_the_contract_snapshot(self):
         text = (pins.ROOT / ".github/workflows/imager-contract.yml").read_text(encoding="utf-8")
         self.assertIn("on:\n  pull_request:\n", text)
-        # The pinned commit of the pinned repository, in a directory of its
-        # own next to pi-forge's, without credentials.
+        self.assertIn("      - uses: actions/checkout@v7\n        with:\n          path: pi-forge\n", text)
         self.assertIn(
-            "      - uses: actions/checkout@v7\n"
+            "      - uses: ./pi-forge/.github/actions/checkout-rpi-imager\n"
             "        with:\n"
-            "          repository: ${{ steps.pins.outputs.repository }}\n"
-            "          ref: ${{ steps.pins.outputs.commit }}\n"
-            "          path: rpi-imager\n"
-            "          persist-credentials: false\n",
+            "          pi-forge: pi-forge\n"
+            "          path: rpi-imager\n",
             text,
         )
-        self.assertIn("      - uses: actions/checkout@v7\n        with:\n          path: pi-forge\n", text)
         # Read by pi-forge's script, isolated from the checkout's files.
         self.assertIn("run: python3 -I pi-forge/shared/imager_contract.py check rpi-imager\n", text)
-        self.assertIn('"refs/tags/$TAG^{}"', text)
-        self.assertEqual(text.count("actions/checkout@"), 2)
+        self.assertEqual(text.count("actions/checkout@"), 1)
 
     def test_the_workflow_compares_the_flake_with_the_pins(self):
         self.assertIn("run: python3 shared/pins.py check\n", action("nixos", "check").read_text(encoding="utf-8"))
