@@ -612,7 +612,8 @@ Raspberry Pi OS does:
 - **Keyboard** (`keyboard: {layout}`): the console keymap, converted from the
   layout with systemd's `kbd-model-map` as `systemd-localed` does (`gb` is `uk`),
   and the X layout, both in `/etc/vconsole.conf`, which is the device's
-  (`i18n.imperativeLocale`) and read on every boot. The images have no X
+  (created once from `console.keyMap`, never replaced by NixOS) and read on
+  every boot. The images have no X
   server; the layout is recorded there for one. A layout without a console
   keymap leaves the console's.
 - **SSH on or off**: SSH is on when the user-data's `runcmd` holds Imager's

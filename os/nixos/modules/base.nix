@@ -128,6 +128,9 @@ in
     systemd.tmpfiles.rules = [
       "d /etc/sudoers.d 0750 root root -"
       "L+ /bin/bash - - - - /run/current-system/sw/bin/bash"
+      # Imager's keyboard (pi-forge-imager): the device's /etc/vconsole.conf,
+      # created once and kept.
+      "C /etc/vconsole.conf - - - - ${pkgs.writeText "vconsole.conf" "KEYMAP=${config.console.keyMap}\n"}"
     ];
     # The FAT partition can hold the Wi-Fi passphrase and user password hash.
     # The board module also supplies its automount options at this priority.
@@ -245,8 +248,14 @@ in
     # across reboots and activations, and later changes on the device too.
     time.timeZone = null;
     # /etc/vconsole.conf, which systemd-vconsole-setup reads on every boot, is
-    # then the device's: seeded once with console.keyMap and never replaced.
-    i18n.imperativeLocale = true;
+    # the device's: seeded once with console.keyMap and never replaced. This is
+    # what i18n.imperativeLocale does for it, but at this nixpkgs that option
+    # fails to evaluate with a console (its tmpfiles rule interpolates the
+    # function that writes vconsole.conf), and it is not needed for locale.conf.
+    # Its tmpfiles rule is with the others, under Accounts.
+    environment.etc."vconsole.conf".enable = lib.mkForce false;
+    # NixOS points localed at /etc/static/vconsole.conf, which is then absent.
+    systemd.services.systemd-localed.environment.SYSTEMD_ETC_VCONSOLE_CONF = lib.mkForce "/etc/vconsole.conf";
     systemd.services.pi-forge-imager = {
       description = "Apply Imager's time zone, keyboard and SSH settings";
       documentation = [ "https://github.com/NNTin/pi-forge/blob/main/README.md#nixos-images" ];
