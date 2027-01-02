@@ -910,6 +910,19 @@ class MergeEverySetting(unittest.TestCase):
                 merged = self.merge(device, wifi=wifi).wifi
                 self.assertEqual(merged, nd.Wifi(ssid="Another network", country="DE", password=password))
                 self.assertNotIn("key-management: sae", self.merge(device, wifi=wifi).cloud_init()["network-config"])
+        # A device with only one of the flags, each to another SSID in the
+        # old format: with a passphrase, a 64-hex key, or open.
+        for flag in ("hidden", "wpa3_only"):
+            own = off_device(wifi={"ssid": SSID, "password": PASSPHRASE, "country": "DE", flag: True})
+            self.assertTrue(getattr(own.wifi, flag))
+            for wifi, password in (({"ssid": "Another network", "password": "another-passphrase", "country": "DE"},
+                                    "another-passphrase"),
+                                   ({"ssid": "Another network", "password": "0123456789abcdef" * 4,
+                                     "country": "DE"}, "0123456789abcdef" * 4),
+                                   ({"ssid": "Another network", "country": "DE"}, "")):
+                with self.subTest(flag=flag, password=password):
+                    self.assertEqual(self.merge(own, wifi=wifi).wifi,
+                                     nd.Wifi(ssid="Another network", country="DE", password=password))
         # Given for the new network, they are set; on the device's own, they stay.
         merged = self.merge(device, wifi={"ssid": "Another network", "password": "another-passphrase",
                                           "hidden": True, "wpa3_only": True}).wifi
