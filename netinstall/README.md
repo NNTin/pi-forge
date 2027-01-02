@@ -383,8 +383,9 @@ It needs PyYAML, as the unit tests do. A new case goes in `cases.json`: the sett
 `imager_cloudinit.Settings`. `shared/test_imager_reference.py` checks the cases file, the comparison and the hash
 checks without the harness.
 
-NixOS images apply the hostname, the user, its keys and sudo choice, and the Wi-Fi network. Their cloud-init runs no
-`timezone`, `keyboard`, `packages` or `runcmd` (`os/nixos/modules/base.nix`), the same as with Imager.
+NixOS images apply the hostname, the user, its keys and sudo choice, the Wi-Fi network, the time zone, the keyboard,
+SSH on or off and SSH password login, the same as with Imager. `packages`, `apt` and the rest of `runcmd` are Raspberry
+Pi OS's and stay ignored ([NixOS images](../README.md#nixos-images)).
 
 ### Installing a device
 

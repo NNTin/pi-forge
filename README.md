@@ -592,29 +592,71 @@ The images have `vcgencmd` from Raspberry Pi's
    the OS list to get the customization screens.
 4. Set the hostname, username, local password and Wi-Fi network. Tick
    **Enable passwordless sudo** if you want sudo without a password; otherwise
-   sudo asks for this password. For SSH, select public-key authentication and
-   provide your public key. Do not use the username `ao` on the AO image or
+   sudo asks for this password. Enable SSH with your public key, with password
+   authentication, or both; leave it off for no SSH. Set the time zone and
+   keyboard layout if you want them. Do not use the username `ao` on the AO image or
    `pixy` on the EMEET image: they are the service accounts.
 
 On first boot, NixOS applies the hostname and user settings, imports the
 Wi-Fi connection into NetworkManager and generates the device's SSH host keys.
 The hostname is always Imager's: NetworkManager never sets one from the
 router's DHCP or DNS ([pi-forge#81](https://github.com/NNTin/pi-forge/issues/81)).
-SSH accepts public keys only and is limited to directly attached networks and
-any extra CIDRs in `allowed-subnets` on the firmware partition. The EMEET web
-UI uses the same network allowlist. The AO images do not open AO's port 3001. Imager doesn't offer the interfaces
-and the USB gadget for the NixOS images (they are Raspberry Pi OS's), and
-Raspberry Pi Connect and the regional settings are configured separately in
-NixOS.
+cloud-init cannot apply Imager's time zone, keyboard and SSH choices on NixOS,
+so `pi-forge-imager` (`os/nixos/files/pi_forge_imager.py`) reads the
+cloud-config that cloud-init records for the card and applies them, as
+Raspberry Pi OS does:
+
+- **Time zone** (`timezone:`): set with `timedatectl` on first boot.
+  `/etc/localtime` is the device's (`time.timeZone = null`), so it is kept
+  across reboots and NixOS activations.
+- **Keyboard** (`keyboard: {layout}`): the console keymap, converted from the
+  layout with systemd's `kbd-model-map` as `systemd-localed` does (`gb` is `uk`),
+  and the X layout, both in `/etc/vconsole.conf`, which is the device's
+  (`i18n.imperativeLocale`) and read on every boot. The images have no X
+  server; the layout is recorded there for one. A layout without a console
+  keymap leaves the console's.
+- **SSH on or off**: SSH is on when the user-data's `runcmd` holds Imager's
+  `systemctl enable --now ssh` (`ssh`, `ssh.service`, `sshd` or
+  `sshd.service`, as a list or a string) or when it gives a user SSH public
+  keys (`ssh_authorized_keys` at the top level, under `user:` or under
+  `users:`). Imager writes both when you enable SSH. Otherwise sshd does not
+  start, at first boot or after, as on Raspberry Pi OS until that `runcmd`;
+  a condition on `sshd.service` keeps it off even when asked to start. The host
+  keys are still generated on first boot.
+- **SSH password login** (`ssh_pwauth: true`): sshd accepts the user's
+  password, through a drop-in in `/run/pi-forge-imager` that `sshd_config`
+  includes before its key-only default. Without it, SSH accepts public keys
+  only. Root login stays off either way.
+
+The time zone and keyboard are applied once per cloud-init instance, as
+cloud-init's own modules are, so a later change on the device is kept; SSH is
+decided on every boot. SSH is limited to directly attached networks and
+any extra CIDRs in `allowed-subnets` on the firmware partition, with SSH on or
+off. The EMEET web UI uses the same network allowlist. The AO images do not
+open AO's port 3001. The pi-forge agent needs no SSH, so rollouts work with
+SSH off.
+
+What Imager writes for Raspberry Pi OS only stays ignored on NixOS: its
+`packages: [avahi-daemon]` (the images run avahi already), `apt:`, the rest of
+`runcmd` (its passwordless sudo rule, which cloud-init's `sudo:` already
+gives, and its `rfkill`) and the `rpi:` section. Imager doesn't offer the
+interfaces and the USB gadget for the NixOS images: their manifest entries
+don't declare them, as only Raspberry Pi OS applies `rpi:`. Raspberry Pi
+Connect is not supported.
 Keep the customized card private because the firmware partition holds the
 Imager settings.
 
 Run the first-boot test from the repository root with
 `nix build --print-build-logs ./os/nixos#checks.x86_64-linux.imager-first-boot`.
-The test gives a NixOS VM an Imager-style FAT partition and checks the hostname,
-SSH login, and NetworkManager Wi-Fi profile before and after a reboot. Its DHCP
-server hands out another hostname, as a router may, and the test checks that
-neither the first boot nor a new lease takes it.
+The test boots three NixOS VMs, each with an Imager-style FAT partition whose
+user-data `shared/imager_cloudinit.py` renders as Imager would, and checks the
+hostname and NetworkManager Wi-Fi profile before and after a reboot. The first
+has SSH with a key: key login works and password login is refused, and its time
+zone and keyboard are applied and kept after an activation and a reboot. The
+second has SSH password login, with root login refused. The third has SSH off:
+sshd doesn't run, even when started, port 22 is closed and the agent's path unit
+is still active. Its DHCP server hands out another hostname, as a router may,
+and the test checks that neither the first boot nor a new lease takes it.
 `nix build --print-build-logs ./os/nixos#checks.x86_64-linux.emeet-pixyd-user`
 boots a VM without a camera and checks that only the `pixy` service account
 runs emeet-pixyd, also after another user logs in.
@@ -778,3 +820,14 @@ emeet-pixyd at another build, such as one used to test a fork, keeps overriding
 the pinned emeet-pixyd until it is removed.
 `sudo systemctl --user -M pixy@ show emeet-pixyd -p DropInPaths -p ExecStart`
 shows it.
+
+A switch from a system older than `pi-forge-imager`
+([pi-forge#115](https://github.com/NNTin/pi-forge/issues/115)) applies the card's
+Imager settings that were ignored before. SSH then follows the card's
+user-data: it stays on where Imager enabled SSH or gave an SSH key, and goes off
+where it did neither, which is also what it does when only keys added by hand
+let you in. Before the switch, check that
+`sudo cat /var/lib/cloud/instance/cloud-config.txt` has the `systemctl enable
+--now ssh` runcmd or an `ssh_authorized_keys` entry. Afterwards,
+`sudo journalctl -u pi-forge-imager` says what it applied. The time
+zone and keyboard of the user-data are applied once, replacing ones set by hand.

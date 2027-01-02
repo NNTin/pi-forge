@@ -9,10 +9,10 @@
 let
   python = pkgs.python3.withPackages (ps: [ ps.pyyaml ]);
 
-  # The two first-boot tools, with their shebang pointing at a Python that has PyYAML.
+  # The first-boot tools, with their shebang pointing at a Python that has PyYAML.
   tools = pkgs.runCommand "pi-forge-tools" { } ''
     install -d $out/bin
-    for pair in pi_forge_network:pi-forge-network pi_forge_lan:pi-forge-lan; do
+    for pair in pi_forge_network:pi-forge-network pi_forge_lan:pi-forge-lan pi_forge_imager:pi-forge-imager; do
       substitute ${../files}/''${pair%%:*}.py $out/bin/''${pair##*:} \
         --replace-fail '#!/usr/bin/env python3' '#!${python}/bin/python3'
       chmod 755 $out/bin/''${pair##*:}
@@ -20,6 +20,8 @@ let
   '';
 
   firmware = "/boot/firmware";
+  # What pi-forge-imager writes on every boot (os/nixos/files/pi_forge_imager.py).
+  imagerRuntime = "/run/pi-forge-imager";
   lanPorts = config.services.pi-forge.lanOnlyPorts;
   frigateOnly = config.services.pi-forge.frigateOnlyPorts;
   portSet = ports: "{ ${lib.concatMapStringsSep ", " toString ports} }";
@@ -131,16 +133,39 @@ in
     # The board module also supplies its automount options at this priority.
     fileSystems."${firmware}".options = lib.mkForce [ "umask=0077" ];
 
-    # Key-only SSH. cloud-init cannot edit NixOS's read-only sshd_config, so
-    # Imager's "password authentication" choice is not honoured: set a public key.
+    # ---- SSH: on, key-only or with passwords, as Imager's user-data says. ----
+    # pi-forge-imager decides on every boot from the cloud-config cloud-init
+    # recorded: SSH is on only when the runcmd holds Imager's `systemctl
+    # enable --now ssh` or the user-data gives SSH public keys. Otherwise sshd
+    # does not start, as on Raspberry Pi OS until that runcmd: cloud-init wants
+    # sshd.service, so a condition keeps it off, not a missing wantedBy.
     services.openssh = {
       enable = true;
       settings = {
-        PasswordAuthentication = false;
+        # Set below, after pi-forge-imager's drop-in: sshd takes the first value.
+        PasswordAuthentication = null;
         KbdInteractiveAuthentication = false;
         PermitRootLogin = "no";
       };
+      # The drop-in holds only PasswordAuthentication: yes for `ssh_pwauth:
+      # true`, else no. It comes after NixOS's other settings, so it cannot
+      # change them (root login stays off), and before the key-only default,
+      # which applies when it is missing.
+      extraConfig = ''
+        Include ${imagerRuntime}/sshd_config.d/*.conf
+        PasswordAuthentication no
+      '';
     };
+    systemd.services.sshd = {
+      wants = [ "pi-forge-imager.service" ];
+      after = [ "pi-forge-imager.service" ];
+      unitConfig.ConditionPathExists = "${imagerRuntime}/ssh-enabled";
+    };
+    # sshd asks PAM for a password only when the drop-in allows passwords.
+    # NixOS enables PAM's password check only for PasswordAuthentication = true.
+    security.pam.services.sshd.unixAuth = lib.mkForce true;
+    # sshd-keygen, which nothing here changes, still creates the host keys on
+    # first boot, with SSH off too.
     services.pi-forge.lanOnlyPorts = [ 22 ];
 
     # ---- First boot: Imager's user-data through cloud-init (NoCloud). ----
@@ -183,8 +208,10 @@ in
             sudo = [ "ALL=(ALL) NOPASSWD:ALL" ];
           };
         };
-        # NixOS owns the host keys and sshd_config. Imager's generated runcmd
-        # targets Raspberry Pi OS (for example, enabling its ssh.service).
+        # NixOS owns the host keys and sshd_config; pi-forge-imager applies
+        # ssh_pwauth and reads the runcmd's SSH choice. timezone, keyboard,
+        # packages (avahi-daemon, which NixOS has), apt, rpi and runcmd are no
+        # modules here: Imager's runcmd and apt target Raspberry Pi OS.
         ssh_deletekeys = false;
         ssh_genkeytypes = [ ];
         cloud_init_modules = lib.mkForce [
@@ -206,6 +233,42 @@ in
     systemd.services.cloud-init-local = {
       unitConfig.RequiresMountsFor = firmware;
       before = [ "NetworkManager.service" ];
+    };
+
+    # ---- Time zone, keyboard and SSH from Imager's user-data. ----
+    # cloud-init's NixOS distro ignores timezone: and has no keyboard module,
+    # and its runcmd is not run (Imager's names Raspberry Pi OS's ssh.service).
+    # pi-forge-imager reads the cloud-config cloud-init recorded: after
+    # cloud-init's init stage, which records it and creates the user, and
+    # before sshd. The time zone and the keyboard are set once per instance,
+    # as cloud-init would, in files NixOS leaves mutable, so they are kept
+    # across reboots and activations, and later changes on the device too.
+    time.timeZone = null;
+    # /etc/vconsole.conf, which systemd-vconsole-setup reads on every boot, is
+    # then the device's: seeded once with console.keyMap and never replaced.
+    i18n.imperativeLocale = true;
+    systemd.services.pi-forge-imager = {
+      description = "Apply Imager's time zone, keyboard and SSH settings";
+      documentation = [ "https://github.com/NNTin/pi-forge/blob/main/README.md#nixos-images" ];
+      after = [ "cloud-init.service" ];
+      before = [ "sshd.service" ];
+      wantedBy = [ "multi-user.target" ];
+      # timedatectl and systemctl.
+      path = [ config.systemd.package ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        RuntimeDirectory = "pi-forge-imager";
+        # sshd reads the drop-in whenever it reloads.
+        RuntimeDirectoryPreserve = true;
+        ExecStart = lib.escapeShellArgs [
+          "${tools}/bin/pi-forge-imager"
+          "--runtime"
+          imagerRuntime
+          "--kbd-model-map"
+          "${config.systemd.package}/share/systemd/kbd-model-map"
+        ];
+      };
     };
     sdImage.populateFirmwareCommands = lib.mkAfter ''
       printf 'instance-id: pi-forge\n' > firmware/meta-data

@@ -85,6 +85,24 @@ in_system test -e "$system/etc/systemd/system/paths.target.wants/pi-forge-agent.
 	fail "pi-forge-agent.path is not enabled"
 echo "ok: pi-forge-agent.service is not enabled, pi-forge-agent.path is"
 
+# SSH as Imager's user-data says (pi-forge#115): key-only and root login off
+# unless pi-forge-imager's drop-in, included first, allows passwords; sshd
+# starts only when pi-forge-imager turned SSH on.
+sshd_config="$(in_system cat "$system/etc/ssh/sshd_config")" || fail "the system has no sshd_config"
+grep -qxF 'PermitRootLogin no' <<<"$sshd_config" || fail "sshd_config does not turn root login off"
+[[ "$(grep -iE '^(Include|PasswordAuthentication) ' <<<"$sshd_config")" == \
+	$'Include /run/pi-forge-imager/sshd_config.d/*.conf\nPasswordAuthentication no' ]] ||
+	fail "sshd_config does not include pi-forge-imager's drop-in before its key-only default"
+sshd_unit="$(in_system cat "$system/etc/systemd/system/sshd.service")" || fail "the system has no sshd.service"
+grep -qxF 'ConditionPathExists=/run/pi-forge-imager/ssh-enabled' <<<"$sshd_unit" ||
+	fail "sshd.service starts without pi-forge-imager turning SSH on"
+in_system test -e "$system/etc/systemd/system/multi-user.target.wants/pi-forge-imager.service" ||
+	fail "pi-forge-imager.service is not enabled"
+for mutable in localtime vconsole.conf; do
+	in_system test ! -e "$system/etc/$mutable" || fail "/etc/$mutable is NixOS's: Imager's setting would not be kept"
+done
+echo "ok: SSH follows the user-data, key-only by default; /etc/localtime and /etc/vconsole.conf are the device's"
+
 check_emeet() {
 	local binaries reported
 	compgen -G "$root/nix/store/*-emeet-pixyd-*" >/dev/null || fail "emeet-pixyd is missing from the emeet image"
