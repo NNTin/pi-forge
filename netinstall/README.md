@@ -526,7 +526,9 @@ the token its install record holds as done. Changing the token installs the devi
   removes it; the server reads the record again every 30 s, so an edit takes effect without a restart. An entry may also
   hold `refused`: why the server last refused the install of the device's settings with this token, as
   [the release check](#the-http-service) found; the next install handed out, or "done", clears it. Entries
-  without it, from older servers, stay valid.
+  without it, from older servers, stay valid. A server rolled back to before
+  [#116](https://github.com/NNTin/pi-forge/issues/116) reads an entry with `refused` as invalid until it is edited, as
+  with earlier optional fields.
 - **What was installed.** `install` describes the last attempt, written when it starts, and once "done" what the device
   runs ([#87](https://github.com/NNTin/pi-forge/issues/87)):
 

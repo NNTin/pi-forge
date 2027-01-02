@@ -412,6 +412,27 @@ class WatchRecordTest(unittest.TestCase):
         self.assertTrue(self.device_api.agents.loaded)
         self.assertEqual([line for line in lines if line["event"] == "approvals"][-1]["rejected"], 1)
 
+    def test_a_release_check_that_fails_leaves_the_rest_of_the_round(self):
+        # pi-forge#116: an unexpected exception of check_releases is logged
+        # once, by its class, and the view, the agents and the approvals are
+        # still read and written that round.
+        def check_releases():
+            raise RuntimeError("a text that may hold a value: SECRET")
+
+        self.installs.check_releases = check_releases
+        self.fakes.add_configmap("netinstall-approvals")
+        self.fakes.configmaps["netinstall-approvals"]["data"] = {"a" * 64: "approved"}
+        lines = self.watch(lambda round: round == 2)
+        # Two rounds, one line.
+        failed = [{name: value for name, value in line.items() if name != "time"}
+                  for line in lines if line["event"].startswith("releases")]
+        self.assertEqual(failed, [{"event": "releases-failed", "error": "RuntimeError"}])
+        self.assertNotIn("watch-failed", [line["event"] for line in lines])
+        self.assertNotIn("SECRET", json.dumps(lines))
+        self.assertEqual(sorted(self.view_data()), ["dc-a6-32-00-00-01", "dc-a6-32-00-00-02", "settings"])
+        self.assertTrue(self.device_api.agents.loaded)
+        self.assertEqual(self.device_api.approvals, {"a" * 64: "approved"})
+
     def test_a_view_someone_else_cleared_is_written_again(self):
         views = []
 

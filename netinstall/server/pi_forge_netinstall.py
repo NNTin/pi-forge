@@ -296,17 +296,25 @@ def watch(device_settings, rollouts, installs, view, device_api, cache, stopping
     is logged."""
     errors = {}
 
-    def attempt(what, action):
-        """Run action; a KubernetesError is logged once, until it changes or action works."""
+    def attempt(what, action, unexpected=False):
+        """Run action; a KubernetesError is logged once, until it changes or
+        action works. With unexpected, so is any other exception, by its
+        class only, as the watcher logs it: its text may hold a value."""
         try:
             action()
         except KubernetesError as error:
-            if errors.get(what) != str(error):
-                log(f"{what}-unavailable", error=str(error))
-            errors[what] = str(error)
-            return False
-        errors.pop(what, None)
-        return True
+            problem = (f"{what}-unavailable", str(error))
+        except Exception as error:  # noqa: BLE001 - the rest of the round still runs
+            if not unexpected:
+                raise
+            problem = (f"{what}-failed", error.__class__.__name__)
+        else:
+            errors.pop(what, None)
+            return True
+        if errors.get(what) != problem:
+            log(problem[0], error=problem[1])
+        errors[what] = problem
+        return False
 
     record_seen = None
     record_read = None
@@ -328,8 +336,9 @@ def watch(device_settings, rollouts, installs, view, device_api, cache, stopping
                 installs.set_devices(snapshot.devices)
                 view.set(snapshot.view())
             attempt("rollouts", lambda: installs.set_rollouts(rollouts.read()))
-            # Arms the rollouts whose releases allow them (pi-forge#116).
-            installs.check_releases()
+            # Arms the rollouts whose releases allow them (pi-forge#116). A
+            # failure leaves the rest of the round to run.
+            attempt("releases", installs.check_releases, unexpected=True)
             attempt("devices-view", view.flush)
             attempt("agents", device_api.load)
             attempt("approvals", lambda: device_api.set_approvals(device_api.approvals_reader.read()))
