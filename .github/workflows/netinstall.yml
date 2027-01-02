@@ -984,7 +984,9 @@ jobs:
             echo "the page's log holds the passphrase or the login password from the browser" >&2
             exit 1
           fi
-          test "$(grep -cF '"event": "rollout-cancelled"' control.log)" = 3
+          # Cancelled: the three rollouts of the step above (the plain one,
+          # with settings, with a login password) and Chrome's.
+          test "$(grep -cF '"event": "rollout-cancelled"' control.log)" = 4
 
       - name: Stop the page
         if: always()
