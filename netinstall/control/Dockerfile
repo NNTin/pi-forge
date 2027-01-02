@@ -14,7 +14,7 @@
 FROM alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2 AS libxcrypt
 ARG LIBXCRYPT_VERSION=4.5.2
 ARG LIBXCRYPT_SHA256=71513a31c01a428bccd5367a32fd95f115d6dac50fb5b60c779d5c7942aec071
-RUN apk add --no-cache build-base perl \
+RUN apk add --no-cache build-base linux-headers perl \
     && wget -q -O /tmp/libxcrypt.tar.xz \
         "https://github.com/besser82/libxcrypt/releases/download/v${LIBXCRYPT_VERSION}/libxcrypt-${LIBXCRYPT_VERSION}.tar.xz" \
     && echo "${LIBXCRYPT_SHA256}  /tmp/libxcrypt.tar.xz" | sha256sum -c - \
