@@ -131,6 +131,12 @@ in
       # Imager's keyboard (pi-forge-imager): the device's /etc/vconsole.conf,
       # created once and kept.
       "C /etc/vconsole.conf - - - - ${pkgs.writeText "vconsole.conf" "KEYMAP=${config.console.keyMap}\n"}"
+      # systemd-localed discards a keymap it cannot find, and does not find
+      # kbd's through /etc/kbd, whose files are symlinks
+      # (https://github.com/NixOS/nixpkgs/issues/286283): without this,
+      # localectl reports no keymap and `localectl set-keymap` fails. The
+      # console itself loads the keymap with kbd's loadkeys, which reads /etc/kbd.
+      "L /usr/share/keymaps - - - - ${pkgs.kbd}/share/keymaps"
     ];
     # The FAT partition can hold the Wi-Fi passphrase and user password hash.
     # The board module also supplies its automount options at this priority.

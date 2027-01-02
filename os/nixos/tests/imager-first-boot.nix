@@ -217,7 +217,8 @@ in
         conf = machine.succeed("cat /etc/vconsole.conf")
         for line in (f"KEYMAP={keymap}", f"XKBLAYOUT={layout}", "XKBMODEL=pc105"):
             assert line in conf.splitlines(), conf
-        machine.succeed(f"localectl status | grep -F 'VC Keymap: {keymap}'")
+        status = machine.succeed("localectl status")
+        assert re.search(rf"VC Keymap: {re.escape(keymap)}\s*$", status, re.MULTILINE), status
 
     def check_german_keys(machine):
         # The console has the German keymap loaded: the key right of T is Z.
@@ -269,10 +270,12 @@ in
         check_german_keys(keys)
         # Once per instance: a change on the device is kept after a reboot.
         keys.succeed("timedatectl set-timezone Europe/Paris")
+        keys.succeed("localectl set-keymap --no-convert fr")
         keys.shutdown()
         keys.start()
         keys.wait_for_unit("pi-forge-imager.service")
         assert keys.succeed("timedatectl show -p Timezone --value").strip() == "Europe/Paris"
+        keys.succeed("grep -Fx KEYMAP=fr /etc/vconsole.conf")
         keys.shutdown()
 
     with subtest("SSH with password login"):

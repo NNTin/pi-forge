@@ -615,7 +615,8 @@ Raspberry Pi OS does:
   (created once from `console.keyMap`, never replaced by NixOS) and read on
   every boot. The images have no X
   server; the layout is recorded there for one. A layout without a console
-  keymap leaves the console's.
+  keymap leaves the console's. `localectl status` shows it, and
+  `localectl set-keymap` changes it later.
 - **SSH on or off**: SSH is on when the user-data's `runcmd` holds Imager's
   `systemctl enable --now ssh` (`ssh`, `ssh.service`, `sshd` or
   `sshd.service`, as a list or a string) or when it gives a user SSH public
