@@ -528,6 +528,28 @@ DEVICE_CAPABILITIES = _capabilities(DEVICE, (
 CAPABILITIES = {OS: OS_CAPABILITIES, DEVICE: DEVICE_CAPABILITIES}
 
 
+def family_capabilities(init_format):
+    """The OS capabilities that pi-forge's images of an init_format declare,
+    in the registry's order: each supported capability that gates a
+    supported setting pi-forge applies to that init_format. So Imager, and
+    the page, offer a setting exactly for the family that honours it."""
+    gating = {
+        setting.gate.capability for setting in SETTINGS.values()
+        if setting.status == SUPPORTED and init_format in setting.init_formats
+        and setting.gate.rule in (OS_CAPABILITY, DEVICE_AND_OS_CAPABILITY)
+        and not (setting.gate.cc_rpi and init_format != CC_RPI)
+    }
+    return tuple(name for name, capability in OS_CAPABILITIES.items()
+                 if capability.status == SUPPORTED and name in gating)
+
+
+def supported_device_capabilities():
+    """The device capabilities pi-forge supports, in the registry's order:
+    what a board's imager.devices entry declares, less what the board
+    lacks."""
+    return tuple(name for name, capability in DEVICE_CAPABILITIES.items() if capability.status == SUPPORTED)
+
+
 # Keys Imager reads or writes that are no setting of their own, and why
 # pi-forge never gives them.
 UNUSED_KEYS = {

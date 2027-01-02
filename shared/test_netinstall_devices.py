@@ -679,13 +679,25 @@ class EverySetting(unittest.TestCase):
         self.device({**without, "image": "pi-forge-ao"}, capabilities=required)
         self.device(without)
 
-    def test_no_family_declares_user_required_yet(self):
-        # pi-forge#114 declares it; until then a file without hashes stays valid.
+    def test_both_families_declare_user_required(self):
+        # pi-forge#114: every device needs a password hash, whatever its
+        # image (the owner's part is pi-forge#128).
         declared = nd.declared_capabilities()
         self.assertEqual(set(declared.os), set(imager_cloudinit.INIT_FORMATS))
         for init_format in imager_cloudinit.INIT_FORMATS:
-            self.assertNotEqual(declared.offer(init_format).setting("user_required").state, imager_settings.OFFERED)
-        self.device({"user": {"name": "pi-forge"}}, capabilities=declared)
+            self.assertEqual(declared.offer(init_format).setting("user_required").state, imager_settings.OFFERED)
+        for image, family in (("pi-forge-nixos-ao-rpi4", "NixOS"), ("pi-forge-ao", "Raspberry Pi OS")):
+            with self.subTest(image=image):
+                self.assertEqual(self.errors(document({"image": image, "user": {"name": "pi-forge"}}), declared), [
+                    f"device {MAC}: user.password_hash: missing; the {family} images require a user and a login "
+                    "password (user_required): add a crypt(3) hash, such as `mkpasswd -m yescrypt` prints"])
+        self.assertEqual(self.device(capabilities=declared).password_hash, HASH)
+
+    def test_the_declared_capabilities_are_the_manifests(self):
+        # The board of the network install is a Pi 4: it has the USB gadget.
+        declared = nd.declared_capabilities()
+        self.assertEqual(declared.device, ("i2c", "spi", "onewire", "serial", "usb_otg"))
+        self.device({"image": "pi-forge-ao", "interfaces": {"i2c": True, "usb_gadget": True}}, capabilities=declared)
 
     def test_check_uses_the_capabilities_of_the_manifest_script(self):
         script = Path(tempfile.mkdtemp()) / "create-imager-manifest.py"

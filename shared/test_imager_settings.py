@@ -569,6 +569,43 @@ class RegistryTest(unittest.TestCase):
                      for name, capability in capabilities.items() if capability.status == SUPPORTED}
         self.assertEqual(supported, gated)
 
+    def test_what_each_family_declares(self):
+        # What shared/create-imager-manifest.py writes (pi-forge#114): the
+        # interfaces and the USB gadget on Raspberry Pi OS only.
+        self.assertEqual(registry.family_capabilities("cloudinit-rpi"),
+                         ("passwordless_sudo", "user_required", "i2c", "spi", "onewire", "serial", "usb_otg"))
+        self.assertEqual(registry.family_capabilities("cloudinit"), ("passwordless_sudo", "user_required"))
+        for init_format in ("", "none", "systemd", "rpi-preseed", "unknown"):
+            with self.subTest(init_format=init_format):
+                self.assertEqual(registry.family_capabilities(init_format), ())
+        self.assertEqual(registry.supported_device_capabilities(),
+                         ("i2c", "spi", "onewire", "serial", "serial_on_console_only", "usb_otg"))
+
+    def test_a_family_declares_a_capability_for_every_setting_it_honours(self):
+        # Each setting a family's declared capabilities offer is one that
+        # pi-forge supports on that family, and the other way round.
+        for init_format in registry.PI_FORGE_FORMATS:
+            declared = registry.family_capabilities(init_format)
+            offer = registry.offer(init_format, declared, registry.supported_device_capabilities())
+            with self.subTest(init_format=init_format):
+                self.assertEqual(
+                    {o.setting.name for o in offer.offered()},
+                    {s.name for s in registry.SETTINGS.values()
+                     if s.status == SUPPORTED and init_format in s.init_formats},
+                )
+                self.assertEqual({c.state for c in offer.capabilities}, {SUPPORTED})
+
+    def test_nothing_unsupported_is_declared(self):
+        # An unported or excluded capability never comes into a family's
+        # list by itself: it needs a supported setting first.
+        unported = dataclasses.replace(registry.SETTINGS["usb_gadget"], status=UNPORTED, port="")
+        with mock.patch.dict(registry.SETTINGS, {"usb_gadget": unported}), \
+                mock.patch.dict(registry.OS_CAPABILITIES,
+                                {"usb_otg": dataclasses.replace(registry.OS_CAPABILITIES["usb_otg"], status=UNPORTED)}):
+            self.assertNotIn("usb_otg", registry.family_capabilities("cloudinit-rpi"))
+        for init_format in registry.PI_FORGE_FORMATS:
+            self.assertFalse({"secure_boot", "rpi_connect"} & set(registry.family_capabilities(init_format)))
+
 
 class ImagerCustomizationTest(unittest.TestCase):
     """imager_customization: the port's settings as Imager's keys. The
