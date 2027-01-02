@@ -25,6 +25,9 @@ let
         networking.hostName = lib.mkForce image.networking.hostName;
         # To log in with a password over SSH, inside the VM.
         environment.systemPackages = [ pkgs.sshpass ];
+        # The images can switch (nixos-rebuild switch); test VMs cannot by
+        # default. The test activates the system again, as a switch does.
+        system.switch.enable = true;
         virtualisation = {
           cores = 2;
           fileSystems."/boot/firmware" = {
