@@ -85,6 +85,8 @@ class App:
             },
             "disk": device.disk,
             "cloud_init": device.cloud_init(enrollment),
+            # What Imager appends to cmdline.txt: the Wi-Fi country.
+            "cmdline_append": device.cmdline_append(),
         }
         return install, {"image": image.name, "release": image.tag, "attempt": attempt, "agent": proof is not None}
 

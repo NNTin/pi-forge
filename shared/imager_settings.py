@@ -209,7 +209,8 @@ NOT_SUPPORTED = "not supported by pi-forge"
 
 def _interface(name, label, key, capability, devices_name, effect, explanation):
     return Setting(
-        name=name, label=label, page="IfAndFeaturesCustomizationStep", imager_keys=(key,),
+        name=name, status=SUPPORTED, port=name, label=label, page="IfAndFeaturesCustomizationStep",
+        imager_keys=(key,),
         gate=Gate(DEVICE_AND_OS_CAPABILITY, capability, cc_rpi=True), init_formats=ONLY_RASPBERRY_PI_OS,
         field=Field(BOOLEAN, ("true or false",)), secrecy=SHOWN,
         devices_field=f"interfaces.{devices_name}", rollout_field=f"interfaces.{devices_name}",
@@ -225,6 +226,9 @@ SERIAL_CHOICES = (
     Choice("hardware", "Hardware"),
     Choice("console", "Console", Gate(DEVICE_CAPABILITY, "serial_on_console_only")),
 )
+
+# Imager's value of each serial mode.
+SERIAL_IMAGER = {choice.value: choice.imager for choice in SERIAL_CHOICES}
 
 _SETTINGS = (
     Setting(
@@ -302,7 +306,7 @@ _SETTINGS = (
               "the user sudoes through wheel with the password",
     ),
     Setting(
-        name="ssh_enabled", label="SSH", page="RemoteAccessStep", imager_keys=("sshEnabled",),
+        name="ssh_enabled", status=SUPPORTED, port="ssh_enabled", label="SSH", page="RemoteAccessStep", imager_keys=("sshEnabled",),
         gate=EVERY, init_formats=BOTH,
         field=Field(BOOLEAN, ("true or false", "on needs SSH keys or password login")),
         secrecy=SHOWN, devices_field="ssh.enabled", rollout_field="ssh.enabled",
@@ -326,7 +330,7 @@ _SETTINGS = (
         nixos="cloud-init writes them to the user's ~/.ssh/authorized_keys",
     ),
     Setting(
-        name="ssh_password_authentication", label="SSH password login", page="RemoteAccessStep",
+        name="ssh_password_authentication", status=SUPPORTED, port="ssh_password_authentication", label="SSH password login", page="RemoteAccessStep",
         imager_keys=("sshPasswordAuth",), gate=EVERY, init_formats=BOTH,
         field=Field(BOOLEAN, ("true or false", "needs the login password")),
         secrecy=SHOWN, devices_field="ssh.password_authentication", rollout_field="ssh.password_authentication",
@@ -359,7 +363,7 @@ _SETTINGS = (
         nixos="NetworkManager joins the network with it (WPA-PSK, or SAE with WPA3-only)",
     ),
     Setting(
-        name="wifi_open", status=SUPPORTED, port="wifi_password", label="Open Wi-Fi network", page="WifiCustomizationStep",
+        name="wifi_open", status=SUPPORTED, port="wifi_open", label="Open Wi-Fi network", page="WifiCustomizationStep",
         imager_keys=("wifiMode",), gate=EVERY, init_formats=BOTH,
         field=Field(BOOLEAN, ("true or false", "true: the network has no passphrase, and wifi.password is left out")),
         # A field of its own: one field never has two secrecies, and
@@ -382,7 +386,7 @@ _SETTINGS = (
         nixos="pi-forge-network sets it as the regulatory domain",
     ),
     Setting(
-        name="wifi_hidden", label="Hidden Wi-Fi network", page="WifiCustomizationStep",
+        name="wifi_hidden", status=SUPPORTED, port="wifi_hidden", label="Hidden Wi-Fi network", page="WifiCustomizationStep",
         imager_keys=("wifiHidden",), gate=EVERY, init_formats=BOTH,
         field=Field(BOOLEAN, ("true or false", "needs a Wi-Fi network")),
         secrecy=SHOWN, devices_field="wifi.hidden", rollout_field="wifi.hidden",
@@ -392,7 +396,7 @@ _SETTINGS = (
         nixos="the NetworkManager connection pi-forge-network writes has hidden=true",
     ),
     Setting(
-        name="wifi_wpa3_only", label="WPA3 only", page="WifiCustomizationStep",
+        name="wifi_wpa3_only", status=SUPPORTED, port="wifi_wpa3_only", label="WPA3 only", page="WifiCustomizationStep",
         imager_keys=("wifiMode",), gate=EVERY, init_formats=BOTH,
         field=Field(BOOLEAN, (
             "true or false",
@@ -411,7 +415,7 @@ _SETTINGS = (
     _interface("onewire", "1-Wire", "enable1Wire", "onewire", "onewire", "turns on 1-Wire (the w1-gpio overlay)",
                "The 1-Wire bus on a GPIO pin."),
     Setting(
-        name="serial", label="Serial", page="IfAndFeaturesCustomizationStep", imager_keys=("enableSerial",),
+        name="serial", status=SUPPORTED, port="serial", label="Serial", page="IfAndFeaturesCustomizationStep", imager_keys=("enableSerial",),
         gate=Gate(DEVICE_AND_OS_CAPABILITY, "serial", cc_rpi=True), init_formats=ONLY_RASPBERRY_PI_OS,
         field=Field(CHOICE, (
             "one of disabled, default, console_and_hardware, hardware, console",
@@ -429,7 +433,7 @@ _SETTINGS = (
                "makes the USB-C port a USB gadget (dwc2, rpi-usb-gadget)",
                "The device appears to a computer on its USB-C port as a network and storage device."),
     Setting(
-        name="user_required", label="A user is required", page="UserCustomizationStep", imager_keys=(),
+        name="user_required", status=SUPPORTED, port="user_required", label="A user is required", page="UserCustomizationStep", imager_keys=(),
         gate=Gate(OS_CAPABILITY, "user_required"), init_formats=BOTH,
         field=Field(NONE, ("the settings must have a user name and a password hash",)),
         secrecy=SHOWN, devices_field="", rollout_field="",
@@ -563,19 +567,29 @@ def imager_customization(settings):
     text("sshUserPassword", settings.password_hash)
     if settings.passwordless_sudo:
         imager["passwordlessSudo"] = True
-    # RemoteAccessStep: the port turns SSH on, with public-key login only,
-    # exactly when there are keys; sshAuthorizedKeys holds one per line.
-    if settings.ssh_keys:
+    # RemoteAccessStep: SSH on, with public keys and/or password login;
+    # sshAuthorizedKeys holds one key per line.
+    if settings.ssh_enabled:
         imager["sshEnabled"] = True
-        imager["sshPasswordAuth"] = False
-        imager["sshAuthorizedKeys"] = "\n".join(settings.ssh_keys)
+        imager["sshPasswordAuth"] = settings.ssh_password_authentication
+        text("sshAuthorizedKeys", "\n".join(settings.ssh_keys))
     # WifiCustomizationStep: a network is configured exactly when it has an
-    # SSID; without a passphrase it is open, with one WPA2/WPA3 ("secure").
+    # SSID, and it is open, WPA3-only or WPA2/WPA3 ("secure").
     if settings.wifi_ssid:
         imager["wifiConfigured"] = True
         imager["wifiSSID"] = settings.wifi_ssid
-        imager["wifiMode"] = "secure" if settings.wifi_password else "open"
+        imager["wifiMode"] = "open" if settings.wifi_open else "wpa3" if settings.wifi_wpa3_only else "secure"
         text("wifiPassword", settings.wifi_password)
+        if settings.wifi_hidden:
+            imager["wifiHidden"] = True
+    # IfAndFeaturesCustomizationStep: the interfaces and the USB gadget.
+    for setting in SETTINGS.values():
+        if setting.gate.cc_rpi and setting.field.kind == BOOLEAN and getattr(settings, setting.port):
+            (key,) = setting.imager_keys
+            imager[key] = True
+    if settings.serial != "disabled":
+        imager["enableSerial"] = SERIAL_IMAGER[settings.serial]
+    # user_required is a check of the wizard's, with no key.
     return imager
 
 

@@ -4,8 +4,12 @@
     "generator (imager-oracle) and pi-forge's port (shared/imager_cloudinit.py), for both cloud-init formats.",
     "settings are fields of imager_cloudinit.Settings; imager_settings.imager_customization maps them to Imager's",
     "keys. Placeholders only: every password, hash and key here is made up.",
-    "cases: each setting the port covers, alone; the combinations of the golden files",
-    "(shared/testdata/netinstall/expected/); and escaping edge cases.",
+    "init_formats, if given, are the formats a case runs for: the rpi: settings run for cloudinit-rpi alone, as the",
+    "port refuses them for cloudinit. golden: the case's cloud-init files are golden files too, in",
+    "shared/testdata/imager/expected/NAME/, for the one init_format it names.",
+    "cases: each setting the port covers, alone, with what it needs; the serial modes; the combinations of the",
+    "golden files (shared/testdata/netinstall/expected/) and of pi-forge#112; escaping edge cases; and the golden",
+    "cases.",
     "hashes: cryptPassword for a password and an OS release_date."
   ],
   "cases": [
@@ -18,37 +22,70 @@
     {"name": "password", "settings": {"user": "pi-forge", "password_hash": "$y$jB5$madeupmadeupmadeupmade$0000000000000000000000000000000000000000000"}},
     {"name": "password-without-user", "settings": {"password_hash": "$5$madeupsalt$0000000000000000000000000000000000000000000"}},
     {"name": "passwordless-sudo", "settings": {"passwordless_sudo": true}},
-    {"name": "ssh-key", "settings": {"user": "pi-forge", "ssh_keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA made-up"]}},
-    {"name": "ssh-keys", "settings": {"user": "pi-forge", "ssh_keys": [
+    {"name": "ssh-key", "settings": {"user": "pi-forge", "ssh_enabled": true, "ssh_keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA made-up"]}},
+    {"name": "ssh-keys", "settings": {"user": "pi-forge", "ssh_enabled": true, "ssh_keys": [
       "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA first",
       "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB second",
       "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
     ]}},
-    {"name": "wifi-ssid", "settings": {"wifi_ssid": "Made-up network"}},
     {"name": "wifi-password", "settings": {"wifi_ssid": "Made-up network", "wifi_password": "made-up-passphrase"}},
-    {"name": "wifi-open", "settings": {"wifi_ssid": "Made-up open network", "wifi_password": ""}},
+    {"name": "wifi-open", "settings": {"wifi_ssid": "Made-up open network", "wifi_open": true}},
     {"name": "wifi-country", "settings": {"wifi_ssid": "Made-up network", "wifi_password": "made-up-passphrase", "wifi_country": "DE"}},
     {"name": "wifi-country-without-network", "settings": {"wifi_country": "DE"}},
+    {"name": "ssh-password-login", "settings": {"user": "pi-forge", "password_hash": "$y$jB5$madeupmadeupmadeupmade$0000000000000000000000000000000000000000000", "ssh_enabled": true, "ssh_password_authentication": true}},
+    {"name": "wifi-hidden", "settings": {"wifi_ssid": "Made-up hidden network", "wifi_password": "made-up-passphrase", "wifi_hidden": true}},
+    {"name": "wifi-wpa3-only", "settings": {"wifi_ssid": "Made-up network", "wifi_password": "made-up-passphrase", "wifi_wpa3_only": true}},
+    {"name": "i2c", "init_formats": ["cloudinit-rpi"], "settings": {"i2c": true}},
+    {"name": "spi", "init_formats": ["cloudinit-rpi"], "settings": {"spi": true}},
+    {"name": "onewire", "init_formats": ["cloudinit-rpi"], "settings": {"onewire": true}},
+    {"name": "usb-gadget", "init_formats": ["cloudinit-rpi"], "settings": {"usb_gadget": true}},
+    {"name": "serial-disabled", "settings": {"serial": "disabled"}},
+    {"name": "serial-default", "init_formats": ["cloudinit-rpi"], "settings": {"serial": "default"}},
+    {"name": "serial-console-and-hardware", "init_formats": ["cloudinit-rpi"], "settings": {"serial": "console_and_hardware"}},
+    {"name": "serial-hardware", "init_formats": ["cloudinit-rpi"], "settings": {"serial": "hardware"}},
+    {"name": "serial-console", "init_formats": ["cloudinit-rpi"], "settings": {"serial": "console"}},
+    {"name": "user-required", "settings": {"user": "pi-forge", "password_hash": "$y$jB5$madeupmadeupmadeupmade$0000000000000000000000000000000000000000000", "user_required": true}},
+
+    {"name": "ssh-password-login-with-keys", "settings": {
+      "user": "pi-forge", "password_hash": "$y$jB5$madeupmadeupmadeupmade$0000000000000000000000000000000000000000000", "ssh_enabled": true, "ssh_password_authentication": true,
+      "ssh_keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA test@pi-forge"]}},
+    {"name": "ssh-off-with-a-user", "settings": {
+      "hostname": "pi-forge", "user": "pi-forge", "password_hash": "$y$jB5$madeupmadeupmadeupmade$0000000000000000000000000000000000000000000", "passwordless_sudo": true}},
+    {"name": "wifi-hidden-wpa3-only", "settings": {
+      "wifi_ssid": "Made-up hidden network", "wifi_password": "made-up-passphrase", "wifi_hidden": true, "wifi_wpa3_only": true,
+      "wifi_country": "DE"}},
+    {"name": "wifi-hidden-open", "settings": {"wifi_ssid": "Made-up hidden open network", "wifi_open": true, "wifi_hidden": true}},
+    {"name": "wifi-wpa3-only-line-terminators", "settings": {"wifi_ssid": "Made-up network", "wifi_password": "made-up\r\npassphrase\n", "wifi_wpa3_only": true}},
+    {"name": "wifi-wpa3-only-63-hex-digits", "settings": {
+      "wifi_ssid": "Made-up network", "wifi_password": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde", "wifi_wpa3_only": true}},
+    {"name": "wifi-wpa3-only-128-characters", "settings": {
+      "wifi_ssid": "Made-up network", "wifi_wpa3_only": true,
+      "wifi_password": "made-up-passphrase-made-up-passphrase-made-up-passphrase-made-up-passphrase-made-up-passphrase-made-up-passphrase-made-up-passph"}},
+    {"name": "every-interface", "init_formats": ["cloudinit-rpi"], "settings": {
+      "i2c": true, "spi": true, "onewire": true, "serial": "console_and_hardware", "usb_gadget": true}},
+    {"name": "every-interface-with-ssh-sudo-and-country", "init_formats": ["cloudinit-rpi"], "settings": {
+      "user": "pi-forge", "ssh_enabled": true, "ssh_keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA test@pi-forge"], "passwordless_sudo": true, "wifi_country": "DE",
+      "i2c": true, "spi": true, "onewire": true, "serial": "hardware", "usb_gadget": true}},
 
     {"name": "golden-sudo-wifi", "settings": {
       "hostname": "raspios-sudo-wifi", "timezone": "Europe/Berlin", "keyboard": "de", "user": "pi-forge",
-      "ssh_keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA test@pi-forge"],
+      "ssh_enabled": true, "ssh_keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA test@pi-forge"],
       "passwordless_sudo": true, "wifi_ssid": "Made-up network", "wifi_password": "made-up-passphrase", "wifi_country": "de"}},
     {"name": "golden-sudo-nowifi-password", "settings": {
       "hostname": "raspios-sudo-nowifi", "timezone": "Europe/Berlin", "keyboard": "de", "user": "imager_test",
       "password_hash": "$y$jB5$madeupmadeupmadeupmade$0000000000000000000000000000000000000000000",
-      "ssh_keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA test@pi-forge"],
+      "ssh_enabled": true, "ssh_keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA test@pi-forge"],
       "passwordless_sudo": true}},
     {"name": "golden-nosudo-open-wifi", "settings": {
       "hostname": "raspios-nosudo-wifi", "timezone": "Europe/Berlin", "keyboard": "de", "user": "pi-forge",
-      "ssh_keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA test@pi-forge"],
-      "wifi_ssid": "Café \"Pi\" \\ net", "wifi_country": "GB"}},
+      "ssh_enabled": true, "ssh_keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA test@pi-forge"],
+      "wifi_open": true, "wifi_ssid": "Café \"Pi\" \\ net", "wifi_country": "GB"}},
     {"name": "golden-nosudo-nowifi-no-locale", "settings": {
       "hostname": "raspios-nosudo-nowifi", "user": "pi-forge",
-      "ssh_keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA test@pi-forge"]}},
+      "ssh_enabled": true, "ssh_keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA test@pi-forge"]}},
     {"name": "golden-sudo-two-keys-hex-psk", "settings": {
       "hostname": "nixos-sudo-wifi", "timezone": "Europe/Berlin", "keyboard": "de", "user": "pi-forge",
-      "ssh_keys": [
+      "ssh_enabled": true, "ssh_keys": [
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA first",
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB second"],
       "passwordless_sudo": true, "wifi_ssid": "Made-up network",
@@ -56,7 +93,7 @@
     {"name": "golden-nosudo-password-and-keys", "settings": {
       "hostname": "nixos-nosudo-wifi", "timezone": "Europe/Berlin", "keyboard": "de", "user": "pi-forge",
       "password_hash": "$6$madeupsalt$000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
-      "ssh_keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA test@pi-forge"],
+      "ssh_enabled": true, "ssh_keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA test@pi-forge"],
       "wifi_ssid": "Made-up network", "wifi_password": "made-up-passphrase", "wifi_country": "de"}},
     {"name": "password-and-sudo-without-keys", "settings": {
       "hostname": "pi-forge", "user": "pi-forge", "passwordless_sudo": true,
@@ -64,37 +101,47 @@
 
     {"name": "escape-quotes-and-backslashes", "settings": {
       "hostname": "a\"b\\c", "timezone": "Tz\"\\", "keyboard": "k\"b\\", "user": "u\"s\\er",
-      "password_hash": "$5$\"\\$made-up", "ssh_keys": ["ssh-ed25519 AAAA \"quoted\" \\back\\slash"],
+      "password_hash": "$5$\"\\$made-up", "ssh_enabled": true, "ssh_keys": ["ssh-ed25519 AAAA \"quoted\" \\back\\slash"],
       "wifi_ssid": "\"quoted\" \\ ssid\\", "wifi_password": "pass\"phrase\\", "wifi_country": "d\"e"}},
     {"name": "escape-non-ascii-ssid", "settings": {"wifi_ssid": "Café ☕ Küche 日本 😀", "wifi_password": "pässphräse-ü"}},
     {"name": "escape-non-ascii-elsewhere", "settings": {
       "hostname": "höst", "timezone": "Europe/Zürich", "keyboard": "de(nodeadkeys)", "user": "jürgen",
-      "ssh_keys": ["ssh-ed25519 AAAA kommentar-ü"], "passwordless_sudo": true}},
+      "ssh_enabled": true, "ssh_keys": ["ssh-ed25519 AAAA kommentar-ü"], "passwordless_sudo": true}},
     {"name": "escape-ascii-controls-ssid", "settings": {"wifi_ssid": "\t\b\f\u0001\u001b\u001f\u007f net\n\r", "wifi_password": "made-up-passphrase"}},
     {"name": "escape-nul-in-ssid", "settings": {"wifi_ssid": "a\u0000b", "wifi_password": "made-up-passphrase"}},
-    {"name": "escape-unicode-controls-ssid", "settings": {"wifi_ssid": "\u0080\u0085\u009f\u00a0\u2028\u2029\ufeff\ufffe\uffff end"}},
+    {"name": "escape-unicode-controls-ssid", "settings": {"wifi_open": true, "wifi_ssid": "\u0080\u0085\u009f\u00a0\u2028\u2029\ufeff\ufffe\uffff end"}},
     {"name": "escape-controls-elsewhere", "settings": {
       "hostname": "h\u0001\u007fost", "timezone": "t\tz", "keyboard": "k\u0085b", "user": "u\u2028ser",
-      "ssh_keys": ["ssh-ed25519 AAAA c\tomment\u0001"]}},
+      "ssh_enabled": true, "ssh_keys": ["ssh-ed25519 AAAA c\tomment\u0001"]}},
     {"name": "passphrase-line-terminators", "settings": {"wifi_ssid": "Made-up network", "wifi_password": "pass\r\nphrase\n"}},
-    {"name": "passphrase-only-line-terminators", "settings": {"wifi_ssid": "Made-up network", "wifi_password": "\r\n"}},
+    {"name": "passphrase-only-line-terminators", "settings": {"wifi_open": true, "wifi_ssid": "Made-up network", "wifi_password": "\r\n"}},
     {"name": "trimmed-values", "settings": {
       "hostname": "  pi-forge\t", "timezone": "\tEurope/Berlin ", "keyboard": " de ", "user": "  pi-forge  ",
-      "ssh_keys": ["  ssh-ed25519 AAAA padded  "], "wifi_ssid": " spaced ssid ", "wifi_password": " spaced passphrase ",
+      "ssh_enabled": true, "ssh_keys": ["  ssh-ed25519 AAAA padded  "], "wifi_ssid": " spaced ssid ", "wifi_password": " spaced passphrase ",
       "wifi_country": " nl "}},
     {"name": "trimmed-controls-and-unicode-spaces", "settings": {
       "hostname": "\u001fpi-forge\u001c", "timezone": "\u00a0Europe/Berlin\u2003", "keyboard": "\u0085de\u3000",
-      "user": "\u001epi-forge\u001d", "ssh_keys": ["\u2028ssh-ed25519 AAAA made-up\u001f"], "wifi_ssid": "Made-up network",
+      "user": "\u001epi-forge\u001d", "ssh_enabled": true, "ssh_keys": ["\u2028ssh-ed25519 AAAA made-up\u001f"], "wifi_open": true, "wifi_ssid": "Made-up network",
       "wifi_country": "\u001fnl\u00a0"}},
     {"name": "whitespace-only", "settings": {"hostname": "   ", "timezone": "\t", "keyboard": " ", "wifi_country": "  "}},
-    {"name": "lower-case-country", "settings": {"wifi_ssid": "Made-up network", "wifi_country": "gb"}},
-    {"name": "country-special-case-mapping", "settings": {"wifi_ssid": "Made-up network", "wifi_country": "ßﬁǆı"}},
-    {"name": "country-that-is-no-code", "settings": {"wifi_ssid": "Made-up network", "wifi_country": "Deutschland"}},
-    {"name": "shell-quote-apostrophe", "settings": {"user": "o'brien", "ssh_keys": ["ssh-ed25519 AAAA made-up"], "passwordless_sudo": true}},
+    {"name": "lower-case-country", "settings": {"wifi_open": true, "wifi_ssid": "Made-up network", "wifi_country": "gb"}},
+    {"name": "country-special-case-mapping", "settings": {"wifi_open": true, "wifi_ssid": "Made-up network", "wifi_country": "ßﬁǆı"}},
+    {"name": "country-that-is-no-code", "settings": {"wifi_open": true, "wifi_ssid": "Made-up network", "wifi_country": "Deutschland"}},
+    {"name": "shell-quote-apostrophe", "settings": {"user": "o'brien", "ssh_enabled": true, "ssh_keys": ["ssh-ed25519 AAAA made-up"], "passwordless_sudo": true}},
     {"name": "shell-quote-metacharacters", "settings": {
-      "user": "a$(id)`b`;c|d&e>f<g*h?i[j]k\"l\\m n", "ssh_keys": ["ssh-ed25519 AAAA made-up"], "passwordless_sudo": true}},
+      "user": "a$(id)`b`;c|d&e>f<g*h?i[j]k\"l\\m n", "ssh_enabled": true, "ssh_keys": ["ssh-ed25519 AAAA made-up"], "passwordless_sudo": true}},
     {"name": "shell-quote-with-password", "settings": {
-      "user": "it's-me", "password_hash": "$5$madeupsalt$0000000000000000000000000000000000000000000", "passwordless_sudo": true}}
+      "user": "it's-me", "password_hash": "$5$madeupsalt$0000000000000000000000000000000000000000000", "passwordless_sudo": true}},
+
+    {"name": "raspios-every-interface", "init_formats": ["cloudinit-rpi"], "golden": true, "settings": {
+      "hostname": "raspios-interfaces", "timezone": "Europe/Berlin", "keyboard": "de", "user": "pi-forge",
+      "password_hash": "$y$jB5$madeupmadeupmadeupmade$0000000000000000000000000000000000000000000", "ssh_enabled": true, "ssh_keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA test@pi-forge"], "passwordless_sudo": true,
+      "wifi_ssid": "Made-up network", "wifi_password": "made-up-passphrase", "wifi_country": "DE",
+      "i2c": true, "spi": true, "onewire": true, "serial": "console_and_hardware", "usb_gadget": true, "user_required": true}},
+    {"name": "nixos-ssh-password-login", "init_formats": ["cloudinit"], "golden": true, "settings": {
+      "hostname": "nixos-ssh-password", "timezone": "Europe/Berlin", "keyboard": "de", "user": "pi-forge",
+      "password_hash": "$y$jB5$madeupmadeupmadeupmade$0000000000000000000000000000000000000000000", "ssh_enabled": true, "ssh_password_authentication": true, "ssh_keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA test@pi-forge"],
+      "wifi_ssid": "Made-up network", "wifi_password": "made-up-passphrase", "wifi_country": "NL", "user_required": true}}
   ],
   "hashes": [
     {"name": "yescrypt-on-the-cut-off", "password": "made-up password", "release_date": "2023-01-01"},

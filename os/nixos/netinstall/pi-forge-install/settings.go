@@ -23,6 +23,10 @@ type Install struct {
 	// CloudInit maps the name of each file the installer writes to the
 	// image's boot partition to its contents.
 	CloudInit map[string]string `json:"cloud_init"`
+	// CmdlineAppend is what Raspberry Pi Imager appends to the boot
+	// partition's cmdline.txt for the device's Wi-Fi country (pi-forge#112):
+	// " cfg80211.ieee80211_regdom=" and a country code, or empty for none.
+	CmdlineAppend string `json:"cmdline_append"`
 }
 
 // Image is the release image to write, with the Imager manifest's values.
@@ -56,6 +60,10 @@ const (
 var (
 	sha256Hex = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	tokenText = regexp.MustCompile(`^[\x21-\x7e]+$`)
+	// regulatoryDomain is the only parameter the installer appends to the
+	// kernel command line: Imager's, with a two-letter country code, so
+	// that nothing else reaches cmdline.txt (init=, for one).
+	regulatoryDomain = regexp.MustCompile(`^ cfg80211\.ieee80211_regdom=[A-Za-z]{2}$`)
 )
 
 // ParseInstall decodes and checks the pod's answer. server is the pod's
@@ -104,6 +112,10 @@ func (install *Install) check(server string) error {
 		if len(content) > maxCloudInitLength {
 			return fmt.Errorf("cloud_init %q is %d bytes, more than %d", name, len(content), maxCloudInitLength)
 		}
+	}
+	if install.CmdlineAppend != "" && !regulatoryDomain.MatchString(install.CmdlineAppend) {
+		// The value is not named: it is the pod's, and not to be echoed.
+		return errors.New(`cmdline_append must be empty or " cfg80211.ieee80211_regdom=" and a two-letter country code`)
 	}
 	return nil
 }

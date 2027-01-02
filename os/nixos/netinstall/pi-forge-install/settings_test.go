@@ -43,6 +43,49 @@ func TestParseInstall(t *testing.T) {
 	}
 }
 
+func TestParseInstallCmdlineAppend(t *testing.T) {
+	for _, value := range []string{"", " cfg80211.ieee80211_regdom=DE", " cfg80211.ieee80211_regdom=gb"} {
+		install := validInstall()
+		install["cmdline_append"] = value
+		parsed, err := ParseInstall(encode(t, install), testServer)
+		if err != nil || parsed.CmdlineAppend != value {
+			t.Errorf("cmdline_append %q: %+v, %v", value, parsed, err)
+		}
+	}
+	// Left out, it is empty: nothing is appended.
+	parsed, err := ParseInstall(encode(t, validInstall()), testServer)
+	if err != nil || parsed.CmdlineAppend != "" {
+		t.Errorf("without cmdline_append: %+v, %v", parsed, err)
+	}
+}
+
+func TestParseInstallRefusesOtherKernelParameters(t *testing.T) {
+	for _, value := range []string{
+		"cfg80211.ieee80211_regdom=DE",
+		"  cfg80211.ieee80211_regdom=DE",
+		" cfg80211.ieee80211_regdom=DEU",
+		" cfg80211.ieee80211_regdom=D",
+		" cfg80211.ieee80211_regdom=",
+		" cfg80211.ieee80211_regdom=DE init=/bin/sh",
+		" cfg80211.ieee80211_regdom=DE\n",
+		" cfg80211.ieee80211_regdom=ÄÖ",
+		" init=/bin/sh",
+		" cfg80211xieee80211_regdom=DE",
+	} {
+		install := validInstall()
+		install["cmdline_append"] = value
+		_, err := ParseInstall(encode(t, install), testServer)
+		if err == nil || !strings.Contains(err.Error(), "cmdline_append must be empty or") {
+			t.Errorf("cmdline_append %q: error %v", value, err)
+			continue
+		}
+		// The error names no value.
+		if strings.Contains(err.Error(), "init=") || strings.Contains(err.Error(), "regdom=D") {
+			t.Errorf("cmdline_append %q: the error holds the value: %v", value, err)
+		}
+	}
+}
+
 func TestParseInstallRefuses(t *testing.T) {
 	cases := []struct {
 		name   string

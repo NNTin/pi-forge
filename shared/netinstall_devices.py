@@ -162,9 +162,12 @@ class Device:
         wifi = self.wifi or Wifi(ssid="", country="")
         return imager_cloudinit.Settings(
             hostname=self.hostname, timezone=self.timezone, keyboard=self.keyboard,
-            user=self.user, password_hash=self.password_hash, ssh_keys=self.ssh_authorized_keys,
-            passwordless_sudo=self.passwordless_sudo,
-            wifi_ssid=wifi.ssid, wifi_password=wifi.password, wifi_country=wifi.country,
+            user=self.user, password_hash=self.password_hash, passwordless_sudo=self.passwordless_sudo,
+            # SSH is on, with public-key login, exactly when there are keys.
+            ssh_enabled=bool(self.ssh_authorized_keys), ssh_keys=self.ssh_authorized_keys,
+            # A network without a passphrase is open.
+            wifi_ssid=wifi.ssid, wifi_password=wifi.password, wifi_open=bool(wifi.ssid) and not wifi.password,
+            wifi_country=wifi.country,
         )
 
     def cloud_init(self, agent=None):
@@ -177,6 +180,11 @@ class Device:
         if agent is not None and self.agent_enabled:
             files["user-data"] = agent.add_to(files["user-data"])
         return files
+
+    def cmdline_append(self):
+        """What Imager appends to the boot partition's cmdline.txt for the
+        device: the Wi-Fi country as the kernel's regulatory domain, or ""."""
+        return imager_cloudinit.cmdline_append(self.imager_settings(), self.image.init_format)
 
 
 # Where the install leaves the agent's configuration (pi-forge#87), for the

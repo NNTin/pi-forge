@@ -18,11 +18,27 @@ import libxcrypt
 import workflow_steps
 
 SETTINGS_FIELDS = {field.name for field in dataclasses.fields(imager_cloudinit.Settings)}
-# What a setting needs beside its own field to be written at all.
+# What a setting needs beside its own field to be written, or accepted, at
+# all: each of these sets is allowed with it.
 PREREQUISITES = {
     "password_hash": {"user"},
-    "ssh_keys": {"user"},
+    "ssh_enabled": {"user", "ssh_keys"},
+    "ssh_keys": {"user", "ssh_enabled"},
+    "ssh_password_authentication": {"user", "password_hash", "ssh_enabled"},
+    "wifi_ssid": {"wifi_open"},
     "wifi_password": {"wifi_ssid"},
+    "wifi_open": {"wifi_ssid"},
+    "wifi_hidden": {"wifi_ssid", "wifi_password"},
+    "wifi_wpa3_only": {"wifi_ssid", "wifi_password"},
+    "user_required": {"user", "password_hash"},
+}
+# The combinations pi-forge#112 names, as the fields they give at least.
+COMBINATIONS = {
+    "SSH password login with keys": {"user", "password_hash", "ssh_enabled", "ssh_password_authentication",
+                                     "ssh_keys"},
+    "SSH off with a user": {"user", "password_hash"},
+    "hidden with WPA3": {"wifi_ssid", "wifi_password", "wifi_hidden", "wifi_wpa3_only"},
+    "every interface at once": {"i2c", "spi", "onewire", "serial", "usb_gadget"},
 }
 
 
@@ -32,41 +48,48 @@ def given(settings):
     return {name for name in SETTINGS_FIELDS if getattr(settings, name) != getattr(defaults, name)}
 
 
-def combination(settings):
-    """What of a golden file's settings matters to the files: the fields
-    given, and whether the network is open."""
-    return frozenset(given(settings)), bool(settings.wifi_ssid and not settings.wifi_password)
+def sets_rpi(settings):
+    return bool(given(settings) & set(imager_cloudinit.RPI_SETTINGS))
 
 
 class CasesFileTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.cases, cls.hashes = ir.load_cases()
+        cls.settings = [entry.settings for entry in cls.cases.values()]
 
     def test_every_supported_setting_alone(self):
-        alone = [given(settings) for settings in self.cases.values()]
+        alone = [given(settings) for settings in self.settings]
         for setting in imager_settings.SETTINGS.values():
             if setting.status != imager_settings.SUPPORTED:
                 continue
             with self.subTest(setting=setting.name):
-                if setting.name == "wifi_open":
-                    # An open network is an SSID without a passphrase.
-                    self.assertIn({"wifi_ssid"}, alone)
-                    continue
                 allowed = {setting.port} | PREREQUISITES.get(setting.port, set())
                 self.assertTrue(any(setting.port in fields and fields <= allowed for fields in alone))
 
+    def test_every_serial_mode_alone(self):
+        modes = {settings.serial for settings in self.settings if given(settings) <= {"serial"}}
+        self.assertEqual(modes, set(imager_cloudinit.SERIAL_MODES))
+
+    def test_the_combinations_of_pi_forge_112(self):
+        for what, fields in COMBINATIONS.items():
+            with self.subTest(combination=what):
+                matching = [settings for settings in self.settings if fields <= given(settings)]
+                if what == "SSH off with a user":
+                    matching = [settings for settings in matching if not settings.ssh_enabled]
+                self.assertTrue(matching)
+
     def test_the_combinations_of_the_golden_files(self):
-        combinations = {combination(settings) for settings in self.cases.values()}
+        combinations = {frozenset(given(settings)) for settings in self.settings}
         for case in ir.golden_cases():
             with self.subTest(device=case.name):
-                self.assertIn(combination(case.settings), combinations)
+                self.assertIn(frozenset(given(case.settings)), combinations)
 
     def test_the_escaping_edge_cases(self):
-        values = [value for settings in self.cases.values() for name in SETTINGS_FIELDS
+        values = [value for settings in self.settings for name in SETTINGS_FIELDS
                   for value in ((getattr(settings, name),) if name != "ssh_keys" else settings.ssh_keys)
                   if isinstance(value, str)]
-        ssids = [settings.wifi_ssid for settings in self.cases.values()]
+        ssids = [settings.wifi_ssid for settings in self.settings]
         checks = {
             "quotes and backslashes": any('"' in value and "\\" in value for value in values),
             "a non-ASCII SSID": any(any(ord(char) > 0x7F for char in ssid) for ssid in ssids),
@@ -74,30 +97,52 @@ class CasesFileTest(unittest.TestCase):
                                              for ssid in ssids),
             "C1 controls and line separators in an SSID": any("\x85" in ssid and "\u2028" in ssid for ssid in ssids),
             "controls in the other fields": any(any(ord(char) < 0x20 for char in settings.hostname)
-                                                for settings in self.cases.values()),
+                                                for settings in self.settings),
             "a user name the shell must quote": any(
-                "'" in settings.user and settings.passwordless_sudo for settings in self.cases.values()),
+                "'" in settings.user and settings.passwordless_sudo for settings in self.settings),
             "shell metacharacters in the user name": any(
-                all(char in settings.user for char in "$`;|&") for settings in self.cases.values()),
+                all(char in settings.user for char in "$`;|&") for settings in self.settings),
             "leading and trailing white space": any(settings.hostname != settings.hostname.strip()
-                                                    for settings in self.cases.values()),
+                                                    for settings in self.settings),
+            "a WPA3 passphrase with line terminators": any(
+                settings.wifi_wpa3_only and "\r\n" in settings.wifi_password for settings in self.settings),
         }
         for what, covered in checks.items():
             with self.subTest(what=what):
                 self.assertTrue(covered)
 
-    def test_each_case_runs_for_both_formats(self):
+    def test_the_rpi_cases_run_for_cloudinit_rpi_and_the_rest_for_both(self):
         cases = ir.matrix(self.cases)
-        self.assertEqual(len(cases), 2 * len(self.cases))
-        for name in self.cases:
-            self.assertEqual({case.init_format for case in cases if case.name.split(".")[0] == name},
-                             {imager_cloudinit.RASPBERRY_PI_OS, imager_cloudinit.NIXOS})
+        self.assertEqual(len(cases), sum(len(entry.init_formats) for entry in self.cases.values()))
+        for name, entry in self.cases.items():
+            with self.subTest(case=name):
+                formats = {case.init_format for case in cases if case.name.split(".")[0] == name}
+                if entry.golden:
+                    self.assertEqual(len(formats), 1)
+                elif sets_rpi(entry.settings):
+                    self.assertEqual(formats, {imager_cloudinit.RASPBERRY_PI_OS})
+                else:
+                    self.assertEqual(formats, set(imager_cloudinit.INIT_FORMATS))
+                if sets_rpi(entry.settings):
+                    # Imager drops the rpi: section for cloudinit; the port
+                    # refuses it.
+                    with self.assertRaises(ValueError):
+                        imager_cloudinit.files(entry.settings, imager_cloudinit.NIXOS)
 
     def test_the_port_writes_every_case(self):
         # A case the port refuses would test nothing.
         for case in ir.matrix(self.cases) + ir.golden_cases():
             with self.subTest(case=case.name):
                 ir.port_files(case)
+
+    def test_the_cases_append_the_country_to_cmdline_txt(self):
+        appended = {ir.port_files(case).get(ir.CMDLINE_APPEND) for case in ir.matrix(self.cases)}
+        self.assertIn(b" cfg80211.ieee80211_regdom=DE", appended)
+        self.assertIn(b" cfg80211.ieee80211_regdom=gb", appended)
+        # A country that is no country code, and no country.
+        self.assertIn(None, appended)
+        self.assertTrue(any(settings.wifi_country and not imager_cloudinit.sanitised_country_code(
+            settings.wifi_country) for settings in self.settings))
 
     def test_the_hashes_cover_both_algorithms_and_the_cut_off(self):
         picked = {item.release_date: imager_settings.password_hashing(item.release_date) for item in self.hashes}
@@ -118,6 +163,34 @@ class CasesFileTest(unittest.TestCase):
         self.assertEqual({case.init_format for case in cases}, set(imager_cloudinit.INIT_FORMATS))
 
 
+class GoldenCasesTest(unittest.TestCase):
+    """The golden files of the cases file: a Raspberry Pi OS device with
+    every interface, and a NixOS device with SSH password login."""
+
+    @classmethod
+    def setUpClass(cls):
+        cases, _ = ir.load_cases()
+        cls.golden = {case.name: case for case in ir.matrix(cases) if case.golden is not None}
+
+    def test_each_golden_case_has_its_golden_files(self):
+        self.assertEqual({case.golden.name for case in self.golden.values()},
+                         {path.name for path in (ir.GOLDEN / "expected").iterdir()})
+
+    def test_the_port_writes_the_golden_files(self):
+        for name, case in self.golden.items():
+            with self.subTest(case=name):
+                self.assertEqual(ir.cloud_init_files(ir.port_files(case)),
+                                 ir._read_files(case.golden, ir.CLOUD_INIT_FILES))
+
+    def test_the_cases_the_issue_names(self):
+        raspios = self.golden["raspios-every-interface.cloudinit-rpi"].settings
+        self.assertTrue(raspios.i2c and raspios.spi and raspios.onewire and raspios.usb_gadget)
+        self.assertNotEqual(raspios.serial, "disabled")
+        nixos = self.golden["nixos-ssh-password-login.cloudinit"]
+        self.assertEqual(nixos.init_format, imager_cloudinit.NIXOS)
+        self.assertTrue(nixos.settings.ssh_enabled and nixos.settings.ssh_password_authentication)
+
+
 class LoadCasesTest(unittest.TestCase):
     def load(self, document):
         with tempfile.TemporaryDirectory() as directory:
@@ -126,10 +199,19 @@ class LoadCasesTest(unittest.TestCase):
             return ir.load_cases(path)
 
     def test_a_valid_file(self):
-        cases, hashes = self.load({"cases": [{"name": "a", "settings": {"ssh_keys": ["k"], "user": "u"}}],
-                                   "hashes": [{"name": "h", "password": "p", "release_date": ""}]})
-        self.assertEqual(cases, {"a": imager_cloudinit.Settings(user="u", ssh_keys=("k",))})
+        cases, hashes = self.load({"cases": [
+            {"name": "a", "settings": {"ssh_keys": ["k"], "user": "u", "ssh_enabled": True, "serial": "default"}},
+            {"name": "b", "init_formats": ["cloudinit", "cloudinit-rpi"], "settings": {}},
+            {"name": "c", "init_formats": ["cloudinit-rpi"], "golden": True, "settings": {"i2c": True}},
+        ], "hashes": [{"name": "h", "password": "p", "release_date": ""}]})
+        self.assertEqual(cases, {
+            "a": ir.Entry(imager_cloudinit.Settings(user="u", ssh_keys=("k",), ssh_enabled=True, serial="default")),
+            "b": ir.Entry(imager_cloudinit.Settings(), imager_cloudinit.INIT_FORMATS),
+            "c": ir.Entry(imager_cloudinit.Settings(i2c=True), (imager_cloudinit.RASPBERRY_PI_OS,), True),
+        })
         self.assertEqual(hashes, [ir.Hash("h", "p", "")])
+        (golden,) = ir.matrix({"c": cases["c"]}, Path("golden"))
+        self.assertEqual((golden.name, golden.golden), ("c.cloudinit-rpi", Path("golden/expected/c")))
 
     def test_invalid_files(self):
         hashes = {"hashes": []}
@@ -141,6 +223,16 @@ class LoadCasesTest(unittest.TestCase):
             {"cases": [{"name": "A b", "settings": {}}], **hashes},
             {"cases": [{"name": "a", "settings": {}}, {"name": "a", "settings": {}}], **hashes},
             {"cases": [{"name": "a", "settings": {}, "init_format": "cloudinit"}], **hashes},
+            {"cases": [{"name": "a", "settings": {"ssh_enabled": "true"}}], **hashes},
+            {"cases": [{"name": "a", "settings": {"i2c": 1}}], **hashes},
+            {"cases": [{"name": "a", "settings": {"serial": True}}], **hashes},
+            {"cases": [{"name": "a", "settings": {"ssh_keys": [1]}}], **hashes},
+            {"cases": [{"name": "a", "settings": {}, "init_formats": []}], **hashes},
+            {"cases": [{"name": "a", "settings": {}, "init_formats": "cloudinit"}], **hashes},
+            {"cases": [{"name": "a", "settings": {}, "init_formats": ["systemd"]}], **hashes},
+            {"cases": [{"name": "a", "settings": {}, "init_formats": ["cloudinit", "cloudinit"]}], **hashes},
+            {"cases": [{"name": "a", "settings": {}, "golden": "yes", "init_formats": ["cloudinit"]}], **hashes},
+            {"cases": [{"name": "a", "settings": {}, "golden": True}], **hashes},
             {"cases": [], "hashes": [{"name": "h", "password": "p"}]},
             {"cases": [], "hashes": [{"name": "h", "password": 1, "release_date": ""}]},
             {"cases": {}, **hashes},
@@ -192,6 +284,8 @@ class RunOracleTest(unittest.TestCase):
     def test_it_reads_what_the_harness_writes(self):
         written, hashes = self.run_fake()
         self.assertEqual(written, {"a.cloudinit": {"user-data": b"#cloud-config\n"}})
+        written, _ = self.run_fake(extra='(out / "cases" / "a.cloudinit" / "cmdline-append").write_text(" x")')
+        self.assertEqual(written["a.cloudinit"]["cmdline-append"], b" x")
         self.assertEqual(hashes, {"h": {"hash": "x", "yescrypt": False}})
 
     def test_a_failing_harness_fails(self):
@@ -199,7 +293,7 @@ class RunOracleTest(unittest.TestCase):
             self.run_fake(status=1)
 
     def test_a_file_or_a_case_it_was_not_asked_for_fails(self):
-        with self.assertRaisesRegex(RuntimeError, "no cloud-init file"):
+        with self.assertRaisesRegex(RuntimeError, "no file Imager writes"):
             self.run_fake(extra='(out / "cases" / "a.cloudinit" / "meta-data").write_text("")')
         with self.assertRaisesRegex(RuntimeError, "not given"):
             self.run_fake(extra='(out / "cases" / "b").mkdir()')
@@ -248,7 +342,7 @@ class CheckTest(unittest.TestCase):
         problems, cases, hashes = self.check_with(ir.port_files)
         self.assertEqual(problems, [])
         cases_file, hash_items = ir.load_cases()
-        self.assertEqual(cases, 2 * len(cases_file) + len(ir.golden_cases()))
+        self.assertEqual(cases, sum(len(entry.init_formats) for entry in cases_file.values()) + len(ir.golden_cases()))
         self.assertEqual(hashes, len(hash_items))
 
     def test_one_character_of_the_port_or_a_golden_file_fails(self):
@@ -263,6 +357,29 @@ class CheckTest(unittest.TestCase):
         self.assertTrue(problems[0].startswith("golden.nixos-sudo-wifi: network-config differs"))
         self.assertIn("--- imager/network-config\n+++ imager_cloudinit/network-config", problems[0])
         self.assertIn("--- imager/network-config\n+++ expected/nixos-sudo-wifi/network-config", problems[1])
+
+
+    def test_a_different_cmdline_append_fails(self):
+        def changed(case):
+            files = ir.port_files(case)
+            if case.name == "wifi-country.cloudinit":
+                files[ir.CMDLINE_APPEND] = b" cfg80211.ieee80211_regdom=de"
+            return files
+
+        problems, _, _ = self.check_with(changed)
+        self.assertEqual(len(problems), 1)
+        self.assertTrue(problems[0].startswith("wifi-country.cloudinit: cmdline-append differs"))
+
+    def test_a_golden_case_of_the_cases_file_is_compared_with_its_golden_files(self):
+        def changed(case):
+            files = ir.port_files(case)
+            if case.name == "raspios-every-interface.cloudinit-rpi":
+                files["user-data"] = files["user-data"].replace(b"i2c: true", b"i2c: false")
+            return files
+
+        problems, _, _ = self.check_with(changed)
+        self.assertEqual(len(problems), 2)
+        self.assertIn("+++ expected/raspios-every-interface/user-data", problems[1])
 
 
 class HashTest(unittest.TestCase):

@@ -307,10 +307,23 @@ has to be at least 22 characters of letters, digits and `. _ ~ -`, and differ be
 
 **Rendering.** `shared/imager_cloudinit.py` writes the `user-data` and `network-config` that Raspberry Pi Imager 2.1.0
 writes for the same choices, for the image's `init_format`: `cloudinit-rpi` for Raspberry Pi OS and `cloudinit` for
-NixOS, which reads them through NoCloud. Imager writes the same files for both formats unless it adds a `rpi:` section
-for interfaces, which the Secret doesn't offer. The Raspberry Pi OS boot test writes its files with the same code. Unlike
-Imager, the installer leaves `meta-data` and `cmdline.txt` as the image has them: Imager adds a new instance ID, which a
-freshly written image doesn't need, and the Wi-Fi country, which `network-config` also holds.
+NixOS, which reads them through NoCloud. It ports every setting `shared/imager_settings.py` supports
+([#112](https://github.com/NNTin/pi-forge/issues/112)), all but Raspberry Pi Connect and secure boot signing. Imager
+writes the same files for both formats unless it adds the `rpi:` section of the interfaces and the USB gadget, which
+only `cloudinit-rpi` carries: for `cloudinit` the port refuses those settings instead of dropping them. It refuses too
+what Imager would write otherwise or drop, with an error that names the setting and holds no value: SSH keys or password
+login with SSH off, a Wi-Fi setting without a network, WPA3-only with a 64-hex key, and `user_required` without a user
+name and a password hash. The Secret doesn't offer these settings yet
+([#113](https://github.com/NNTin/pi-forge/issues/113)): a device gets SSH with its keys, and an open network when it has
+no passphrase. The Raspberry Pi OS boot test writes its files with the same code.
+
+As Imager does, the installer appends the Wi-Fi country to the boot partition's `cmdline.txt` as
+`cfg80211.ieee80211_regdom=CC`, a two-letter code in the case given, after trimming the file and without a newline; the
+server sends what to append as `cmdline_append` (`imager_cloudinit.cmdline_append`). A boot partition without
+`cmdline.txt` gets one that holds the parameter alone, as Imager writes it. The NixOS images take the country from
+`network-config`, through `pi-forge-network`; whether their boot reads `cmdline.txt` is not tested. Unlike Imager, the
+installer leaves `meta-data` as the image has it, and adds no `ds=nocloud;i=ID` to `cmdline.txt`: Imager adds a new
+instance ID, which a freshly written image doesn't need.
 
 **The reference test** ([#111](https://github.com/NNTin/pi-forge/issues/111)). Imager's own generator is the reference
 for the port, so a port mistake can't hide in a hand-written golden file. On every pull request, the job "Compare
@@ -323,12 +336,14 @@ imager_cloudinit with Imager's generator" of `.github/workflows/images.yml`:
    of Imager is built or run;
 3. runs `shared/imager_reference.py`. It maps each case's settings to Imager's keys with
    `imager_settings.imager_customization`, has the harness write `user-data` (with the `#cloud-config` line Imager
-   adds when it writes the card) and `network-config`, and fails with a diff unless `imager_cloudinit.files` writes the
-   same bytes.
+   adds when it writes the card), `network-config` and what Imager appends to `cmdline.txt`, and fails with a diff
+   unless `imager_cloudinit.files` and `imager_cloudinit.cmdline_append` write the same bytes.
 
-   The cases are those of `shared/imager-oracle/cases.json`, each for `cloudinit-rpi` and `cloudinit`, and every device
-   of `shared/testdata/netinstall/devices.yaml`, whose golden files in `expected/` must be the harness's output too.
-   The password goes in already hashed, so the output is the same on every run.
+   The cases are those of `shared/imager-oracle/cases.json`, each for `cloudinit-rpi` and `cloudinit` but those of the
+   `rpi:` section, which run for `cloudinit-rpi` alone, and every device of `shared/testdata/netinstall/devices.yaml`,
+   whose golden files in `expected/` must be the harness's output too. So must the golden files of the cases marked
+   `golden`, in `shared/testdata/imager/expected/`: a Raspberry Pi OS device with every interface, and a NixOS device
+   with SSH password login. The password goes in already hashed, so the output is the same on every run.
 
 The harness also hashes the cases' passwords with Imager's `cryptPassword`. The test checks each hash against
 `imager_settings.password_hashing` for its release date: yescrypt `$y$jB5$` (N = 2¹⁴, r = 8) with 16 salt characters from
@@ -780,7 +795,8 @@ What it does:
    find old data there, so wipe a disk that held secrets before it changes hands.
 5. **cloud-init.** It checks that the first MBR partition is FAT, re-reads the partition table, mounts that partition
    and writes the settings' files to it: `user-data`, `network-config` and `meta-data`, as many as the settings hold. The
-   image's own files stay unless the settings replace them.
+   image's own files stay unless the settings replace them. For a Wi-Fi country it then appends
+   `cfg80211.ieee80211_regdom=CC` to `cmdline.txt`, as Imager does ([rendering](#the-device-settings)).
 6. **Done.** It reports the token to the pod as done, then reboots. The pod no longer answers the device, so it boots its
    new disk.
 
@@ -810,7 +826,8 @@ from anywhere else. It follows a redirect only to that same server, and fails on
     "cloud_init": {
       "user-data": "#cloud-config\n...",
       "network-config": "network:\n  version: 2\n..."
-    }
+    },
+    "cmdline_append": " cfg80211.ieee80211_regdom=DE"
   }
   ```
 
@@ -820,6 +837,8 @@ from anywhere else. It follows a redirect only to that same server, and fails on
   - `disk`: `sd` or `usb`.
   - `cloud_init`: file name to contents, rendered by [#56](https://github.com/NNTin/pi-forge/issues/56). Only
     `user-data`, `network-config` and `meta-data`, each at most 1 MiB.
+  - `cmdline_append`: what Imager appends to `cmdline.txt` for the Wi-Fi country, or empty (or left out) for nothing.
+    The installer takes only `" cfg80211.ieee80211_regdom="` and two ASCII letters, and refuses anything else.
   - Unknown fields are refused: the installer and the server ship in one image.
 - `POST /install/done` with `{"mac": "...", "serial": "...", "token": "..."}`: the install is on the disk. Any `2xx`
   answer counts. `403` when the token is not the device's current `install_token`.
@@ -862,7 +881,8 @@ Both reports are JSON (`Content-Type: application/json`) and are tried again lik
   kernel, boots in VMs with blank virtual disks (an SD card on SDHCI, USB drives on xHCI) against a fake pod with a 24 MiB
   test image. It installs onto a USB drive and onto the SD card. It checks that the disk holds the image byte for byte
   outside the boot partition, that `fsck.fat` finds the boot partition clean, the cloud-init files and the image's own
-  `meta-data` in it, and that the other disk stayed blank. It also covers a missing disk, two USB drives, a disk smaller than `extract_size`, bytes that
+  `meta-data` in it, the Wi-Fi country appended to the image's `cmdline.txt` (and the file untouched without one), and
+  that the other disk stayed blank. It also covers a missing disk, two USB drives, a disk smaller than `extract_size`, bytes that
   don't match `extract_sha256` and a device without an install: each is reported, and the installer stays up.
 - `netinstall.yml` builds the Pi 4 installer on ARM, unit tests included.
 
