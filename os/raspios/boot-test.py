@@ -98,8 +98,9 @@ RASPI_CONFIG_STATES = {
 }
 # What raspi-config puts on cmdline.txt for the serial console.
 SERIAL_CONSOLE = "console=serial0,115200"
-# rpi-usb-gadget's overlay line, with or without its mode.
-GADGET_OVERLAY = "dtoverlay=dwc2"
+# rpi-usb-gadget's overlay line, with or without its mode; never a host
+# mode, such as the one the image's config.txt has for a Compute Module 5.
+GADGET_OVERLAYS = ("dtoverlay=dwc2", "dtoverlay=dwc2,dr_mode=peripheral")
 GADGET_MODULES = "/etc/modules-load.d/usb-gadget.conf"
 GADGET_UNITS = ("rpi-usb-gadget.service", "rpi-usb-gadget-ics.service")
 # What the kernel prints when the guest restarts, even with `quiet`.
@@ -341,15 +342,25 @@ def uses_initramfs(config_txt):
 
 
 def config_lines(config_txt):
-    """The settings of config.txt: its lines without comments and blanks."""
-    return [line.strip() for line in config_txt.splitlines() if line.strip() and not line.strip().startswith("#")]
+    """The settings of config.txt that apply to every board: its lines
+    without comments and blanks, before any filter such as [cm5] or under
+    [all]. Those under another filter are for other boards."""
+    lines = []
+    every_board = True
+    for line in (line.strip() for line in config_txt.splitlines()):
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("["):
+            every_board = line == "[all]"
+        elif every_board:
+            lines.append(line)
+    return lines
 
 
 def rpi_section_lines(config_txt):
     """The lines of config.txt that the test's rpi: section makes
     cc_raspberry_pi write: the interfaces' and the USB gadget's overlay."""
-    lines = config_lines(config_txt)
-    return [line for line in lines if line in INTERFACE_LINES or line.split(",")[0] == GADGET_OVERLAY]
+    return [line for line in config_lines(config_txt) if line in INTERFACE_LINES or line in GADGET_OVERLAYS]
 
 
 # What the test adds to cmdline.txt.
@@ -892,9 +903,9 @@ def check_rpi_section(guest):
         raise Failure(f"cmdline.txt has no serial console {SERIAL_CONSOLE}: {' '.join(cmdline)}")
     say(f"ok: config.txt has {', '.join(INTERFACE_LINES)}, and cmdline.txt the serial console {SERIAL_CONSOLE}")
 
-    overlays = [line for line in lines if line.split(",")[0] == GADGET_OVERLAY]
+    overlays = [line for line in lines if line in GADGET_OVERLAYS]
     if not overlays:
-        raise Failure(f"config.txt has no {GADGET_OVERLAY} overlay for the USB gadget: {lines}")
+        raise Failure(f"config.txt has no {' or '.join(GADGET_OVERLAYS)} for every board, for the USB gadget: {lines}")
     status = guest.output("sudo -n rpi-usb-gadget status")
     if "USB Gadget mode is on" not in status:
         raise Failure(f"`rpi-usb-gadget status` does not say it is on: {status}")
@@ -959,7 +970,8 @@ def prepare(options, work, limits):
         already = rpi_section_lines(config_txt)
         if already:
             raise Failure(f"the image's config.txt already has {', '.join(already)}")
-        say(f"ok: the image's config.txt has none of {', '.join(INTERFACE_LINES)} and no {GADGET_OVERLAY} overlay")
+        say(f"ok: the image's config.txt has none of {', '.join(INTERFACE_LINES)} and no {GADGET_OVERLAYS[0]} overlay "
+            "for every board")
     for name, content in seed(public_key, options.passwordless_sudo, options.interfaces).items():
         (work / name).write_text(content, encoding="utf-8")
         image.write(work / name, name)

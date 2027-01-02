@@ -47,13 +47,18 @@ NotYet = boot_test.NotYet
 REVISION = boot_test.pins.load()["ao"]["revision"]
 HOST_KEY = ["ssh-ed25519", "AAAAC3NzaC1lZDI1NTE5AAAAIHostKeyOfTheFirstBoot"]
 CMDLINE = "console=serial0,115200 console=tty1 root=PARTUUID=2c066f07-02 rootfstype=ext4 fsck.repair=yes rootwait resize\n"
-CONFIG = "# For more options see http://rptl.io/configtxt\ndtparam=audio=on\nauto_initramfs=1\narm_64bit=1\n"
+# As the pinned pi-gen writes it, in part: the filters for other boards
+# included, such as the host mode of a Compute Module 5's USB.
+CONFIG = (
+    "# For more options see http://rptl.io/configtxt\n#dtparam=i2c_arm=on\n#dtparam=spi=on\ndtparam=audio=on\n"
+    "auto_initramfs=1\narm_64bit=1\n\n[cm4]\notg_mode=1\n\n[cm5]\ndtoverlay=dwc2,dr_mode=host\n\n[all]\n"
+)
 # The boot files after cc_raspberry_pi applied the rpi: section of the
 # interfaces case, and the first boot removed `resize`.
 RESTARTED_CMDLINE = "console=serial0,115200 console=tty1 root=PARTUUID=2c066f07-02 rootfstype=ext4 fsck.repair=yes rootwait\n"
 RESTARTED_CONFIG = (
-    CONFIG + "#dtparam=i2c_arm=on\ndtparam=i2c_arm=on\ndtparam=spi=on\ndtoverlay=w1-gpio\nenable_uart=1\n"
-    "\n[all]\ndtoverlay=dwc2,dr_mode=peripheral\n"
+    CONFIG.replace("#dtparam=i2c_arm=on", "dtparam=i2c_arm=on").replace("#dtparam=spi=on", "dtparam=spi=on")
+    + "dtoverlay=w1-gpio\nenable_uart=1\ndtoverlay=dwc2,dr_mode=peripheral\n"
 )
 RESTART = {"config.txt": RESTARTED_CONFIG, "cmdline.txt": RESTARTED_CMDLINE}
 PIXY_CGROUP = "0::/user.slice/user-999.slice/user@999.service/app.slice/emeet-pixyd.service\n"
@@ -234,18 +239,23 @@ class PureFunctionsTest(unittest.TestCase):
         self.assertEqual(rpi.replace(section, "", 1), plain)
 
     def test_the_settings_of_config_txt_and_those_of_the_rpi_section(self):
+        # Only what applies to every board: not the lines under [cm4] or [cm5].
         self.assertEqual(boot_test.config_lines(RESTARTED_CONFIG), [
-            "dtparam=audio=on", "auto_initramfs=1", "arm_64bit=1", "dtparam=i2c_arm=on", "dtparam=spi=on",
-            "dtoverlay=w1-gpio", "enable_uart=1", "[all]", "dtoverlay=dwc2,dr_mode=peripheral",
+            "dtparam=i2c_arm=on", "dtparam=spi=on", "dtparam=audio=on", "auto_initramfs=1", "arm_64bit=1",
+            "dtoverlay=w1-gpio", "enable_uart=1", "dtoverlay=dwc2,dr_mode=peripheral",
         ])
         self.assertEqual(boot_test.rpi_section_lines(CONFIG), [])
         self.assertEqual(boot_test.rpi_section_lines(RESTARTED_CONFIG), [
             "dtparam=i2c_arm=on", "dtparam=spi=on", "dtoverlay=w1-gpio", "enable_uart=1",
             "dtoverlay=dwc2,dr_mode=peripheral",
         ])
-        # Commented out or another overlay is not the rpi: section's.
-        self.assertEqual(boot_test.rpi_section_lines("#enable_uart=1\ndtoverlay=dwc2x\n dtoverlay=dwc2 \n"),
-                         ["dtoverlay=dwc2"])
+        # Commented out, another overlay, a host mode, or a line for another
+        # board is not the rpi: section's.
+        self.assertEqual(
+            boot_test.rpi_section_lines("#enable_uart=1\ndtoverlay=dwc2x\ndtoverlay=dwc2,dr_mode=host\n dtoverlay=dwc2 \n"
+                                        "[pi5]\nenable_uart=1\n[all]\ndtparam=spi=on\n"),
+            ["dtoverlay=dwc2", "dtparam=spi=on"],
+        )
 
     def test_no_credential_is_in_the_script(self):
         # The key pair is made for each boot (AGENTS.md).
@@ -565,7 +575,7 @@ class BootTest(FakeMachineCase):
         output = self.boot_interfaces(variant="emeet")
         for line in (
             "ok: the image's config.txt has none of dtparam=i2c_arm=on, dtparam=spi=on, dtoverlay=w1-gpio, "
-            "enable_uart=1 and no dtoverlay=dwc2 overlay",
+            "enable_uart=1 and no dtoverlay=dwc2 overlay for every board",
             "ok: wrote user-data and network-config as Raspberry Pi Imager does: user imager-test, hostname "
             "imager-firstboot, passwordless sudo on, every interface, serial Console & Hardware and the USB gadget",
             "ok: the first boot restarted the guest ('reboot: Restarting system', QEMU ended with exit code 0)",
@@ -613,7 +623,7 @@ class BootTest(FakeMachineCase):
     def test_an_image_whose_config_txt_has_the_rpi_section_already_fails_before_it_boots(self):
         for line in ("enable_uart=1", "dtoverlay=dwc2"):
             with self.subTest(line=line):
-                self.scenario["boot_files"]["config.txt"] = CONFIG + f"{line}\n"
+                self.scenario["boot_files"]["config.txt"] = CONFIG + f"{line}\n"  # under [all]
                 self.scenario["qemu"] = {"exit": None, "restart": RESTART}
                 with self.assertRaises(Failure) as raised:
                     self.boot(interfaces=True)
@@ -644,11 +654,15 @@ class BootTest(FakeMachineCase):
              "raspi-config says these are off: SPI (get_spi says '1'), the UART (get_serial_hw says '1')"),
             ([answer(r"^cat /boot/firmware/config\.txt$", CONFIG + "#dtoverlay=w1-gpio\ndtparam=i2c_arm=on\n")],
              "config.txt lacks dtparam=spi=on, dtoverlay=w1-gpio, enable_uart=1"),
+            # The lines, but for another board only.
+            ([answer(r"^cat /boot/firmware/config\.txt$", RESTARTED_CONFIG.replace("dtoverlay=w1-gpio", "[pi5]\ndtoverlay=w1-gpio"))],
+             "config.txt lacks dtoverlay=w1-gpio, enable_uart=1"),
             ([answer(r"^cat /boot/firmware/cmdline\.txt$", "console=tty1 root=PARTUUID=2c066f07-02 rootwait\n")],
              "cmdline.txt has no serial console console=serial0,115200: console=tty1 root=PARTUUID=2c066f07-02 "
              "rootwait"),
             ([answer(r"^cat /boot/firmware/config\.txt$", CONFIG + "\n".join(boot_test.INTERFACE_LINES))],
-             "config.txt has no dtoverlay=dwc2 overlay for the USB gadget"),
+             "config.txt has no dtoverlay=dwc2 or dtoverlay=dwc2,dr_mode=peripheral for every board, for the USB "
+             "gadget"),
             ([answer(r"^sudo -n rpi-usb-gadget status$", "USB Gadget mode is off\n")],
              "`rpi-usb-gadget status` does not say it is on: USB Gadget mode is off"),
             ([answer(r"^cat /etc/modules-load\.d/usb-gadget\.conf$", code=1, stderr="No such file or directory\n")],
