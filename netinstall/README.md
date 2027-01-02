@@ -284,7 +284,17 @@ or passphrase, an install token or a key, and `apply` doesn't show `kubectl`'s o
 
 `defaults` holds what devices share, `devices` each device by its key, the MAC of its Ethernet port in lower case and
 quoted ([#54](https://github.com/NNTin/pi-forge/issues/54)). A device's own value replaces the default as a whole, all of
-`user` or `wifi` included; `null` removes it. Unknown fields are refused.
+`user`, `ssh`, `wifi` or `interfaces` included; `null` removes it. Unknown fields are refused. The settings besides
+`image`, `channel`, `disk`, `agent` and `install_token` are the supported settings of Imager's registry,
+`shared/imager_settings.py`, under their `devices_field`
+([#113](https://github.com/NNTin/pi-forge/issues/113)); the checks are Imager's.
+
+**Capabilities.** A setting that Imager offers only for some images, by their manifest's capabilities, applies only
+where they allow it. `check` and `apply` take the capabilities that `shared/create-imager-manifest.py` declares for
+each family (`OS_CAPABILITIES`) and for the Raspberry Pi 4 (`DEVICE_CAPABILITIES`): a family that declares
+`user_required` needs `user.password_hash` for each of its devices, and the error says to add one, such as
+`mkpasswd -m yescrypt` prints. No family declares it yet; [#114](https://github.com/NNTin/pi-forge/issues/114) does. The
+server checks the same against the release it installs ([#116](https://github.com/NNTin/pi-forge/issues/116)).
 
 | Field | Value |
 | --- | --- |
@@ -292,10 +302,14 @@ quoted ([#54](https://github.com/NNTin/pi-forge/issues/54)). A device's own valu
 | `channel` | A `v*` release tag, `latest` (the newest `v*` release) or `nightly`. |
 | `disk` | `sd` or `usb`. |
 | `hostname` | Per device only. Lower-case letters, digits and hyphens, unique. |
-| `user.name`, `user.password_hash` | The login user, and optionally a crypt(3) hash such as `mkpasswd -m yescrypt` prints. A plain `password` is refused. |
-| `ssh_authorized_keys` | One or more SSH public keys. SSH takes keys only. |
+| `user.name`, `user.password_hash` | The login user, and optionally a crypt(3) hash such as `mkpasswd -m yescrypt` prints. A plain `password` is refused. The hash is required for an image whose family declares `user_required` (below). |
+| `ssh.enabled`, `ssh.password_authentication` | Optional. SSH is on unless `enabled` is `false`; password login is off unless `true`, and needs `user.password_hash`. |
+| `ssh_authorized_keys` | Up to 16 SSH public keys. Required while SSH is on without password login; not written while SSH is off. |
 | `passwordless_sudo` | `true` or `false` (the default). |
-| `wifi.ssid`, `wifi.password`, `wifi.country` | Optional. Leave `password` out for an open network. |
+| `wifi.ssid`, `wifi.password`, `wifi.country` | Optional. Leave `password` out for an open network, or say `open: true`. |
+| `wifi.hidden`, `wifi.wpa3_only` | Optional, `false` unless `true`. WPA3-only takes a passphrase of 8 to 128 printable ASCII characters and no 64-hex key, as Imager does. |
+| `interfaces.i2c`, `.spi`, `.onewire`, `.usb_gadget` | Optional, `false` unless `true`. For Raspberry Pi OS images (`cloudinit-rpi`) only: a NixOS image with one of them on is refused. |
+| `interfaces.serial` | Optional: `disabled` (the default), `default`, `console_and_hardware` or `hardware`, Raspberry Pi OS only. `console` needs a board with `serial_on_console_only`, which the Raspberry Pi 4 is not. |
 | `timezone`, `keyboard` | Optional, as Imager offers them. |
 | `agent.enabled` | `true` or `false` (the default): whether the install sets up the device's pi-forge agent ([#86](https://github.com/NNTin/pi-forge/issues/86)). |
 | `install_token` | Per device only: changing it installs the device again. |
@@ -313,9 +327,10 @@ writes the same files for both formats unless it adds the `rpi:` section of the 
 only `cloudinit-rpi` carries: for `cloudinit` the port refuses those settings instead of dropping them. It refuses too
 what Imager would write otherwise or drop, with an error that names the setting and holds no value: SSH keys or password
 login with SSH off, a Wi-Fi setting without a network, WPA3-only with a 64-hex key, and `user_required` without a user
-name and a password hash. The Secret doesn't offer these settings yet
-([#113](https://github.com/NNTin/pi-forge/issues/113)): a device gets SSH with its keys, and an open network when it has
-no passphrase. The Raspberry Pi OS boot test writes its files with the same code.
+name and a password hash. The device settings give every one of them
+([#113](https://github.com/NNTin/pi-forge/issues/113)); the golden files in `shared/testdata/netinstall/expected/`,
+rendered from `shared/testdata/netinstall/devices.yaml`, cover each, and the reference test compares them with Imager's
+own generator. The Raspberry Pi OS boot test writes its files with the same code.
 
 As Imager does, the installer appends the Wi-Fi country to the boot partition's `cmdline.txt` as
 `cfg80211.ieee80211_regdom=CC`, a two-letter code in the case given, after trimming the file and without a newline; the
@@ -537,7 +552,7 @@ the token its install record holds as done. Changing the token installs the devi
 
 The control page ([#86](https://github.com/NNTin/pi-forge/issues/86)) shows the device settings from the ConfigMap
 `<release>-devices-view`, never from the device Secret: the page is the only part reachable from the internet, and the
-Secret holds password hashes, Wi-Fi settings, SSH keys and install tokens. The server rewrites the view whenever the
+Secret holds password hashes, Wi-Fi passphrases, SSH keys and install tokens. The server rewrites the view whenever the
 settings change, within 5 s of the kubelet's update, and tries again every 5 s while it can't. With every read of the
 record, every 30 s, it also compares the view with the ConfigMap and writes it again if someone else changed or cleared
 it. It has one key for the
@@ -546,13 +561,30 @@ settings and one per device, under its MAC with `-` for `:`:
 ```text
 settings           {"devices": 2, "state": "valid"}
 dc-a6-32-00-00-01  {"agent": false, "channel": "latest", "disk": "sd", "hostname": "pi-forge-example-1",
-                    "image": "pi-forge-nixos-ao-rpi4", "valid": true}
+                    "image": "pi-forge-nixos-ao-rpi4", "valid": true,
+                    "timezone": "Europe/Berlin", "keyboard": "de", "user": {"name": "pi-forge"},
+                    "passwordless_sudo": true, "ssh": {"enabled": true, "password_authentication": false},
+                    "wifi": {"ssid": "Example network", "open": false, "country": "DE", "hidden": false,
+                             "wpa3_only": false},
+                    "interfaces": {"i2c": false, "spi": false, "onewire": false, "serial": "disabled",
+                                   "usb_gadget": false},
+                    "password_set": false, "wifi_passphrase_set": true,
+                    "ssh_key_fingerprints": ["SHA256:kmYcvdi2GkPeWxB6XLjrZB8JHsy2Hm8luHMFp9GMvqk"]}
 ```
 
 `state` is `missing` (no Secret), `invalid` or `valid`: the server installs devices only while it is `valid`. A device's
 `valid` tells whether its own settings are: a device with a broken field, a broken default, or a host name or token
-that another device has too is not. A field that is missing or not valid is `null`. The view holds nothing else: no
-install token or its hash, no password hash, no user, no SSH key and no Wi-Fi setting.
+that another device has too is not. A field that is missing or not valid is `null`, and so is `wifi` for a device
+without Wi-Fi.
+
+Besides these, the view holds the settings for the page to pre-fill
+([#113](https://github.com/NNTin/pi-forge/issues/113)): every setting that the registry, `shared/imager_settings.py`,
+marks as shown, under its `devices.yaml` field. Of the others it holds only a fact: whether a password hash and a Wi-Fi
+passphrase are set (`password_set`, `wifi_passphrase_set`), and the SSH keys by their SHA-256 fingerprints
+(`ssh_key_fingerprints`, as `ssh-keygen -l` prints them, without the comment). It never holds an install token or its
+hash, a password hash, a Wi-Fi passphrase or an SSH key. **It shows the Wi-Fi network's name (SSID)**: this reverses
+that part of [#104](https://github.com/NNTin/pi-forge/issues/104), which kept it out of the view, so that the page can
+pre-fill it (pi-forge#109).
 
 ### Rollouts
 
@@ -561,24 +593,39 @@ per device, its MAC with `-` for `:`, holding JSON:
 
 ```json
 {"image": "pi-forge-emeet", "channel": "nightly", "install_token": "…",
- "wifi": {"ssid": "…", "password": "…", "country": "DE"}}
+ "wifi": {"ssid": "…", "password": "…", "country": "DE"},
+ "hostname": "pi-forge-new", "ssh": {"enabled": false}, "interfaces": {"i2c": true, "serial": null}}
 ```
 
-`wifi` is optional ([#104](https://github.com/NNTin/pi-forge/issues/104)): without it, the device keeps the Wi-Fi of
-its settings.
+`image`, `channel` and `install_token` are required. Every supported setting of the registry is optional, under its
+field in `devices.yaml` (`ROLLOUT_OPTIONAL_FIELDS`: `hostname`, `timezone`, `keyboard`, `user.name`,
+`user.password_hash`, `passwordless_sudo`, `ssh.enabled`, `ssh.password_authentication`, `ssh_authorized_keys`, the
+`wifi` fields and the `interfaces`; [#104](https://github.com/NNTin/pi-forge/issues/104),
+[#113](https://github.com/NNTin/pi-forge/issues/113)), each by itself:
+
+- left out, the device keeps the value of its settings;
+- a value sets it;
+- `false`, `disabled` or `null` turns it off: `"wifi": null` (or `wifi.ssid` null) is no Wi-Fi, `"ssh": null` or
+  `ssh.enabled` false is SSH off, an interface `false` or `null` is off, `passwordless_sudo` `null` is off, and `null`
+  removes a value such as `timezone` or `user.password_hash`.
+
+A rollout's `wifi.ssid` keeps the device's passphrase only for the device's own network; a network without a passphrase
+is open, as in the settings, and `wifi.open: true` says so explicitly. The rollouts of before, with `image`, `channel`,
+`install_token` and `wifi` only, stay valid and mean what they meant, but for an open network on the device's own SSID,
+which now keeps its passphrase. A value may hold up to 16 SSH keys: `MAX_VALUE` is 20 KiB, and a larger rollout is
+`invalid`.
 
 The server reads it through the Kubernetes API every 5 s, as it reads the record, so a rollout arms within seconds; a
 missing Secret is no rollouts. Until it has read the record and the rollouts once, the server answers nobody: without
 the rollouts, a device that a rollout installed would look pending with its older settings. When a read fails, the
 rollouts read last stay in use.
 
-- **Merge.** For a device of the device settings, the rollout's `image`, `channel` and `install_token`, and its
-  `wifi` if it has one, replace the settings' values. Every other field, the hostname, user, keys and `disk`
-  included, comes from the device settings only. A rollout for any other MAC is ignored and logged. The merged
-  settings must pass the [device settings' checks](#the-device-settings): these three fields and at most `wifi`, a
-  `wifi` as the settings' own, a Pi 4 image, a channel, and a token
-  that no other device's settings or rollout has, nor the device's own settings: their install would count as the
-  rollout's. A rollout that fails them is `invalid`, with its errors in the record, and the device gets no answer until
+- **Merge.** For a device of the device settings, the rollout's `image`, `channel` and `install_token`, and each
+  setting it gives, replace the settings' values. Every other field, `disk` and `agent` included, comes from the device
+  settings only. A rollout for any other MAC is ignored and logged. The merged settings must pass the
+  [device settings' checks](#the-device-settings), a Pi 4 image, a channel, a host name that no other device's
+  settings or rollout has, and a token that no other device's settings or rollout has, nor the device's own settings:
+  their install would count as the rollout's. A rollout that fails them is `invalid`, with its errors in the record, and the device gets no answer until
   the rollout is fixed or removed: neither its rollout's nor its older settings. The errors say what is wrong without
   the value, and name no unknown field, so a token put into the wrong field never reaches the record or the log.
 - **Superseded.** When the server first applies a rollout, it records the SHA-256 of the device settings'

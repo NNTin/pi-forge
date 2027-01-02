@@ -19,13 +19,22 @@ import netinstall_devices  # noqa: E402
 VIEW = "netinstall-devices-view"
 ONE, TWO = "dc:a6:32:00:00:01", "dc:a6:32:00:00:02"
 KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA owner@laptop"
+KEY2 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB second@laptop"
 HASH = "$y$j9T$secretsecretsecretsecr$SECRETSECRETSECRETSECRETSECRETSECRETSECRET1"
 TOKENS = ("secret-token-SECRET-000001", "secret-token-SECRET-000002")
-USER = "secretuser"
-SSID, PASSPHRASE = "secret-ssid", "secret-passphrase"
-# Every secret of the settings, and what the view must not hold either.
-SECRETS = (HASH, *TOKENS, *(token_sha256(token) for token in TOKENS), USER, SSID, PASSPHRASE, KEY.split()[1],
-           "owner@laptop", "Europe/Berlin")
+USER = "pi-owner"
+SSID, PASSPHRASE = "Home network", "secret-passphrase"
+# Every secret of the settings, and what the view must not hold either: no
+# password hash, passphrase, SSH key or its comment, install token or its
+# hash (pi-forge#87, pi-forge#113).
+SECRETS = (HASH, "secretsecret", *TOKENS, *(token_sha256(token) for token in TOKENS), PASSPHRASE,
+           KEY.split()[1], KEY2.split()[1], "AAAAC3NzaC1lZDI1NTE5", "owner@laptop", "second@laptop")
+FINGERPRINT = netinstall_devices.ssh_key_fingerprint(KEY)
+# The view of a device without Wi-Fi, a password or interfaces.
+PLAIN = {"timezone": None, "keyboard": None, "user": {"name": "pi"}, "passwordless_sudo": False,
+         "ssh": {"enabled": True, "password_authentication": False}, "wifi": None,
+         "interfaces": {"i2c": False, "spi": False, "onewire": False, "serial": "disabled", "usb_gadget": False},
+         "password_set": False, "wifi_passphrase_set": False, "ssh_key_fingerprints": [FINGERPRINT]}
 
 
 def settings(**device_two):
@@ -59,31 +68,89 @@ class ViewDataTest(unittest.TestCase):
     def test_per_mac_and_nothing_else(self):
         data = view(settings())
         self.assertNoSecret(data)
+        shown = {
+            "timezone": "Europe/Berlin", "keyboard": "de", "user": {"name": USER}, "passwordless_sudo": True,
+            "ssh": {"enabled": True, "password_authentication": False},
+            "wifi": {"ssid": SSID, "open": False, "country": "DE", "hidden": False, "wpa3_only": False},
+            "interfaces": {"i2c": False, "spi": False, "onewire": False, "serial": "disabled", "usb_gadget": False},
+            "password_set": True, "wifi_passphrase_set": True, "ssh_key_fingerprints": [FINGERPRINT],
+        }
         self.assertEqual(data, {
             "settings": {"state": "valid", "devices": 2},
             "dc-a6-32-00-00-01": {"hostname": "pi-1", "image": "pi-forge-nixos-ao-rpi4", "channel": "latest",
-                                  "disk": "sd", "agent": True, "valid": True},
+                                  "disk": "sd", "agent": True, "valid": True, **shown},
             "dc-a6-32-00-00-02": {"hostname": "pi-2", "image": "pi-forge-emeet", "channel": "nightly", "disk": "usb",
-                                  "agent": False, "valid": True},
+                                  "agent": False, "valid": True, **shown},
         })
+
+    def test_every_setting_of_the_registry(self):
+        # pi-forge#113: the shown settings for the page to pre-fill, and of
+        # the others only whether they are set, or the keys' fingerprints.
+        data = view(settings(
+            image="pi-forge-ao", user={"name": USER, "password_hash": HASH}, passwordless_sudo=False,
+            ssh={"enabled": True, "password_authentication": True}, ssh_authorized_keys=[KEY, KEY2],
+            wifi={"ssid": SSID, "password": PASSPHRASE, "country": "nl", "hidden": True, "wpa3_only": True},
+            interfaces={"i2c": True, "spi": True, "onewire": True, "serial": "console_and_hardware",
+                        "usb_gadget": True}, timezone="America/New_York", keyboard="us"))
+        self.assertNoSecret(data)
+        self.assertEqual(data["dc-a6-32-00-00-02"], {
+            "hostname": "pi-2", "image": "pi-forge-ao", "channel": "nightly", "disk": "usb", "agent": False,
+            "valid": True, "timezone": "America/New_York", "keyboard": "us", "user": {"name": USER},
+            "passwordless_sudo": False, "ssh": {"enabled": True, "password_authentication": True},
+            "wifi": {"ssid": SSID, "open": False, "country": "NL", "hidden": True, "wpa3_only": True},
+            "interfaces": {"i2c": True, "spi": True, "onewire": True, "serial": "console_and_hardware",
+                           "usb_gadget": True},
+            "password_set": True, "wifi_passphrase_set": True,
+            "ssh_key_fingerprints": [FINGERPRINT, netinstall_devices.ssh_key_fingerprint(KEY2)],
+        })
+        shown = {setting.devices_field.split(".")[0] for setting in netinstall_devices.SUPPORTED
+                 if setting.secrecy == "shown" and setting.devices_field}
+        facts = {setting.fact for setting in netinstall_devices.SUPPORTED if setting.fact}
+        self.assertEqual(set(data["dc-a6-32-00-00-02"]),
+                         shown | facts | {"image", "channel", "disk", "agent", "valid"})
+
+    def test_a_device_without_wifi_password_or_ssh(self):
+        data = view(settings(user={"name": "pi"}, wifi=None, timezone=None, keyboard=None,
+                             passwordless_sudo=False))
+        device = data["dc-a6-32-00-00-02"]
+        self.assertEqual({key: device[key] for key in PLAIN}, PLAIN)
+        data = view(settings(ssh={"enabled": False}, ssh_authorized_keys=None))
+        device = data["dc-a6-32-00-00-02"]
+        self.assertEqual((device["ssh"], device["ssh_key_fingerprints"]),
+                         ({"enabled": False, "password_authentication": False}, []))
+        # An open network has no passphrase.
+        data = view(settings(wifi={"ssid": SSID, "country": "DE"}))
+        self.assertEqual((data["dc-a6-32-00-00-02"]["wifi"]["open"], data["dc-a6-32-00-00-02"]["wifi_passphrase_set"]),
+                         (True, False))
 
     def test_an_invalid_device(self):
         # A broken field is null; the device and the settings are not valid.
         data = view(settings(image="pi-forge-nixos-ao-rpi3", hostname="Not A Host"))
         self.assertNoSecret(data)
         self.assertEqual(data["settings"], {"state": "invalid", "devices": 2})
-        self.assertEqual(data["dc-a6-32-00-00-02"], {"hostname": None, "image": None, "channel": "nightly",
-                                                     "disk": "usb", "agent": False, "valid": False})
+        device = data["dc-a6-32-00-00-02"]
+        self.assertEqual({key: device[key] for key in ("hostname", "image", "channel", "disk", "agent", "valid")},
+                         {"hostname": None, "image": None, "channel": "nightly", "disk": "usb", "agent": False,
+                          "valid": False})
         self.assertTrue(data["dc-a6-32-00-00-01"]["valid"])
 
     def test_invalid_secrets_stay_out_too(self):
         # Values that fail their check are not shown either, as they may be
         # meant as secrets: a plain password, a broken key, a short token.
         data = view(settings(user={"name": USER, "password": PASSPHRASE}, install_token="secret-token",
-                             ssh_authorized_keys=[KEY.replace("AAAAC3", "BBBBC3")]))
+                             ssh_authorized_keys=[KEY.replace("AAAAC3", "BBBBC3")],
+                             wifi={"ssid": SSID, "password": "secret1", "country": "DE"}))
         self.assertNoSecret(data)
-        self.assertNotIn("secret-token", json.dumps(data))
+        device = data["dc-a6-32-00-00-02"]
+        for text in ("secret-token", "secret1", "BBBBC3", USER, SSID):
+            self.assertNotIn(text, json.dumps(device))
+        self.assertFalse(device["valid"])
+        self.assertEqual((device["user"], device["wifi"], device["password_set"], device["wifi_passphrase_set"],
+                          device["ssh_key_fingerprints"]), (None, None, None, None, None))
+        # A setting that is valid but breaks a rule of the whole is shown.
+        data = view(settings(ssh={"password_authentication": True}, user={"name": "pi"}))
         self.assertFalse(data["dc-a6-32-00-00-02"]["valid"])
+        self.assertEqual(data["dc-a6-32-00-00-02"]["ssh"], {"enabled": True, "password_authentication": True})
 
     def test_duplicates_make_both_devices_invalid(self):
         data = view(settings(hostname="pi-1"))
@@ -91,8 +158,10 @@ class ViewDataTest(unittest.TestCase):
 
     def test_the_example(self):
         data = view((ROOT / "netinstall/devices.example.yaml").read_text(encoding="utf-8"))
-        for secret in ("placeholder-token-", "example-passphrase", "Example network", "AAAAC3NzaC1lZDI1NTE5"):
+        for secret in ("placeholder-token-", "example-passphrase", "AAAAC3NzaC1lZDI1NTE5"):
             self.assertNotIn(secret, json.dumps(data))
+        self.assertEqual(data["dc-a6-32-00-00-01"]["wifi"]["ssid"], "Example network")
+        self.assertTrue(data["dc-a6-32-00-00-02"]["interfaces"]["i2c"])
         self.assertEqual(sorted(data), ["dc-a6-32-00-00-01", "dc-a6-32-00-00-02", "settings"])
 
 

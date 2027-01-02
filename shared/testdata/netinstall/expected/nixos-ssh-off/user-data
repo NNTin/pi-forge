@@ -1,0 +1,26 @@
+#cloud-config
+manage_resolv_conf: false
+
+hostname: "nixos-ssh-off"
+manage_etc_hosts: true
+packages:
+- avahi-daemon
+apt:
+  preserve_sources_list: true
+  conf: |
+    Acquire {
+      Check-Date "false";
+    };
+timezone: "Europe/Berlin"
+keyboard:
+  model: pc105
+  layout: "de"
+user:
+  name: "pi-forge"
+  shell: /bin/bash
+  lock_passwd: false
+  passwd: "$6$testsalt$000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+  sudo: ALL=(ALL) NOPASSWD:ALL
+runcmd:
+  - [ sh, -c, "echo 'pi-forge ALL=(ALL) NOPASSWD:ALL' >'/etc/sudoers.d/010_pi-forge-nopasswd'" ]
+  - [ sh, -c, "chmod 0440 '/etc/sudoers.d/010_pi-forge-nopasswd'" ]

@@ -18,7 +18,7 @@ RUN apk add --no-cache 'dnsmasq~2.91' python3 py3-yaml py3-cryptography \
 
 COPY --chmod=0644 agents.py devices_view.py dnsmasq_config.py http_service.py image_cache.py install_state.py \
     kube_api.py releases.py rollouts.py /usr/lib/pi-forge-netinstall/
-COPY --from=shared --chmod=0644 netinstall_devices.py imager_cloudinit.py /usr/lib/pi-forge-netinstall/
+COPY --from=shared --chmod=0644 netinstall_devices.py imager_cloudinit.py imager_settings.py /usr/lib/pi-forge-netinstall/
 COPY --chmod=0755 pi_forge_netinstall.py /usr/lib/pi-forge-netinstall/
 # The root file system is read-only at run time: compile now. Python finds
 # the modules next to the script the link points to.

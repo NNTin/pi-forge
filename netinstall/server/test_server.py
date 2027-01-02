@@ -352,7 +352,11 @@ class WatchRecordTest(unittest.TestCase):
         self.assertEqual(views[0]["settings"], {"state": "valid", "devices": 2})
         self.assertEqual(views[0]["dc-a6-32-00-00-02"], {
             "hostname": "pi-forge-example-2", "image": "pi-forge-emeet", "channel": "nightly", "disk": "usb",
-            "agent": False, "valid": True})
+            "agent": False, "valid": True, "timezone": "Europe/Berlin", "keyboard": "de", "user": {"name": "pi-forge"},
+            "passwordless_sudo": True, "ssh": {"enabled": True, "password_authentication": False}, "wifi": None,
+            "interfaces": {"i2c": True, "spi": False, "onewire": False, "serial": "disabled", "usb_gadget": False},
+            "password_set": False, "wifi_passphrase_set": False,
+            "ssh_key_fingerprints": ["SHA256:kmYcvdi2GkPeWxB6XLjrZB8JHsy2Hm8luHMFp9GMvqk"]})
         self.assertEqual(views[1]["dc-a6-32-00-00-02"]["hostname"], "pi-forge-renamed")
         self.assertTrue(views[1]["dc-a6-32-00-00-02"]["agent"])
         self.assertEqual(views[2], {"settings": {"state": "missing", "devices": 0}})
@@ -552,7 +556,7 @@ class DockerfileTest(unittest.TestCase):
                    if not path.name.startswith("test_") and path.name not in ("fake_services.py", "fake_device_api.py")}
         self.assertEqual(copied["server"], modules)
         # What the server imports from shared/, which must exist there.
-        self.assertEqual(copied["shared"], {"netinstall_devices.py", "imager_cloudinit.py"})
+        self.assertEqual(copied["shared"], {"netinstall_devices.py", "imager_cloudinit.py", "imager_settings.py"})
         for name in copied["shared"]:
             self.assertTrue((ROOT / "shared" / name).is_file(), name)
 

@@ -377,18 +377,19 @@ class Installs:
 
     def _rollout_errors(self, mac, device, rollout):
         """Why the rollout's merged settings are not valid, as the device
-        settings' check would say: its fields, and a token that another
-        device's settings or rollout has too."""
+        settings' check would say: its fields, and a token or a hostname
+        that another device's settings or rollout has too."""
+        if rollout.too_large:
+            return [f"rollout {mac}: is larger than {rollouts.MAX_VALUE} bytes; it may hold at most "
+                    f"{netinstall_devices.MAX_SSH_KEYS} SSH keys"]
         try:
             merged = netinstall_devices.merge_rollout(device, rollout.values)
         except netinstall_devices.SchemaError as error:
             return error.errors
-        others = {other.install_token for key, other in self.settings.items() if key != mac}
-        for key, other in (self.rollouts or {}).items():
-            if key != mac and isinstance(other.values, dict):
-                others.add(other.values.get("install_token"))
-        if merged.install_token in others:
-            return [f"rollout {mac}: install_token: the same value is set for another device"]
+        conflicts = netinstall_devices.rollout_conflicts(
+            mac, merged, self.settings, {key: other.values for key, other in (self.rollouts or {}).items()})
+        if conflicts:
+            return conflicts
         if merged.install_token == device.install_token:
             # The device's entry would count as the rollout's install.
             return [f"rollout {mac}: install_token: the same value as the device settings' own; use a new one"]

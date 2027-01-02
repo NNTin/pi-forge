@@ -7,10 +7,30 @@ import lzma
 import re
 from pathlib import Path
 
-# Imager 2.0.11 and later write `sudo: null` for the login user, which removes
-# the default user's NOPASSWD rule, unless "Enable passwordless sudo" is
-# ticked. Imager offers that checkbox only for entries with this capability.
-CAPABILITIES = ["passwordless_sudo"]
+# The OS capabilities of each family's entries, by init_format: Raspberry Pi
+# OS (cloudinit-rpi) and NixOS (cloudinit). Imager 2.0.11 and later write
+# `sudo: null` for the login user, which removes the default user's NOPASSWD
+# rule, unless "Enable passwordless sudo" is ticked. Imager offers that
+# checkbox only for entries with passwordless_sudo. netinstall_devices.py's
+# check reads these too: a setting a family's capabilities gate, such as
+# user_required, applies to the devices of that family's images.
+OS_CAPABILITIES = {
+    "cloudinit-rpi": ["passwordless_sudo"],
+    "cloudinit": ["passwordless_sudo"],
+}
+
+# The boards, by the suffix of the NixOS image names: (name, description,
+# tag) of their imager.devices entries.
+BOARDS = {
+    "rpi3": ("Raspberry Pi 3 Model B", "Model B v1.2", "pi3-64bit"),
+    "rpi4": ("Raspberry Pi 4", "Model B", "pi4-64bit"),
+}
+# The device capabilities of each board's imager.devices entry, the same in
+# both manifests; an entry without any has no capabilities key.
+DEVICE_CAPABILITIES = {
+    "rpi3": [],
+    "rpi4": [],
+}
 
 
 def image_details(path):
@@ -54,13 +74,11 @@ def main():
         if not re.fullmatch(version, args.tag or ""):
             parser.error("tag must be a version tag or nightly")
 
-    boards = {
-        "rpi3": ("Raspberry Pi 3 Model B", "Model B v1.2", "pi3-64bit"),
-        "rpi4": ("Raspberry Pi 4", "Model B", "pi4-64bit"),
-    }
+    boards = BOARDS
     devices = [
-        {"name": name, "description": description, "tags": [tag]}
-        for name, description, tag in boards.values()
+        {"name": name, "description": description, "tags": [tag],
+         **({"capabilities": list(DEVICE_CAPABILITIES[board])} if DEVICE_CAPABILITIES[board] else {})}
+        for board, (name, description, tag) in boards.items()
     ]
     all_tags = [tag for _, _, tag in boards.values()]
     if args.nixos:
@@ -111,7 +129,7 @@ def main():
             "release_date": datetime.datetime.now(datetime.timezone.utc).date().isoformat(),
             "init_format": init_format,
             "devices": tags,
-            "capabilities": list(CAPABILITIES),
+            "capabilities": list(OS_CAPABILITIES[init_format]),
         })
     manifest = {"imager": {"devices": devices}, "os_list": entries}
     (args.directory / manifest_name).write_text(

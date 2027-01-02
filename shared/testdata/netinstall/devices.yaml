@@ -1,6 +1,8 @@
 # Test settings for test_netinstall_devices.py: placeholders only. The
 # devices cover both OS families, passwordless sudo on and off, and Wi-Fi on
-# and off; expected/HOSTNAME/ holds the files Imager writes for each.
+# and off, and every setting of pi-forge#113: SSH off and password login,
+# hidden, open and WPA3-only Wi-Fi, the interfaces and the USB gadget;
+# expected/HOSTNAME/ holds the files Imager writes for each.
 defaults:
   channel: latest
   disk: sd
@@ -82,3 +84,73 @@ devices:
     image: pi-forge-nixos-emeet-rpi4
     disk: usb
     wifi: null
+  # Every setting of pi-forge#113
+  "02:00:00:00:00:09":
+    hostname: raspios-every-setting
+    install_token: test-token-raspios-every-setting
+    image: pi-forge-ao
+    passwordless_sudo: true
+    user:
+      name: imager_test
+      password_hash: "$y$jB5$testtesttesttesttestt.$0000000000000000000000000000000000000000000"
+    ssh:
+      enabled: true
+      password_authentication: true
+    wifi:
+      ssid: Hidden network
+      password: wpa3-test-passphrase-that-is-longer-than-sixty-three-characters-as-wpa3-allows-it
+      country: DE
+      hidden: true
+      wpa3_only: true
+    interfaces:
+      i2c: true
+      spi: true
+      onewire: true
+      serial: console_and_hardware
+      usb_gadget: true
+  "02:00:00:00:00:0a":
+    hostname: raspios-ssh-off
+    install_token: test-token-raspios-ssh-off
+    image: pi-forge-emeet
+    ssh:
+      enabled: false
+    wifi:
+      ssid: Open network
+      country: GB
+      open: true
+      hidden: true
+    interfaces:
+      serial: hardware
+  "02:00:00:00:00:0b":
+    hostname: nixos-ssh-password-login
+    install_token: test-token-nixos-ssh-password-login
+    image: pi-forge-nixos-ao-rpi4
+    user:
+      name: pi-forge
+      password_hash: "$5$testsalt$0000000000000000000000000000000000000000000"
+    ssh:
+      password_authentication: true
+    ssh_authorized_keys: null
+    wifi:
+      ssid: Test network
+      password: test-passphrase
+      country: NL
+      wpa3_only: true
+    interfaces:
+      serial: disabled
+  "02:00:00:00:00:0c":
+    hostname: nixos-ssh-off
+    install_token: test-token-nixos-ssh-off
+    image: pi-forge-nixos-emeet-rpi4
+    passwordless_sudo: true
+    user:
+      name: pi-forge
+      password_hash: "$6$testsalt$000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    ssh:
+      enabled: false
+    ssh_authorized_keys: null
+    wifi:
+      ssid: Hidden network
+      password: test-passphrase
+      country: DE
+      hidden: true

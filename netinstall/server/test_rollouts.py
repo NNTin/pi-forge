@@ -2,18 +2,21 @@
 device settings, superseded by them, and their states in the record."""
 import base64
 import json
+import struct
 import unittest
 
 from test_install_state import InstallsFixture, ONE, RECORD, TOKEN_ONE, TOKEN_TWO, TWO, devices  # sets the path
 
 from install_state import LAST_ATTEMPT_TIMEOUT, MAX_ATTEMPTS, Refused, token_sha256  # noqa: E402
 from kube_api import KubernetesError  # noqa: E402
+import netinstall_devices  # noqa: E402
 import rollouts  # noqa: E402
 from rollouts import RolloutState, RolloutsSecret, parse  # noqa: E402
 
 ROLLOUT_TOKEN = "rollout-token-SECRET-0000001"
 ROLLOUT_TOKEN_2 = "rollout-token-SECRET-0000002"
 NEW_SECRET_TOKEN = "a-new-token-for-device-1"
+HASH = "$y$j9T$testtesttesttesttestt.$0000000000000000000000000000000000000000000"
 UNKNOWN = "dc:a6:32:00:00:09"
 
 
@@ -123,10 +126,11 @@ class RolloutsTest(InstallsFixture):
         self.assertNoTokenAnywhere()
 
     def test_a_rollout_cannot_set_other_fields(self):
-        self.roll(**{ONE: rollout(hostname="other", disk="usb")})
+        self.roll(**{ONE: rollout(disk="usb", agent={"enabled": True})})
         self.assertEqual(self.recorded()["state"], "invalid")
         self.assertEqual(self.recorded()["errors"], [
-            f"rollout {ONE}: 2 unknown fields; the fields are image, channel, install_token, wifi"])
+            f"rollout {ONE}: 2 unknown fields; the fields are image, channel, install_token, hostname, timezone, "
+            "keyboard, user, passwordless_sudo, ssh, ssh_authorized_keys, wifi, interfaces"])
 
     def test_a_rollout_s_wifi(self):
         # pi-forge#104: the page's Wi-Fi replaces the settings' for the install.
@@ -162,7 +166,7 @@ class RolloutsTest(InstallsFixture):
 
     def test_the_merged_result_is_validated(self):
         cases = {
-            "a Pi 3 image": (rollout(image="pi-forge-nixos-ao-rpi3"), "image: is not a Raspberry Pi 4 image"),
+            "a Pi 3 image": (rollout(image="pi-forge-nixos-ao-rpi3"), "image: is a Raspberry Pi 3 image"),
             "no channel": (rollout(channel="stable"), "channel: is no channel"),
             "a token as the image": (rollout(image=ROLLOUT_TOKEN_2), "image: is not a Raspberry Pi 4 image"),
             "the device's own token": (rollout(token=TOKEN_ONE), "install_token: the same value as the device "
@@ -191,6 +195,87 @@ class RolloutsTest(InstallsFixture):
         # Fixed: armed.
         self.roll(**{ONE: rollout(token=TOKEN_TWO + "x")})
         self.assertEqual(self.recorded()["state"], "armed")
+
+    def test_a_rollout_sets_any_setting(self):
+        # pi-forge#113: every setting of the registry, by its devices.yaml field.
+        self.roll(**{ONE: rollout(hostname="pi-forge-renamed", timezone="Europe/Paris", passwordless_sudo=None,
+                                  user={"password_hash": HASH}, ssh={"password_authentication": True},
+                                  wifi={"ssid": "SECRET-network", "password": "SECRET-passphrase", "country": "DE",
+                                        "hidden": True, "wpa3_only": True})})
+        self.assertEqual(self.recorded()["state"], "armed")
+        merged = self.installs.begin(ONE)
+        settings = devices()[ONE]
+        self.assertEqual((merged.hostname, merged.timezone, merged.passwordless_sudo, merged.password_hash,
+                          merged.ssh_password_authentication, merged.wifi.hidden, merged.wifi.wpa3_only),
+                         ("pi-forge-renamed", "Europe/Paris", False, HASH, True, True, True))
+        # Left out: the settings' own.
+        self.assertEqual((merged.keyboard, merged.user, merged.ssh_authorized_keys, merged.disk),
+                         (settings.keyboard, settings.user, settings.ssh_authorized_keys, settings.disk))
+        self.assertIn("ssh_pwauth: true", merged.cloud_init()["user-data"])
+        for text in (json.dumps(self.kube.configmaps), json.dumps(self.logs)):
+            for value in ("SECRET", HASH):
+                self.assertNotIn(value, text)
+
+    def test_a_rollouts_interfaces_on_nixos_are_invalid(self):
+        self.roll(**{ONE: rollout(image="pi-forge-nixos-ao-rpi4", interfaces={"i2c": True})})
+        self.assertEqual(self.recorded()["state"], "invalid")
+        self.assertIn("interfaces.i2c: needs a cloudinit-rpi image", self.recorded()["errors"][0])
+
+    def test_a_hostname_of_another_device_is_invalid(self):
+        # Another device's hostname in the settings, without the value in the errors.
+        self.roll(**{ONE: rollout(hostname="pi-forge-example-2")})
+        self.assertEqual(self.recorded()["state"], "invalid")
+        self.assertEqual(self.recorded()["errors"],
+                         [f"rollout {ONE}: hostname: the same value is set for another device"])
+        self.assertEqual(self.answered(), [TWO])
+        # Or in its rollout: both are invalid.
+        self.roll(**{ONE: rollout(hostname="pi-forge-new"),
+                     TWO: rollout(token=ROLLOUT_TOKEN_2, hostname="pi-forge-new")})
+        self.assertEqual([self.recorded(mac)["state"] for mac in (ONE, TWO)], ["invalid", "invalid"])
+        self.assertNotIn("pi-forge-new", json.dumps(self.kube.configmaps))
+        # A hostname nobody else has.
+        self.roll(**{ONE: rollout(token=ROLLOUT_TOKEN + "x", hostname="pi-forge-new")})
+        self.assertEqual(self.recorded()["state"], "armed")
+
+    def test_the_largest_rollout_fits(self):
+        # 16 RSA 4096 keys with comments, and every other setting at its longest.
+        blob = struct.pack(">I", 7) + b"ssh-rsa" + struct.pack(">I", 3) + b"\x01\x00\x01" + struct.pack(">I", 513) \
+            + b"\x00" + b"\xff" * 512
+        keys = [f"ssh-rsa {base64.b64encode(blob).decode()} owner-{number:02}@a-long-laptop-name.example.org"
+                for number in range(netinstall_devices.MAX_SSH_KEYS)]
+        values = rollout(
+            hostname="p" * 63, timezone="America/Argentina/" + "B" * 46, keyboard="k" * 32,
+            user={"name": "u" * 32, "password_hash": "$y$jB5$" + "s" * 22 + "$" + "h" * 43},
+            passwordless_sudo=True, ssh={"enabled": True, "password_authentication": True},
+            ssh_authorized_keys=keys,
+            wifi={"ssid": "n" * 32, "password": "~" * 128, "open": False, "country": "DE", "hidden": True,
+                  "wpa3_only": True},
+            interfaces={"i2c": False, "spi": False, "onewire": False, "serial": "disabled", "usb_gadget": False},
+        )
+        self.assertLessEqual(len(json.dumps(values).encode()), rollouts.MAX_VALUE)
+        self.assertGreater(len(json.dumps(values).encode()), 12 * 1024)
+        self.roll(**{ONE: values})
+        self.assertEqual(self.recorded()["state"], "armed", self.recorded()["errors"])
+        self.assertEqual(len(self.installs.begin(ONE).ssh_authorized_keys), 16)
+
+    def test_a_rollout_over_max_value_is_invalid(self):
+        values = rollout(ssh_authorized_keys=["x" * rollouts.MAX_VALUE])
+        self.assertGreater(len(json.dumps(values).encode()), rollouts.MAX_VALUE)
+        self.roll(**{ONE: values})
+        self.assertTrue(self.rollouts[ONE].too_large)
+        self.assertEqual(self.recorded()["state"], "invalid")
+        self.assertEqual(self.recorded()["errors"], [
+            f"rollout {ONE}: is larger than {rollouts.MAX_VALUE} bytes; it may hold at most 16 SSH keys"])
+        self.assertEqual(self.answered(), [TWO])
+
+    def test_the_rollouts_of_before_stay_valid(self):
+        # As the control page wrote them for pi-forge#87 and #104.
+        for values in (rollout(), rollout(token=ROLLOUT_TOKEN_2,
+                                          wifi={"ssid": "SECRET-open", "country": "DE"})):
+            with self.subTest(values=sorted(values)):
+                self.roll(**{ONE: values})
+                self.assertEqual(self.recorded()["state"], "armed")
+        self.assertTrue(self.installs.begin(ONE).wifi.open)
 
     def test_two_rollouts_with_one_token(self):
         self.roll(**{ONE: rollout(), TWO: rollout()})

@@ -1,4 +1,5 @@
 import hashlib
+import importlib.util
 import json
 import lzma
 from pathlib import Path
@@ -204,6 +205,31 @@ class ManifestTest(unittest.TestCase):
                             self.assertNotEqual(offer.offered(), ())
                             checked += 1
             self.assertEqual(checked, 2 * 2 + 4)
+
+    def test_the_capabilities_each_family_and_board_declares(self):
+        # What netinstall_devices.py's check reads (pi-forge#113), and what
+        # the manifests write: one entry per family and per board.
+        spec = importlib.util.spec_from_file_location("create_imager_manifest", SCRIPT)
+        script = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(script)
+        self.assertEqual(set(script.OS_CAPABILITIES), set(imager_settings.PI_FORGE_FORMATS))
+        self.assertEqual(set(script.DEVICE_CAPABILITIES), set(script.BOARDS))
+        for names in script.OS_CAPABILITIES.values():
+            self.assertTrue(set(names) <= set(imager_settings.OS_CAPABILITIES))
+        for names in script.DEVICE_CAPABILITIES.values():
+            self.assertTrue(set(names) <= set(imager_settings.DEVICE_CAPABILITIES))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("pi-forge-ao.img.xz", "pi-forge-nixos-ao-rpi4.img.xz"):
+                (root / name).write_bytes(lzma.compress(name.encode()))
+            for nixos in ([], ["--nixos"]):
+                subprocess.run([sys.executable, str(SCRIPT), *nixos, directory, "NNTin/pi-forge", "v1.0.0"],
+                               check=True)
+            for manifest_name, init_format in (("pi-forge.rpi-imager-manifest", "cloudinit-rpi"),
+                                               ("pi-forge-nixos.rpi-imager-manifest", "cloudinit")):
+                manifest = json.loads((root / manifest_name).read_text())
+                for entry in manifest["os_list"]:
+                    self.assertEqual(entry["capabilities"], script.OS_CAPABILITIES[init_format])
 
     def test_nightly_manifests_download_from_the_nightly_release(self):
         # The rolling prerelease (pi-forge#41) has the tag nightly.
