@@ -96,14 +96,16 @@ board but a Pi 5, `cc_raspberry_pi` turns the UART on with the console, so
 Imager's serial choices are "Console & Hardware" and "Hardware".
 
 The images patch one line of the cloud-init that Raspberry Pi's archive ships
-(25.2-1~bpo13+1+rpt20): `cc_raspberry_pi` allows `rpi-usb-gadget on` 30 s, not
-15 s, as upstream cloud-init does since
-[cloud-init#6823](https://github.com/canonical/cloud-init/pull/6823). With 15 s
-the command can time out on the first boot
+(25.2-1~bpo13+1+rpt20): `cc_raspberry_pi` allows `rpi-usb-gadget on` 120 s,
+not 15 s. With 15 s the command can time out on the first boot
 ([rpi-imager#1403](https://github.com/raspberrypi/rpi-imager/issues/1403)), and
 the module then fails before it sets the interfaces, and doesn't restart the
-Pi. The patch is `os/raspios/stage-common/00-patches`; the build fails once it
-no longer applies, that is once the archive's cloud-init has the fix.
+Pi. Upstream cloud-init allows 30 s since
+[cloud-init#6823](https://github.com/canonical/cloud-init/pull/6823); that was
+too short for the AO image's first boot in the boot test's emulated Pi 3, and
+`rpi-usb-gadget` 1.0.6 alone may wait 15 s on NetworkManager. The patch is
+`os/raspios/stage-common/00-patches`; the build fails once it no longer
+applies, that is once the archive's cloud-init changes that line.
 
 What was tested: each image's check that it has `raspi-config`,
 `rpi-usb-gadget` and a cloud-init that runs `cc_raspberry_pi`, and a

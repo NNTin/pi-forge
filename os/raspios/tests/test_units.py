@@ -260,8 +260,9 @@ class StagesTest(unittest.TestCase):
         packages = " ".join(line.split("#", 1)[0] for line in text.splitlines()).split()
         self.assertEqual(packages, ["cloud-init", "raspi-config", "rpi-usb-gadget"])
 
-    def test_the_common_stage_backports_the_usb_gadget_timeout_of_cc_raspberry_pi(self):
-        # pi-forge#114: cloud-init#6823, for the archive's 25.2-1~bpo13+1+rpt20.
+    def test_the_common_stage_raises_the_usb_gadget_timeout_of_cc_raspberry_pi(self):
+        # pi-forge#114: beyond cloud-init#6823's 30 s, for the archive's
+        # 25.2-1~bpo13+1+rpt20.
         # pi-gen applies the series with quilt, which strips one directory.
         patches = RASPIOS / "stage-common/00-patches"
         self.assertEqual((patches / "series").read_text(), "01-rpi-usb-gadget-timeout.diff\n")
@@ -273,7 +274,7 @@ class StagesTest(unittest.TestCase):
         lines = ("--- " + hunks).splitlines()
         self.assertEqual(lines[:2], [f"--- a/{module}", f"+++ b/{module}"])
         changed = [line for line in lines[2:] if line[:1] in "-+"]
-        self.assertEqual(changed, ["-            timeout=15,", "+            timeout=30,"])
+        self.assertEqual(changed, ["-            timeout=15,", "+            timeout=120,"])
         self.assertEqual(sum(line.startswith("@@ ") for line in lines), 1)
 
     def test_the_common_stage_installs_the_agent_and_enables_only_its_path_unit(self):
