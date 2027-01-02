@@ -5,15 +5,19 @@ The Secret has one key per device, its MAC with - for : as in the install
 record, whose value is a JSON object:
 
     {"image": "pi-forge-nixos-ao-rpi4", "channel": "v0.3.1", "install_token": "...",
-     "wifi": {"ssid": "...", "password": "...", "country": "DE"}}
+     "wifi": {"ssid": "...", "password": "...", "country": "DE"},
+     "ssh": {"enabled": false}, "interfaces": {"i2c": true}}
 
 The server reads it through the Kubernetes API, as it reads the record, so
 that a rollout arms within seconds; a missing Secret is no rollouts. For a
-device of the device settings, the rollout's three fields, and its optional
-wifi (pi-forge#104), replace those of the settings, and every other field
-comes from the settings only
-(netinstall_devices.merge_rollout). A rollout for any other MAC is ignored
-and logged. Install_state applies them; this module only reads them.
+device of the device settings, the rollout's three fields replace those of
+the settings. It may also give any supported Imager setting, by its field in
+devices.yaml (pi-forge#104, pi-forge#113): left out, the settings' own value
+stays; a value sets it; false, disabled or null turns it off
+(netinstall_devices.merge_rollout). Its hostname, like its install_token,
+must not be another device's, in the settings or in their rollouts. A
+rollout for any other MAC is ignored and logged. Install_state applies them;
+this module only reads them.
 
 A rollout is told apart from the next by the SHA-256 of its install_token:
 as in the device settings, changing image or channel without a new token
@@ -42,8 +46,11 @@ from kube_api import KubernetesError
 
 _KEY = re.compile(r"[0-9a-f]{2}(-[0-9a-f]{2}){5}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
-# A rollout's value is three short strings.
-MAX_VALUE = 1024
+# The largest value of a rollout, about 16 KiB of SSH keys and 4 KiB for the
+# rest: netinstall_devices.MAX_SSH_KEYS (16) keys fit, RSA 4096 keys with
+# their comments too, with every other setting at its longest. A larger
+# value is no rollout (values None), which merge_rollout refuses.
+MAX_VALUE = 20 * 1024
 
 # The states of a rollout.
 ARMED = "armed"              # the server answers the device's network boot
@@ -64,12 +71,15 @@ class Rollout:
     mac: str
     values: object = field(repr=False)
     identity: str
+    # Its value is larger than MAX_VALUE, so values is None.
+    too_large: bool = False
 
 
 def parse(secret, log):
     """{MAC: Rollout} of the Secret's object (None: no Secret, no rollouts).
     A key that is no MAC is logged and ignored; a value that is no small
-    JSON object has values None, which merge_rollout refuses."""
+    JSON object has values None, which merge_rollout refuses, and one larger
+    than MAX_VALUE is too_large."""
     rollouts = {}
     for key, encoded in ((secret or {}).get("data") or {}).items():
         if not _KEY.fullmatch(key):
@@ -88,7 +98,7 @@ def parse(secret, log):
                 values = None
         token = values.get("install_token") if isinstance(values, dict) else None
         identity = hashlib.sha256(token.encode() if isinstance(token, str) else raw).hexdigest()
-        rollouts[mac] = Rollout(mac=mac, values=values, identity=identity)
+        rollouts[mac] = Rollout(mac=mac, values=values, identity=identity, too_large=len(raw) > MAX_VALUE)
     return rollouts
 
 

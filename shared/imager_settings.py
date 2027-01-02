@@ -199,6 +199,10 @@ class Setting:
     # The field of imager_cloudinit.Settings that renders it; empty until
     # it is ported.
     port: str = ""
+    # For a setting that is a fact or write-only: the device view's name for
+    # what it publishes instead of the value, whether it is set or, for SSH
+    # keys, their fingerprints.
+    fact: str = ""
 
 
 BOTH = PI_FORGE_FORMATS
@@ -288,6 +292,7 @@ _SETTINGS = (
             "or later, otherwise sha256-crypt ($5$)",
         )),
         secrecy=WRITE_ONLY, devices_field="user.password_hash", rollout_field="user.password_hash",
+        fact="password_set",
         explanation="The user's password, for login and for sudo.",
         default="none: the account is locked, and logs in with SSH keys only",
         raspberry_pi_os="cloud-init sets the user's password hash and unlocks the account (lock_passwd: false)",
@@ -324,6 +329,7 @@ _SETTINGS = (
             "never a private key",
         )),
         secrecy=FACT, devices_field="ssh_authorized_keys", rollout_field="ssh_authorized_keys",
+        fact="ssh_key_fingerprints",
         explanation="The public keys that may log in as the user over SSH; shown by their SHA-256 fingerprints.",
         default="none",
         raspberry_pi_os="cloud-init writes them to the user's ~/.ssh/authorized_keys",
@@ -357,6 +363,7 @@ _SETTINGS = (
             "WPA3-only: 8 to 128 printable ASCII characters, and no 64-hex key",
         )),
         secrecy=WRITE_ONLY, devices_field="wifi.password", rollout_field="wifi.password",
+        fact="wifi_passphrase_set",
         explanation="The passphrase of the Wi-Fi network.",
         default="none",
         raspberry_pi_os="NetworkManager joins the network with it (WPA-PSK, or SAE with WPA3-only)",

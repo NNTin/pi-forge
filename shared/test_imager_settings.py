@@ -511,6 +511,16 @@ class RegistryTest(unittest.TestCase):
             with self.subTest(setting=setting.name):
                 self.assertEqual(setting.field.kind == registry.SECRET, setting.secrecy == registry.WRITE_ONLY)
 
+    def test_every_secret_has_the_fact_the_device_view_shows_instead(self):
+        # pi-forge#113: whether a password and a passphrase are set, and the
+        # keys' fingerprints; a shown setting has no fact.
+        facts = {name: s.fact for name, s in registry.SETTINGS.items() if s.fact}
+        self.assertEqual(facts, {"password": "password_set", "ssh_authorized_keys": "ssh_key_fingerprints",
+                                 "wifi_password": "wifi_passphrase_set"})
+        for setting in registry.SETTINGS.values():
+            with self.subTest(setting=setting.name):
+                self.assertEqual(bool(setting.fact), setting.secrecy != registry.SHOWN and bool(setting.devices_field))
+
     def test_no_field_has_two_secrecies(self):
         # A consumer that shows each shown setting by its field must never
         # reach a write-only value through another setting of that field.

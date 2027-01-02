@@ -23,21 +23,35 @@ defaults:
   disk: sd
   user:
     name: pi-forge
-    # Optional: a crypt(3) hash, such as `mkpasswd -m yescrypt` prints. A
-    # plain password is refused. Without it the account has no password:
-    # sign in with an SSH key, and sudo works only with passwordless_sudo.
+    # A crypt(3) hash, such as `mkpasswd -m yescrypt` prints. A plain
+    # password is refused. Without it the account has no password: sign in
+    # with an SSH key, and sudo works only with passwordless_sudo. Required
+    # for the images whose family declares user_required in its Imager
+    # manifest: check says so.
     # password_hash: "$y$j9T$..."
-  # One or more SSH public keys: the lines of the .pub files.
+  # Optional: the SSH server, on the LAN only. On unless enabled is false.
+  # password_authentication (off unless true) lets the user log in with the
+  # password too, and needs password_hash.
+  ssh:
+    enabled: true
+    password_authentication: false
+  # Up to 16 SSH public keys: the lines of the .pub files. Needed while SSH
+  # is on without password login; not written while SSH is off.
   ssh_authorized_keys:
     - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA placeholder
   passwordless_sudo: true
-  # Optional. Leave password out for an open network. Quote the country:
-  # YAML reads an unquoted NO as false.
+  # Optional. Leave password out for an open network, or say open: true.
+  # Quote the country: YAML reads an unquoted NO as false.
   wifi:
     ssid: "Example network"
     password: "example-passphrase"
     country: "DE"
-  # Optional, as Imager offers them. NixOS images don't apply them.
+    # Optional: the network doesn't broadcast its SSID.
+    hidden: false
+    # Optional: WPA3-Personal (SAE) only. Its passphrase is 8 to 128
+    # printable ASCII characters, and no 64-hex key.
+    wpa3_only: false
+  # Optional, as Imager offers them.
   timezone: Europe/Berlin
   keyboard: de
   # Optional: whether the install sets up the device's pi-forge agent, which
@@ -61,4 +75,15 @@ devices:
     channel: nightly
     disk: usb
     wifi: null
+    # Optional, Raspberry Pi OS images only (pi-forge-ao, pi-forge-emeet):
+    # the interfaces on the GPIO header and the USB gadget, off unless true.
+    # serial is disabled, default, console_and_hardware or hardware;
+    # console needs a board with serial_on_console_only, which the
+    # Raspberry Pi 4 is not.
+    interfaces:
+      i2c: true
+      spi: false
+      onewire: false
+      serial: disabled
+      usb_gadget: false
     install_token: placeholder-token-000000000002

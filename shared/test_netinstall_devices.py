@@ -8,7 +8,9 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -18,6 +20,7 @@ from unittest import mock
 import yaml
 
 import imager_cloudinit
+import imager_settings
 import netinstall_devices as nd
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -31,6 +34,8 @@ HASH = "$y$j9T$secretsecretsecretsecr$SECRETSECRETSECRETSECRETSECRETSECRETSECRET
 TOKEN = "secret-token-SECRET-000001"
 SSID = "secret-ssid"
 PASSPHRASE = "secret-passphrase"
+ROLLOUT_TOPS = ("image, channel, install_token, hostname, timezone, keyboard, user, passwordless_sudo, ssh, "
+                "ssh_authorized_keys, wifi, interfaces")
 
 
 def document(device=None, defaults=None, mac=MAC):
@@ -75,8 +80,8 @@ class Errors(unittest.TestCase):
             with self.subTest(image=image):
                 self.assertError(document({"image": image}), f"device {MAC}: image: {image} is a Raspberry Pi 3 "
                                  "image; the network install is for the Raspberry Pi 4 only")
-        self.assertError(document({"image": "raspios-lite"}), f"device {MAC}: image: 'raspios-lite' is not a Pi 4 "
-                         "image; use one of pi-forge-ao, pi-forge-emeet, pi-forge-nixos-ao-rpi4, pi-forge-nixos-emeet-rpi4")
+        self.assertError(document({"image": "raspios-lite"}), f"device {MAC}: image: 'raspios-lite' is not a "
+                         "Raspberry Pi 4 image; use one of pi-forge-ao, pi-forge-emeet, pi-forge-nixos-ao-rpi4, pi-forge-nixos-emeet-rpi4")
 
     def test_images_match_the_build_matrices(self):
         import json
@@ -197,7 +202,7 @@ class Errors(unittest.TestCase):
     def test_required_fields(self):
         text = yaml.safe_dump({"devices": {MAC: {"hostname": "pi-1", "install_token": TOKEN}}})
         errors = self.errors(text)
-        for name in ("image", "channel", "disk", "user", "ssh_authorized_keys"):
+        for name in ("image", "channel", "disk", "user"):
             self.assertIn(f"device {MAC}: {name}: missing; set it for the device or in defaults", errors)
         self.assertError(document({"image": None}), f"device {MAC}: image: missing; set it for the device or in defaults")
 
@@ -267,6 +272,17 @@ class Rendering(unittest.TestCase):
                 expected = {path.name: path.read_text(encoding="utf-8") for path in directory.iterdir()}
                 self.assertEqual(device.cloud_init(), expected)
 
+    def test_the_fixture_covers_every_setting(self):
+        # pi-forge#113: each setting of devices.yaml is on for some device.
+        on = set()
+        for device in self.devices.values():
+            settings = device.imager_settings()
+            on |= {field.name for field in dataclasses.fields(settings)
+                   if getattr(settings, field.name) != field.default}
+        ports = {setting.port for setting in nd.SETTING_FIELDS.values()}
+        self.assertEqual(ports - on, set())
+        self.assertIn(False, {device.ssh_enabled for device in self.devices.values()})
+
     def test_the_fixture_covers_both_families_sudo_and_wifi(self):
         covered = {(device.image.init_format, device.passwordless_sudo, device.wifi is not None)
                    for device in self.devices.values()}
@@ -280,8 +296,16 @@ class Rendering(unittest.TestCase):
                 self.assertTrue(files["user-data"].startswith("#cloud-config\n"))
                 config = yaml.safe_load(files["user-data"])
                 self.assertEqual(config["hostname"], device.hostname)
-                self.assertEqual(config["user"]["ssh_authorized_keys"], list(device.ssh_authorized_keys))
-                self.assertEqual(config["user"]["sudo"], "ALL=(ALL) NOPASSWD:ALL" if device.passwordless_sudo else None)
+                # The keys only while SSH is on; the user with keys or a password.
+                keys = list(device.ssh_authorized_keys) if device.ssh_enabled else []
+                user = config.get("user", {})
+                self.assertEqual(user.get("ssh_authorized_keys", []), keys)
+                self.assertEqual("user" in config, bool(keys or device.password_hash))
+                if "user" in config:
+                    self.assertEqual(user["sudo"], "ALL=(ALL) NOPASSWD:ALL" if device.passwordless_sudo else None)
+                self.assertEqual(config.get("ssh_pwauth"), device.ssh_password_authentication
+                                 if device.ssh_enabled else None)
+                self.assertEqual("rpi" in config, device.interfaces != nd.Interfaces())
                 self.assertEqual("network-config" in files, device.wifi is not None)
                 if device.wifi:
                     wlan = yaml.safe_load(files["network-config"])["network"]["wifis"]["wlan0"]
@@ -342,16 +366,18 @@ class Evaluate(unittest.TestCase):
     def test_a_valid_device(self):
         evaluation = nd.evaluate(document({"agent": {"enabled": True}}))
         self.assertEqual((evaluation.errors, list(evaluation.devices)), ([], [MAC]))
-        self.assertEqual(evaluation.summaries, {MAC: nd.Summary(
-            key=MAC, valid=True, hostname="pi-1", image="pi-forge-nixos-ao-rpi4", channel="latest", disk="sd",
-            agent_enabled=True)})
+        summary = evaluation.summaries[MAC]
+        self.assertEqual((summary.key, summary.valid, summary.hostname, summary.image, summary.channel, summary.disk,
+                          summary.agent_enabled), (MAC, True, "pi-1", "pi-forge-nixos-ao-rpi4", "latest", "sd", True))
 
     def test_an_invalid_device_keeps_its_valid_fields(self):
         evaluation = nd.evaluate(document({"image": "pi-forge-nixos-ao-rpi3", "disk": "nvme"}))
         self.assertEqual(evaluation.devices, {})
         self.assertEqual(len(evaluation.errors), 2)
         # Its own broken image is no value, not the default's.
-        self.assertEqual(evaluation.summaries[MAC], nd.Summary(key=MAC, valid=False, hostname="pi-1", channel="latest"))
+        summary = evaluation.summaries[MAC]
+        self.assertEqual((summary.valid, summary.hostname, summary.image, summary.channel, summary.disk),
+                         (False, "pi-1", "", "latest", ""))
 
     def test_a_broken_default_makes_every_device_invalid(self):
         evaluation = nd.evaluate(document(defaults={"channel": "stable"}))
@@ -371,7 +397,7 @@ class Evaluate(unittest.TestCase):
 
 class MergeRollout(unittest.TestCase):
     """merge_rollout: a rollout sets image, channel and install_token, and
-    optionally wifi (pi-forge#104)."""
+    optionally wifi (pi-forge#104) and every other setting (pi-forge#113)."""
 
     def test_merges_the_three_fields(self):
         device = nd.load(document())[MAC]
@@ -385,9 +411,9 @@ class MergeRollout(unittest.TestCase):
     def test_errors_hold_no_token(self):
         device = nd.load(document())[MAC]
         with self.assertRaises(nd.SchemaError) as raised:
-            nd.merge_rollout(device, {"image": "pi-forge-emeet", "install_token": TOKEN[:10], "user": None})
+            nd.merge_rollout(device, {"image": "pi-forge-emeet", "install_token": TOKEN[:10], "disk": None})
         self.assertEqual(raised.exception.errors, [
-            f"rollout {MAC}: 1 unknown field; the fields are image, channel, install_token, wifi",
+            f"rollout {MAC}: 1 unknown field; the fields are {ROLLOUT_TOPS}",
             f"rollout {MAC}: channel: missing",
             f"rollout {MAC}: install_token: must be 22 to 128 letters, digits and . _ ~ -, such as "
             "`python3 -c 'import secrets; print(secrets.token_urlsafe(16))'` prints",
@@ -403,22 +429,37 @@ class MergeRollout(unittest.TestCase):
             ({"image": TOKEN, "channel": "nightly", "install_token": "rollout-" + TOKEN},
              f"rollout {MAC}: image: is not a Raspberry Pi 4 image; use one of {', '.join(nd.IMAGES)}"),
             ({"image": "pi-forge-nixos-ao-rpi3", "channel": "nightly", "install_token": "rollout-" + TOKEN},
-             f"rollout {MAC}: image: is not a Raspberry Pi 4 image; use one of {', '.join(nd.IMAGES)}"),
+             f"rollout {MAC}: image: is a Raspberry Pi 3 image; the network install is for the Raspberry Pi 4 only"),
             ({"image": "pi-forge-emeet", "channel": TOKEN, "install_token": "rollout-" + TOKEN},
              f"rollout {MAC}: channel: is no channel; use a v* release tag, latest or nightly"),
             ({"image": "pi-forge-emeet", "channel": 3, "install_token": "rollout-" + TOKEN},
              f"rollout {MAC}: channel: must be a string, YAML read a number; quote it"),
             ({"image": "pi-forge-emeet", "channel": "nightly", "install_token": "rollout-" + TOKEN, TOKEN: 1,
-              "disk": None}, f"rollout {MAC}: 2 unknown fields; the fields are image, channel, install_token, wifi"),
+              "disk": None}, f"rollout {MAC}: 2 unknown fields; the fields are {ROLLOUT_TOPS}"),
             ({"image": "pi-forge-emeet", "channel": "nightly", "install_token": "rollout-" + TOKEN,
               "wifi": {"ssid": "n", "country": "DE", TOKEN: "x"}},
-             f"rollout {MAC}: wifi: must be a mapping of ssid, password, country"),
-            ({"image": "pi-forge-emeet", "channel": "nightly", "install_token": "rollout-" + TOKEN, "wifi": None},
-             f"rollout {MAC}: wifi: must be a mapping of ssid, password, country"),
+             f"rollout {MAC}: wifi: 1 unknown field; the fields are ssid, password, open, country, hidden, wpa3_only"),
+            ({"image": "pi-forge-emeet", "channel": "nightly", "install_token": "rollout-" + TOKEN, "wifi": TOKEN},
+             f"rollout {MAC}: wifi: must be a mapping of ssid, password, open, country, hidden, wpa3_only, or null; "
+             "read a string"),
             ({"image": "pi-forge-emeet", "channel": "nightly", "install_token": "rollout-" + TOKEN,
               "wifi": {"ssid": "n", "country": "DE", "password": "short-" + TOKEN[:1]}},
              f"rollout {MAC}: wifi.password: must be 8 to 63 printable ASCII characters or 64 hex digits; "
              "leave it out for an open network"),
+            ({"image": "pi-forge-emeet", "channel": "nightly", "install_token": "rollout-" + TOKEN,
+              "hostname": TOKEN.upper()},
+             f"rollout {MAC}: hostname: is no host name: 1 to 63 lower-case letters, digits and hyphens, neither "
+             "first nor last a hyphen"),
+            ({"image": "pi-forge-emeet", "channel": "nightly", "install_token": "rollout-" + TOKEN,
+              "timezone": TOKEN + ";"}, f"rollout {MAC}: timezone: is no time zone name such as Europe/Berlin"),
+            ({"image": "pi-forge-emeet", "channel": "nightly", "install_token": "rollout-" + TOKEN,
+              "user": {"name": TOKEN.upper()}},
+             f"rollout {MAC}: user.name: is no user name: a lower-case letter or _ first, then up to 31 lower-case "
+             "letters, digits, _ and -; not root"),
+            ({"image": "pi-forge-emeet", "channel": "nightly", "install_token": "rollout-" + TOKEN,
+              "interfaces": {"serial": TOKEN}},
+             f"rollout {MAC}: interfaces.serial: must be one of disabled, default, console_and_hardware, hardware, "
+             "console"),
         ):
             with self.subTest(error=error), self.assertRaises(nd.SchemaError) as raised:
                 nd.merge_rollout(device, values)
@@ -440,6 +481,10 @@ class MergeRollout(unittest.TestCase):
         # An open network: no password.
         values["wifi"] = {"ssid": "Open", "country": "DE"}
         self.assertEqual(nd.merge_rollout(device, values).wifi, nd.Wifi(ssid="Open", country="DE"))
+        # The old format's open network on the device's own network: the
+        # device's passphrase stays (pi-forge#113).
+        values["wifi"] = {"ssid": SSID, "country": "DE"}
+        self.assertEqual(nd.merge_rollout(device, values).wifi, device.wifi)
         # Without wifi, the settings' own stays, none included.
         del values["wifi"]
         self.assertEqual(nd.merge_rollout(device, values).wifi, device.wifi)
@@ -451,11 +496,510 @@ class MergeRollout(unittest.TestCase):
         base = {"image": "pi-forge-emeet", "channel": "nightly", "install_token": "rollout-" + TOKEN}
         for wifi in ({"ssid": "secret-net-" + "x" * 30, "country": "DE"}, {"ssid": "secret-net", "country": "secret"},
                      {"ssid": "secret-net", "country": "DE", "password": "secret\n-passphrase"},
-                     {"country": "DE", "password": "secret-passphrase"}, "secret-net"):
+                     {"ssid": "secret-net", "country": "DE", "password": "secret-passphrase", "open": True},
+                     {"ssid": "secret-net", "country": "DE", "password": "secret-" + "x" * 122, "wpa3_only": True},
+                     {"ssid": "secret-net", "country": "DE", "secret-passphrase": "x"}, "secret-net"):
             with self.subTest(wifi=wifi), self.assertRaises(nd.SchemaError) as raised:
                 nd.merge_rollout(device, {**base, "wifi": wifi})
             self.assertNotIn("secret", str(raised.exception))
             self.assertEqual(len(raised.exception.errors), 1)
+
+
+KEY2 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB second"
+HASH2 = "$6$secondsalt$" + "2" * 86
+# Every value of the settings that is a secret: never in an error or a view.
+SECRETS = (HASH, HASH2, TOKEN, PASSPHRASE, KEY.split()[1], KEY2.split()[1])
+
+
+class EverySetting(unittest.TestCase):
+    """pi-forge#113: devices.yaml holds every supported setting of the
+    registry, with Imager's checks, and no error holds a value."""
+
+    def errors(self, text, capabilities=None):
+        evaluation = nd.evaluate(text, capabilities)
+        self.assertTrue(evaluation.errors)
+        for secret in SECRETS + (SSID,):
+            self.assertNotIn(secret, "\n".join(evaluation.errors))
+        return evaluation.errors
+
+    def device(self, device=None, defaults=None, capabilities=None):
+        return nd.load(document(device, defaults), capabilities)[MAC]
+
+    def test_the_fields_are_the_registrys(self):
+        registry = [setting.devices_field for setting in imager_settings.SETTINGS.values()
+                    if setting.status == imager_settings.SUPPORTED and setting.devices_field]
+        self.assertEqual(list(nd.SETTING_FIELDS), registry)
+        self.assertEqual(nd.FIELDS, ("image", "channel", "disk", *dict.fromkeys(f.split(".")[0] for f in registry),
+                                     "agent", "install_token"))
+        self.assertEqual(nd.GROUPS["interfaces"], tuple(field.name for field in dataclasses.fields(nd.Interfaces)))
+        self.assertEqual(nd.GROUPS["wifi"], ("ssid", "password", "open", "country", "hidden", "wpa3_only"))
+        self.assertEqual(nd.GROUPS["ssh"], ("enabled", "password_authentication"))
+
+    def test_every_setting_reaches_imagers_settings(self):
+        # A device with every setting on: each port of the registry is set.
+        device = self.device({"image": "pi-forge-ao", "timezone": "Europe/Berlin", "keyboard": "de",
+                              "passwordless_sudo": True, "ssh": {"enabled": True, "password_authentication": True},
+                              "wifi": {"ssid": SSID, "password": PASSPHRASE, "country": "DE", "hidden": True},
+                              "interfaces": {"i2c": True, "spi": True, "onewire": True, "serial": "hardware",
+                                             "usb_gadget": True}})
+        settings = device.imager_settings()
+        unset = {field.name: field.default for field in dataclasses.fields(imager_cloudinit.Settings)}
+        for path, setting in nd.SETTING_FIELDS.items():
+            with self.subTest(field=path):
+                if path == "wifi.open":
+                    self.assertFalse(settings.wifi_open)
+                elif path == "wifi.wpa3_only":
+                    continue
+                else:
+                    self.assertNotEqual(getattr(settings, setting.port), unset[setting.port])
+        wpa3 = self.device({"wifi": {"ssid": SSID, "password": PASSPHRASE, "country": "DE", "wpa3_only": True}})
+        self.assertTrue(wpa3.imager_settings().wifi_wpa3_only)
+        self.assertIn("key-management: sae", wpa3.cloud_init()["network-config"])
+        open_network = self.device({"wifi": {"ssid": SSID, "country": "DE", "open": True}})
+        self.assertTrue(open_network.imager_settings().wifi_open)
+
+    def test_ssh(self):
+        # Left out: on, with keys, as before ssh existed.
+        device = self.device()
+        self.assertEqual((device.ssh_enabled, device.ssh_password_authentication), (True, False))
+        self.assertIn("ssh_pwauth: false", device.cloud_init()["user-data"])
+        # Off: no keys needed; keys from the defaults are not written.
+        off = self.device({"ssh": {"enabled": False}})
+        self.assertFalse(off.ssh_enabled)
+        self.assertNotIn("ssh", off.cloud_init()["user-data"])
+        no_keys = nd.load(document({"ssh": {"enabled": False}, "ssh_authorized_keys": None}))[MAC]
+        self.assertEqual(no_keys.ssh_authorized_keys, ())
+        # Password login: no keys needed, but a password hash.
+        password = nd.load(document({"ssh": {"password_authentication": True}, "ssh_authorized_keys": None}))[MAC]
+        self.assertTrue(password.ssh_password_authentication)
+        self.assertIn("ssh_pwauth: true", password.cloud_init()["user-data"])
+        self.assertEqual(self.errors(document({"ssh": {"password_authentication": True}, "user": {"name": "pi"}})), [
+            f"device {MAC}: ssh.password_authentication: needs a login password, user.password_hash, such as "
+            "`mkpasswd -m yescrypt` prints"])
+        self.assertEqual(self.errors(document({"ssh_authorized_keys": None})), [
+            f"device {MAC}: ssh_authorized_keys: missing; set it for the device or in defaults, or turn SSH off "
+            "(ssh.enabled: false) or password login on (ssh.password_authentication: true)"])
+        self.assertIn(f"device {MAC}: ssh.enabled: must be true or false, YAML read a string",
+                      self.errors(document({"ssh": {"enabled": "no"}})))
+        self.assertIn(f"device {MAC}: ssh.port: unknown field; the fields are enabled, password_authentication",
+                      self.errors(document({"ssh": {"port": 22}})))
+        self.assertIn(f"device {MAC}: ssh: must be a mapping, YAML read true or false",
+                      self.errors(document({"ssh": True})))
+
+    def test_at_most_16_keys(self):
+        keys = [f"{KEY} {number}" for number in range(nd.MAX_SSH_KEYS)]
+        self.assertEqual(len(self.device({"ssh_authorized_keys": keys}).ssh_authorized_keys), 16)
+        self.assertIn(f"device {MAC}: ssh_authorized_keys: must be at most 16 SSH public keys",
+                      self.errors(document({"ssh_authorized_keys": keys + [KEY2]})))
+
+    def test_wifi_hidden_open_and_wpa3_only(self):
+        wifi = {"ssid": SSID, "password": PASSPHRASE, "country": "DE"}
+        hidden = self.device({"wifi": {**wifi, "hidden": True}}).wifi
+        self.assertEqual((hidden.hidden, hidden.wpa3_only, hidden.open), (True, False, False))
+        self.assertEqual(self.device({"wifi": {**wifi, "open": False}}).wifi, self.device().wifi)
+        # WPA3-only: 8 to 128 printable ASCII characters, no 64-hex key.
+        for password in ("x" * 8, "x" * 128, "~ " * 64):
+            with self.subTest(password=password):
+                self.assertEqual(self.device({"wifi": {**wifi, "password": password, "wpa3_only": True}}).wifi.password,
+                                 password)
+        wpa3 = (f"device {MAC}: wifi.password: must be 8 to 128 printable ASCII characters, and no 64-hex key, "
+                "for WPA3-only")
+        for password in ("secret-" + "x" * 122, "0123456789abcdef" * 4, "secret", "secret-passphrase\t"):
+            with self.subTest(password=password):
+                self.assertEqual(self.errors(document({"wifi": {**wifi, "password": password, "wpa3_only": True}})),
+                                 [wpa3])
+        # Without WPA3-only, the 64-hex key is fine and 64 characters not.
+        self.device({"wifi": {**wifi, "password": "0123456789abcdef" * 4}})
+        self.assertEqual(self.errors(document({"wifi": {**wifi, "password": "secret-" + "x" * 57}})), [
+            f"device {MAC}: wifi.password: {nd.WIFI_PASSWORD}"])
+        cases = (
+            ({"ssid": SSID, "country": "DE", "wpa3_only": True},
+             "wifi.wpa3_only: needs a passphrase: a WPA3-only network is not open"),
+            ({**wifi, "open": True}, "wifi.open: an open network has no passphrase; leave out password or open"),
+            ({"ssid": SSID, "country": "DE", "open": False},
+             "wifi.password: missing; give the passphrase, or open: true for an open network"),
+            ({**wifi, "hidden": "yes"}, "wifi.hidden: must be true or false, YAML read a string"),
+            ({**wifi, "wpa3_only": 1}, "wifi.wpa3_only: must be true or false, YAML read a number"),
+            ({**wifi, "mode": "wpa3"}, "wifi.mode: unknown field; the fields are ssid, password, open, country, "
+                                       "hidden, wpa3_only"),
+        )
+        for value, error in cases:
+            with self.subTest(error=error):
+                self.assertEqual(self.errors(document({"wifi": value})), [f"device {MAC}: {error}"])
+
+    def test_interfaces(self):
+        device = self.device({"image": "pi-forge-ao", "interfaces": {"i2c": True, "serial": "console_and_hardware"}})
+        self.assertEqual(device.interfaces, nd.Interfaces(i2c=True, serial="console_and_hardware"))
+        self.assertIn("rpi:\n  interfaces:\n    i2c: true\n    serial:\n", device.cloud_init()["user-data"])
+        self.assertEqual(self.device({"image": "pi-forge-emeet"}).interfaces, nd.Interfaces())
+        for mode in imager_cloudinit.SERIAL_MODES:
+            with self.subTest(mode=mode):
+                self.assertEqual(self.device({"image": "pi-forge-ao", "interfaces": {"serial": mode}}).interfaces.serial,
+                                 mode)
+        self.assertEqual(self.errors(document({"image": "pi-forge-ao", "interfaces": {"serial": "uart"}})), [
+            f"device {MAC}: interfaces.serial: must be one of disabled, default, console_and_hardware, hardware, "
+            "console"])
+        self.assertEqual(self.errors(document({"image": "pi-forge-ao", "interfaces": {"spi": "on"}})), [
+            f"device {MAC}: interfaces.spi: must be true or false, YAML read a string"])
+        self.assertEqual(self.errors(document({"image": "pi-forge-ao", "interfaces": {"bluetooth": True}})), [
+            f"device {MAC}: interfaces.bluetooth: unknown field; the fields are i2c, spi, onewire, serial, usb_gadget"])
+
+    def test_the_interfaces_need_a_raspberry_pi_os_image(self):
+        for image in ("pi-forge-nixos-ao-rpi4", "pi-forge-nixos-emeet-rpi4"):
+            for name, value in (("i2c", True), ("spi", True), ("onewire", True), ("serial", "default"),
+                                ("usb_gadget", True)):
+                with self.subTest(image=image, interface=name):
+                    self.assertEqual(self.errors(document({"image": image, "interfaces": {name: value}})), [
+                        f"device {MAC}: interfaces.{name}: needs a cloudinit-rpi image (Raspberry Pi OS): only its "
+                        "cloud-init applies Imager's rpi: section"])
+            # Off is fine on NixOS.
+            self.device({"image": image, "interfaces": {"i2c": False, "serial": "disabled"}})
+
+    def test_console_needs_a_board_with_serial_on_console_only(self):
+        declared = nd.declared_capabilities()
+        self.assertEqual(self.errors(document({"image": "pi-forge-ao", "interfaces": {"serial": "console"}}),
+                                     declared), [
+            f"device {MAC}: interfaces.serial: console needs a board with serial_on_console_only, which the "
+            "Raspberry Pi 4 doesn't declare"])
+        self.device({"image": "pi-forge-ao", "interfaces": {"serial": "console_and_hardware"}}, capabilities=declared)
+        # A board that declares it.
+        board = nd.Capabilities(declared.os, ("serial", "serial_on_console_only"))
+        self.device({"image": "pi-forge-ao", "interfaces": {"serial": "console"}}, capabilities=board)
+
+    def test_user_required_needs_a_password_hash(self):
+        required = nd.Capabilities({"cloudinit": ("passwordless_sudo", "user_required"),
+                                    "cloudinit-rpi": ("passwordless_sudo",)})
+        without = {"user": {"name": "pi-forge"}}
+        self.assertEqual(self.errors(document(without), required), [
+            f"device {MAC}: user.password_hash: missing; the NixOS images require a user and a login password "
+            "(user_required): add a crypt(3) hash, such as `mkpasswd -m yescrypt` prints"])
+        self.assertEqual(self.device(capabilities=required).password_hash, HASH)
+        # Another family, which doesn't declare it, and no capabilities (the
+        # server, which checks against the release: pi-forge#116).
+        self.device({**without, "image": "pi-forge-ao"}, capabilities=required)
+        self.device(without)
+
+    def test_no_family_declares_user_required_yet(self):
+        # pi-forge#114 declares it; until then a file without hashes stays valid.
+        declared = nd.declared_capabilities()
+        self.assertEqual(set(declared.os), set(imager_cloudinit.INIT_FORMATS))
+        for init_format in imager_cloudinit.INIT_FORMATS:
+            self.assertNotEqual(declared.offer(init_format).setting("user_required").state, imager_settings.OFFERED)
+        self.device({"user": {"name": "pi-forge"}}, capabilities=declared)
+
+    def test_check_uses_the_capabilities_of_the_manifest_script(self):
+        script = Path(tempfile.mkdtemp()) / "create-imager-manifest.py"
+        self.addCleanup(lambda: script.unlink())
+        script.write_text('OS_CAPABILITIES = {"cloudinit": ["user_required"], "cloudinit-rpi": []}\n'
+                          'DEVICE_CAPABILITIES = {"rpi3": [], "rpi4": ["serial_on_console_only"]}\n')
+        self.assertEqual(nd.declared_capabilities(script),
+                         nd.Capabilities({"cloudinit": ("user_required",), "cloudinit-rpi": ()},
+                                         ("serial_on_console_only",)))
+        with mock.patch.object(nd, "MANIFEST_SCRIPT", script):
+            code, out, err = CommandLine.run_check(self, document({"user": {"name": "pi-forge"}}))
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("user.password_hash: missing; the NixOS images require a user and a login password", err)
+        self.assertIn("mkpasswd -m yescrypt", err)
+
+    def test_the_fingerprints_are_ssh_keygens(self):
+        self.assertEqual(nd.ssh_key_fingerprint(KEY), "SHA256:" + base64.b64encode(
+            __import__("hashlib").sha256(base64.b64decode(KEY.split()[1])).digest()).decode().rstrip("="))
+        keygen = shutil.which("ssh-keygen")
+        if keygen is None:
+            self.skipTest("no ssh-keygen")
+        with tempfile.TemporaryDirectory() as directory:
+            for kind in ("ed25519", "rsa", "ecdsa"):
+                with self.subTest(kind=kind):
+                    path = Path(directory) / kind
+                    subprocess.run([keygen, "-q", "-t", kind, "-N", "", "-C", "comment", "-f", str(path)], check=True)
+                    line = path.with_suffix(".pub").read_text().strip()
+                    printed = subprocess.run([keygen, "-l", "-E", "sha256", "-f", str(path.with_suffix(".pub"))],
+                                             check=True, capture_output=True, text=True).stdout.split()
+                    self.assertEqual(nd.ssh_key_fingerprint(line), printed[1])
+                    self.assertNotIn("comment", nd.ssh_key_fingerprint(line))
+
+    def test_the_summary_shows_no_secret(self):
+        evaluation = nd.evaluate(document({"image": "pi-forge-ao", "ssh_authorized_keys": [KEY, KEY2],
+                                           "interfaces": {"spi": True}, "timezone": "Europe/Berlin"}))
+        summary = evaluation.summaries[MAC]
+        self.assertEqual(summary.settings, {
+            "hostname": "pi-1", "timezone": "Europe/Berlin", "keyboard": None, "user": {"name": "pi-forge"},
+            "passwordless_sudo": False, "ssh": {"enabled": True, "password_authentication": False},
+            "wifi": {"ssid": SSID, "open": False, "country": "DE", "hidden": False, "wpa3_only": False},
+            "interfaces": {"i2c": False, "spi": True, "onewire": False, "serial": "disabled", "usb_gadget": False},
+        })
+        self.assertEqual(summary.facts, {"password_set": True, "wifi_passphrase_set": True,
+                                         "ssh_key_fingerprints": [nd.ssh_key_fingerprint(KEY),
+                                                                  nd.ssh_key_fingerprint(KEY2)]})
+        for secret in SECRETS:
+            self.assertNotIn(secret, repr(summary))
+
+    def test_the_summary_of_missing_and_broken_settings(self):
+        evaluation = nd.evaluate(document({"wifi": None, "user": {"name": "pi-forge"}, "ssh": {"enabled": "yes"},
+                                           "ssh_authorized_keys": ["ssh-ed25519 broken-" + PASSPHRASE]}))
+        summary = evaluation.summaries[MAC]
+        self.assertFalse(summary.valid)
+        self.assertEqual((summary.settings["wifi"], summary.settings["ssh"]), (None, None))
+        self.assertEqual(summary.facts, {"password_set": False, "wifi_passphrase_set": False,
+                                         "ssh_key_fingerprints": None})
+        self.assertNotIn(PASSPHRASE, repr(summary))
+
+
+def off_device(**changes):
+    """A Raspberry Pi OS device with every setting that can be off, off."""
+    return nd.load(document({"image": "pi-forge-ao", **changes}, {"passwordless_sudo": False}))[MAC]
+
+
+def on_device():
+    """A Raspberry Pi OS device with every setting on."""
+    return nd.load(document({
+        "image": "pi-forge-ao", "timezone": "Europe/Berlin", "keyboard": "de", "passwordless_sudo": True,
+        "ssh": {"enabled": True, "password_authentication": True},
+        "wifi": {"ssid": SSID, "password": PASSPHRASE, "country": "DE", "hidden": True, "wpa3_only": True},
+        "interfaces": {"i2c": True, "spi": True, "onewire": True, "serial": "console_and_hardware",
+                       "usb_gadget": True},
+    }))[MAC]
+
+
+def setting_of(device, path):
+    """A device's value of a rollout field, as devices.yaml names it."""
+    if path == "wifi.open":
+        return device.wifi.open if device.wifi else None
+    raw = nd._raw(device)
+    top, _, leaf = path.partition(".")
+    value = raw.get(top)
+    if leaf:
+        return value.get(leaf) if isinstance(value, dict) else None
+    return value
+
+
+def nested(path, value):
+    top, _, leaf = path.partition(".")
+    return {top: {leaf: value}} if leaf else {top: value}
+
+
+ROLLOUT = {"image": "pi-forge-emeet", "channel": "nightly", "install_token": "rollout-" + TOKEN}
+# For each rollout field: a value it sets on off_device() and what the
+# device then has; and what null turns it into on on_device(), or the error
+# it makes there.
+SET_AND_CLEAR = {
+    "hostname": ("pi-new", "pi-new", "error: hostname: missing"),
+    "timezone": ("Europe/Paris", "Europe/Paris", None),
+    "keyboard": ("us", "us", None),
+    "user.name": ("other", "other", "error: user.name: missing"),
+    "user.password_hash": (HASH2, HASH2, "error: ssh.password_authentication: needs a login password"),
+    "passwordless_sudo": (True, True, False),
+    "ssh.enabled": (False, False, False),
+    "ssh.password_authentication": (True, True, False),
+    "ssh_authorized_keys": ([KEY2], [KEY2], None),
+    "wifi.ssid": ("Another network", "Another network", None),
+    "wifi.password": ("another-passphrase", "another-passphrase",
+                      "error: wifi.wpa3_only: needs a passphrase: a WPA3-only network is not open"),
+    "wifi.open": (True, True, False),
+    "wifi.country": ("nl", "NL", "error: wifi.country: missing"),
+    "wifi.hidden": (True, True, False),
+    "wifi.wpa3_only": (True, True, False),
+    "interfaces.i2c": (True, True, False),
+    "interfaces.spi": (True, True, False),
+    "interfaces.onewire": (True, True, False),
+    "interfaces.serial": ("hardware", "hardware", "disabled"),
+    "interfaces.usb_gadget": (True, True, False),
+}
+
+
+class MergeEverySetting(unittest.TestCase):
+    """merge_rollout of every setting (pi-forge#113): left out it keeps the
+    device's, a value sets it, and false, disabled or null turns it off."""
+
+    def merge(self, device, **settings):
+        return nd.merge_rollout(device, {**ROLLOUT, **settings})
+
+    def refused(self, device, **settings):
+        with self.assertRaises(nd.SchemaError) as raised:
+            self.merge(device, **settings)
+        for secret in SECRETS + (SSID, "Another network", "another-passphrase"):
+            self.assertNotIn(secret, str(raised.exception))
+        return raised.exception.errors
+
+    def test_the_fields_are_the_registrys(self):
+        self.assertEqual(nd.ROLLOUT_REQUIRED_FIELDS, ("image", "channel", "install_token"))
+        self.assertEqual(nd.ROLLOUT_OPTIONAL_FIELDS, tuple(
+            setting.rollout_field for setting in imager_settings.SETTINGS.values()
+            if setting.status == imager_settings.SUPPORTED and setting.rollout_field))
+        self.assertEqual(nd.ROLLOUT_FIELDS, nd.ROLLOUT_REQUIRED_FIELDS + nd.ROLLOUT_OPTIONAL_FIELDS)
+        self.assertEqual(set(SET_AND_CLEAR), set(nd.ROLLOUT_OPTIONAL_FIELDS))
+        self.assertNotIn("user_required", " ".join(nd.ROLLOUT_FIELDS))
+
+    def test_left_out_keeps_every_setting(self):
+        for device in (on_device(), off_device()):
+            merged = self.merge(device)
+            self.assertEqual(merged, dataclasses.replace(device, image=nd.IMAGES["pi-forge-emeet"], channel="nightly",
+                                                         install_token="rollout-" + TOKEN))
+
+    def test_a_value_sets_each_setting(self):
+        device = off_device()
+        for path, (value, expected, _) in SET_AND_CLEAR.items():
+            with self.subTest(field=path):
+                merged = self.merge(device, **nested(path, value))
+                self.assertEqual(setting_of(merged, path), expected)
+                # Every other setting stays, but what the Wi-Fi network decides.
+                depends = {"wifi.ssid": ("wifi.password", "wifi.open"), "wifi.open": ("wifi.password",),
+                           "wifi.password": ("wifi.open",)}.get(path, ())
+                for other in SET_AND_CLEAR:
+                    if other != path and other not in depends:
+                        self.assertEqual(setting_of(merged, other), setting_of(device, other), other)
+
+    def test_null_turns_each_setting_off(self):
+        device = on_device()
+        for path, (_, _, cleared) in SET_AND_CLEAR.items():
+            with self.subTest(field=path):
+                if isinstance(cleared, str) and cleared.startswith("error: "):
+                    (error,) = self.refused(device, **nested(path, None))
+                    self.assertTrue(error.startswith(f"rollout {MAC}: {cleared[len('error: '):]}"), error)
+                else:
+                    # None: no value, such as no Wi-Fi for wifi.ssid.
+                    self.assertEqual(setting_of(self.merge(device, **nested(path, None)), path), cleared)
+
+    def test_false_and_disabled_turn_settings_off(self):
+        device = on_device()
+        for path, (_, _, cleared) in SET_AND_CLEAR.items():
+            if cleared in (False, "disabled"):
+                with self.subTest(field=path):
+                    self.assertEqual(setting_of(self.merge(device, **nested(path, cleared)), path), cleared)
+
+    def test_a_mapping_that_is_null_turns_it_off(self):
+        device = on_device()
+        self.assertIsNone(self.merge(device, wifi=None).wifi)
+        off = self.merge(device, ssh=None)
+        self.assertEqual((off.ssh_enabled, off.ssh_password_authentication), (False, False))
+        self.assertNotIn("ssh", off.cloud_init()["user-data"].replace("ssh_authorized_keys", ""))
+        self.assertEqual(self.merge(device, interfaces=None).interfaces, nd.Interfaces())
+        self.assertEqual(self.refused(device, user=None), [f"rollout {MAC}: user.name: missing"])
+
+    def test_the_passphrase_is_kept_for_the_devices_own_network_only(self):
+        device = off_device()
+        self.assertEqual(self.merge(device, wifi={"hidden": True}).wifi.password, PASSPHRASE)
+        self.assertEqual(self.merge(device, wifi={"ssid": SSID}).wifi.password, PASSPHRASE)
+        # Another network without a passphrase is open, as in devices.yaml.
+        other = self.merge(device, wifi={"ssid": "Another network"}).wifi
+        self.assertEqual((other.password, other.open), ("", True))
+        self.assertEqual(self.merge(device, wifi={"ssid": "Another network", "password": "another-passphrase"})
+                         .wifi.password, "another-passphrase")
+        # A device without Wi-Fi gets one only with its SSID and country.
+        no_wifi = off_device(wifi=None)
+        self.assertEqual(self.refused(no_wifi, wifi={"hidden": True}), [f"rollout {MAC}: wifi.ssid: missing"])
+        self.assertEqual(self.merge(no_wifi, wifi={"ssid": "Another network", "country": "DE"}).wifi,
+                         nd.Wifi(ssid="Another network", country="DE"))
+        self.assertEqual(self.refused(device, wifi={"ssid": None, "hidden": True}),
+                         [f"rollout {MAC}: wifi: no Wi-Fi (wifi.ssid null) takes no other Wi-Fi field"])
+        self.assertEqual(self.refused(device, wifi={"open": True, "password": "another-passphrase"}),
+                         [f"rollout {MAC}: wifi.open: an open network has no passphrase; leave out password or open"])
+
+    def test_another_network_takes_nothing_of_the_devices_own(self):
+        # A device on a hidden WPA3-only network, moved to another network
+        # by a rollout as the control page writes it (ssid, password,
+        # country): it gets neither flag, nor the old passphrase.
+        device = on_device()
+        self.assertEqual((device.wifi.hidden, device.wifi.wpa3_only), (True, True))
+        for wifi, password in (({"ssid": "Another network", "password": "another-passphrase", "country": "DE"},
+                                "another-passphrase"),
+                               ({"ssid": "Another network", "password": "0123456789abcdef" * 4, "country": "DE"},
+                                "0123456789abcdef" * 4),
+                               ({"ssid": "Another network", "country": "DE"}, "")):
+            with self.subTest(password=password):
+                merged = self.merge(device, wifi=wifi).wifi
+                self.assertEqual(merged, nd.Wifi(ssid="Another network", country="DE", password=password))
+                self.assertNotIn("key-management: sae", self.merge(device, wifi=wifi).cloud_init()["network-config"])
+        # A device with only one of the flags, each to another SSID in the
+        # old format: with a passphrase, a 64-hex key, or open.
+        for flag in ("hidden", "wpa3_only"):
+            own = off_device(wifi={"ssid": SSID, "password": PASSPHRASE, "country": "DE", flag: True})
+            self.assertTrue(getattr(own.wifi, flag))
+            for wifi, password in (({"ssid": "Another network", "password": "another-passphrase", "country": "DE"},
+                                    "another-passphrase"),
+                                   ({"ssid": "Another network", "password": "0123456789abcdef" * 4,
+                                     "country": "DE"}, "0123456789abcdef" * 4),
+                                   ({"ssid": "Another network", "country": "DE"}, "")):
+                with self.subTest(flag=flag, password=password):
+                    self.assertEqual(self.merge(own, wifi=wifi).wifi,
+                                     nd.Wifi(ssid="Another network", country="DE", password=password))
+        # Given for the new network, they are set; on the device's own, they stay.
+        merged = self.merge(device, wifi={"ssid": "Another network", "password": "another-passphrase",
+                                          "hidden": True, "wpa3_only": True}).wifi
+        self.assertEqual((merged.hidden, merged.wpa3_only), (True, True))
+        self.assertEqual(self.merge(device, wifi={"ssid": SSID, "country": "NL"}).wifi,
+                         dataclasses.replace(device.wifi, country="NL"))
+
+    def test_the_merged_settings_are_checked_as_devices_yaml(self):
+        nixos = nd.load(document())[MAC]
+        self.assertEqual(self.refused(nixos, image="pi-forge-nixos-ao-rpi4", interfaces={"i2c": True}), [
+            f"rollout {MAC}: interfaces.i2c: needs a cloudinit-rpi image (Raspberry Pi OS): only its cloud-init "
+            "applies Imager's rpi: section"])
+        # A rollout that changes the image to NixOS keeps the interfaces: it must turn them off.
+        on = on_device()
+        self.assertTrue(self.refused(on, image="pi-forge-nixos-ao-rpi4"))
+        self.assertEqual(self.merge(on, image="pi-forge-nixos-ao-rpi4", interfaces=None).image.init_format, "cloudinit")
+        self.assertEqual(self.refused(off_device(), ssh_authorized_keys=[KEY] * 17),
+                         [f"rollout {MAC}: ssh_authorized_keys: must be at most 16 SSH public keys"])
+        self.assertEqual(self.refused(off_device(), passwordless_sudo="yes"),
+                         [f"rollout {MAC}: passwordless_sudo: must be true or false, YAML read a string"])
+        required = nd.Capabilities({"cloudinit-rpi": ("user_required",)})
+        with self.assertRaises(nd.SchemaError) as raised:
+            nd.merge_rollout(off_device(), {**ROLLOUT, "user": {"password_hash": None}}, required)
+        self.assertIn("user.password_hash: missing; the Raspberry Pi OS images require", str(raised.exception))
+
+    def test_the_old_rollouts_stay_valid(self):
+        # As the control page wrote them before pi-forge#113.
+        device = off_device()
+        for wifi in (None, {"ssid": "Another network", "password": "another-passphrase", "country": "nl"},
+                     {"ssid": "Another network", "country": "DE"}):
+            with self.subTest(wifi=wifi):
+                values = {**ROLLOUT, **({"wifi": wifi} if wifi else {})}
+                merged = nd.merge_rollout(device, values)
+                self.assertEqual((merged.image.name, merged.channel, merged.install_token),
+                                 ("pi-forge-emeet", "nightly", "rollout-" + TOKEN))
+                if wifi:
+                    self.assertEqual(merged.wifi, nd.Wifi(ssid=wifi["ssid"], country=wifi["country"].upper(),
+                                                          password=wifi.get("password", "")))
+                else:
+                    self.assertEqual(merged.wifi, device.wifi)
+
+
+class RolloutConflicts(unittest.TestCase):
+    """A rollout's hostname and install_token must not be another device's,
+    in the settings or in their rollouts."""
+
+    OTHER = "dc:a6:32:00:00:02"
+
+    def setUp(self):
+        self.devices = nd.load(document() + f"  '{self.OTHER}':\n    hostname: pi-2\n"
+                                            "    install_token: other-token-000000000002\n")
+
+    def conflicts(self, rollout, others=None):
+        merged = nd.merge_rollout(self.devices[MAC], {**ROLLOUT, **rollout})
+        return nd.rollout_conflicts(MAC, merged, self.devices, others or {})
+
+    def test_a_hostname_of_another_devices_settings(self):
+        self.assertEqual(self.conflicts({"hostname": "pi-2"}),
+                         [f"rollout {MAC}: hostname: the same value is set for another device"])
+        self.assertEqual(self.conflicts({"hostname": "pi-3"}), [])
+        # Its own hostname is no conflict.
+        self.assertEqual(self.conflicts({"hostname": "pi-1"}), [])
+
+    def test_a_hostname_of_another_devices_rollout(self):
+        others = {self.OTHER: {**ROLLOUT, "install_token": "other-rollout-token-00002", "hostname": "pi-3"},
+                  MAC: {"hostname": "pi-3"}}
+        self.assertEqual(self.conflicts({"hostname": "pi-3"}, others),
+                         [f"rollout {MAC}: hostname: the same value is set for another device"])
+        # The device's own hostname, taken by another device's rollout.
+        self.assertEqual(self.conflicts({}, {self.OTHER: {"hostname": "pi-1"}}),
+                         [f"rollout {MAC}: hostname: the same value is set for another device"])
+
+    def test_a_token_of_another_device(self):
+        errors = self.conflicts({"install_token": "other-token-000000000002", "hostname": "pi-2"})
+        self.assertEqual(errors, [f"rollout {MAC}: install_token: the same value is set for another device",
+                                  f"rollout {MAC}: hostname: the same value is set for another device"])
+        self.assertNotIn("other-token", " ".join(errors))
 
 
 class Example(unittest.TestCase):

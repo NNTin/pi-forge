@@ -1,0 +1,18 @@
+network:
+  version: 2
+  ethernets:
+    eth0:
+      dhcp4: true
+      dhcp6: true
+      optional: true
+  wifis:
+    wlan0:
+      dhcp4: true
+      regulatory-domain: "DE"
+      access-points:
+        "Hidden network":
+          hidden: true
+          auth:
+            key-management: sae
+            password: "wpa3-test-passphrase-that-is-longer-than-sixty-three-characters-as-wpa3-allows-it"
+      optional: true

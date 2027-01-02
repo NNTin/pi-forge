@@ -285,10 +285,10 @@ All in the namespace `pi-forge`; `<release>` is the Helm release, `netinstall` o
 | --- | --- | --- | --- | --- |
 | `pi-forge-devices` (the chart's `devicesSecret`) | Secret | the owner, with `netinstall_devices.py apply` | server | [The device settings](../README.md#the-device-settings): password hashes, Wi-Fi passphrases, SSH public keys, install tokens |
 | `<release>-installed` | ConfigMap | server | page | The install record: per device the install token's SHA-256, attempts, what was installed, the rollout's state and the agent's answer, an enrollment proof's SHA-256 |
-| `<release>-devices-view` | ConfigMap | server | page | Per device: host name, image, channel, disk, agent on or off, valid; no secret ([the device view](../README.md#the-device-view)) |
+| `<release>-devices-view` | ConfigMap | server | page | Per device: host name, image, channel, disk, agent on or off, valid, and the shown Imager settings, the Wi-Fi SSID included; of the password hash, the passphrase and the SSH keys only whether they are set and the keys' fingerprints; no secret ([the device view](../README.md#the-device-view)) |
 | `<release>-agents` | ConfigMap | server | page | Per key: public key, MACs, host name, enrollment time, last report |
 | `<release>-approvals` | ConfigMap | page | server | Key fingerprints, approved or rejected |
-| `<release>-rollouts` | Secret | page | server, and the page for its own state | Per device: image, channel, `install_token`, and optionally `wifi` |
+| `<release>-rollouts` | Secret | page | server, and the page for its own state | Per device: image, channel, `install_token`, and optionally `wifi` and any other supported Imager setting ([rollouts](../README.md#rollouts)) |
 
 - **The page never reads `pi-forge-devices`**: it has no right to. It is the only part reachable from the internet, and
   that Secret holds every device's secrets.
@@ -306,7 +306,9 @@ All in the namespace `pi-forge`; `<release>` is the Helm release, `netinstall` o
 [#104](https://github.com/NNTin/pi-forge/issues/104) let a rollout set the Pi's Wi-Fi, so the page handles one device
 secret: a Wi-Fi passphrase. It is write-only. It travels only in the form's POST body, the page writes it into the
 rollouts Secret, and never shows, returns or logs it, nor the network name. The page reads the rollouts Secret back
-only for the rollouts' state. It still never reads `pi-forge-devices`. The server merges the rollout's `wifi` over the
+only for the rollouts' state. It still never reads `pi-forge-devices`. The device view now holds the device
+settings' SSID ([#113](https://github.com/NNTin/pi-forge/issues/113)), for the rollout form of
+[#117](https://github.com/NNTin/pi-forge/issues/117) to pre-fill; the page doesn't show it yet. The server merges the rollout's `wifi` over the
 device settings' and writes it into the new system's `network-config`, like the settings' own Wi-Fi.
 
 ## What was tested
