@@ -188,14 +188,17 @@ that release.
   fingerprints. The passphrase field is always empty: empty keeps the device's passphrase for the same network, and an
   open network is an explicit choice. SSH keys go in a text area, one public key per line, checked as `devices.yaml`
   checks them; empty keeps the device's.
+- **The login password** ([#118](https://github.com/NNTin/pi-forge/issues/118)) is a password and its confirmation,
+  as on Imager's user page, both always empty, with "set" or "none" from the device view. Both empty keep the device's
+  password hash; the same password in both sets it, and two that differ are refused. See [the login
+  password](#the-login-password).
 - **Each setting** says what it is, its default and what it does on the image's family.
 - **The host name field** sets a new host name; it is not the AO wipe confirmation, which still asks for the current
   one. A host name that another device has, in the settings or in its rollout, is refused.
 - **What isn't on the form**, and why: the settings the entry doesn't offer (the interfaces on a NixOS image: "needs a
   cloudinit-rpi image (Raspberry Pi OS)"), Secure boot signing and Raspberry Pi Connect as "not supported by pi-forge"
   with the owner's reasons ([#109](https://github.com/NNTin/pi-forge/issues/109)) when the entry declares them, and a capability pi-forge
-  doesn't know as "not supported yet". The login password is shown as set or not: setting it comes with
-  [#118](https://github.com/NNTin/pi-forge/issues/118).
+  doesn't know as "not supported yet".
 - **Another image** may allow other settings: choosing it reloads the confirmation (a button, as the page has no
   scripts).
 
@@ -203,16 +206,43 @@ With today's manifests, **a Raspberry Pi OS image** (`pi-forge-ao`, `pi-forge-em
 keyboard, user name, passwordless sudo, SSH, SSH keys, SSH password login, the Wi-Fi (network, passphrase, open,
 country, hidden, WPA3-only), I2C, SPI, 1-Wire, serial (disabled, default, console and hardware, hardware) and the USB
 gadget. **A NixOS image** (`pi-forge-nixos-ao-rpi4`, `pi-forge-nixos-emeet-rpi4`) gets the same without the interfaces
-and the USB gadget, which only Raspberry Pi OS applies. Both show `user_required` as a rule of the image.
+and the USB gadget, which only Raspberry Pi OS applies. Both show `user_required` as a rule of the image, and the page
+enforces it: a rollout whose merged settings would have no user name or no password hash is refused with `400`. The
+device's password counts when the device view says it is set; when the device has none, or the view doesn't say, the
+password fields are `required` and the rollout must give one. The server re-checks the same when it arms the rollout
+and when it hands out the install ([#116](https://github.com/NNTin/pi-forge/issues/116)).
 
 **The POST** carries every value in its body only, never in a URL, with the form's `Origin` and CSRF token. The page
 checks each field against the release's entry again, as it resolves the channel then, and writes only the fields that
 aren't kept into the rollout, named as in `devices.yaml`: a value sets a setting, and off or none turns it off
 ([rollouts](../README.md#rollouts)). A field that the entry doesn't allow, or that the page doesn't know, is refused
 with `400`, never dropped. The log names the settings set, such as `"settings": ["hostname", "ssh.enabled",
-"wifi.password"]`, never a value. The page can't check the merged settings as a whole, which need the device's secrets
+"wifi.password"]`, never a value; a login password is `"password": true`, never its field or its hash. The page can't check the merged settings as a whole, which need the device's secrets
 (such as SSH on without keys or password login): the server does, and a rollout that fails shows as *invalid* with its
 errors.
+
+### The login password
+
+The page hashes a typed login password at once, as Imager's `cryptPassword` does when it writes a card (Imager v2.1.0,
+the pin in `shared/pins.json`), in `shared/imager_password.py`:
+
+- it strips CR and LF, which a pasted password can carry and a login never types;
+- for an image whose manifest entry has a `release_date` of 2023-01-01 or later (`osUsesYescrypt`), yescrypt with 16
+  salt characters and Imager's parameters, N = 2¹⁴ and r = 8: a hash `$y$jB5$…`;
+- otherwise, or without a valid date, sha256-crypt `$5$` with 10 salt characters and the default 5000 rounds;
+- the salt characters come from the system CSPRNG (Python's `secrets`), as Imager's from `QRandomGenerator::system()`.
+
+libxcrypt hashes it, through `ctypes` (`crypt_rn`): Python 3.13 has no `crypt` module, and it is the library with
+which Raspberry Pi OS and NixOS check a login. Its `crypt_gensalt` can't write Imager's yescrypt setting: its cost
+reaches only libxcrypt's own parameter sets (by default `j9T`, N = 2¹² and r = 32), so the page writes the setting as
+Imager's bundled `yescrypt_crypt` does, `$y$jB5$` and the 16 salt characters in yescrypt's encoding. The reference test
+of [#111](https://github.com/NNTin/pi-forge/issues/111) checks these rules against Imager's own hashes. Alpine has no
+libxcrypt, so the control image builds a pinned release of it (4.5.2, checked by its SHA-256) with only these two
+methods, and its build checks that a hash of each verifies.
+
+The password is in the POST body only, never in a URL. The page drops it once it is hashed: the rollout holds
+`user.password_hash` only, and neither the password nor the hash is ever shown, returned or logged. A refused POST
+echoes neither field.
 
 **Reading the release never holds up the page's other actions.** The page resolves the release before it takes the
 lock under which it writes, one action at a time: a release that GitHub is slow to answer holds up only that rollout,
@@ -311,7 +341,8 @@ Two sides, which never talk to each other:
   5 minutes.
 - **Logs.** One JSON line per request with the method, path, status and user, and one per change: the key and its
   decision, or the device, image, channel and release of a rollout, with the names of the settings it sets
-  (`"settings": [...]`). No token, password hash, Wi-Fi passphrase, SSH key or other setting's value.
+  (`"settings": [...]`), and `"password": true` when it sets a login password. No token, login password, password
+  hash, Wi-Fi passphrase, SSH key or other setting's value.
 
 ### The device API on the LAN
 
@@ -343,7 +374,7 @@ All in the namespace `pi-forge`; `<release>` is the Helm release, `netinstall` o
 | `<release>-devices-view` | ConfigMap | server | page | Per device: host name, image, channel, disk, agent on or off, valid, and the shown Imager settings, the Wi-Fi SSID included; of the password hash, the passphrase and the SSH keys only whether they are set and the keys' fingerprints; no secret ([the device view](../README.md#the-device-view)) |
 | `<release>-agents` | ConfigMap | server | page | Per key: public key, MACs, host name, enrollment time, last report |
 | `<release>-approvals` | ConfigMap | page | server | Key fingerprints, approved or rejected |
-| `<release>-rollouts` | Secret | page | server, and the page for its own state | Per device: image, channel, `install_token`, and optionally `wifi` and any other supported Imager setting ([rollouts](../README.md#rollouts)) |
+| `<release>-rollouts` | Secret | page | server, and the page for its own state | Per device: image, channel, `install_token`, and optionally `wifi`, `user.password_hash` and any other supported Imager setting ([rollouts](../README.md#rollouts)) |
 
 - **The page never reads `pi-forge-devices`**: it has no right to. It is the only part reachable from the internet, and
   that Secret holds every device's secrets.
@@ -356,13 +387,21 @@ All in the namespace `pi-forge`; `<release>` is the Helm release, `netinstall` o
 - **Who else.** Anyone who may read Secrets in the namespace, or deploy to it, can read the device settings and the
   rollouts. Give that access to trusted people only.
 
-### The Wi-Fi exception
+### The secrets the page handles
 
-[#104](https://github.com/NNTin/pi-forge/issues/104) let a rollout set the Pi's Wi-Fi, so the page handles one device
-secret: a Wi-Fi passphrase. It is write-only. It travels only in the form's POST body, its field is always empty, the
-page writes it into the rollouts Secret, and never shows, returns or logs it: a rollout shows it as "set with this
-rollout", the device view as set or not. The page reads the rollouts Secret back only for the rollouts' state and the
-settings they set. It still never reads `pi-forge-devices`.
+The page handles three device secrets, each write-only: the Wi-Fi passphrase
+([#104](https://github.com/NNTin/pi-forge/issues/104)), the login password
+([#118](https://github.com/NNTin/pi-forge/issues/118)), and that password's hash, the only form in which it is kept.
+
+- **They travel only in the form's POST body**, and their fields are always empty.
+- **The passphrase** goes into the rollouts Secret as typed. **The login password** is hashed at once, as Imager does
+  ([the login password](#the-login-password)), and dropped: the rollouts Secret holds only `user.password_hash`, and
+  the hash is kept as secret as the password.
+- **Never shown, returned or logged**: a rollout shows each as "set with this rollout", the device view as set or
+  not, and the log says `"password": true` at most. A refused POST echoes none of them.
+
+The page reads the rollouts Secret back only for the rollouts' state and the settings they set. It still never reads
+`pi-forge-devices`.
 
 **The page shows the Wi-Fi network's name** (SSID), pre-filled from the device view and in a rollout's settings
 ([#113](https://github.com/NNTin/pi-forge/issues/113), [#117](https://github.com/NNTin/pi-forge/issues/117)): this
@@ -404,6 +443,7 @@ The unit tests, the chart's tests and the container tests of the page, including
 
 `pi_forge_control.py serve` runs the page; `control_state.py` reads and writes the objects with the server's
 `kube_api.py`, `install_state.py`, `agents.py`, `rollouts.py`, `devices_view.py` and `releases.py`,
-`rollout_form.py` makes the rollout form from the registry and reads its POST, and `control_web.py` serves it. `browser/check.py` posts the page's forms from Chrome in the container test. The image
+`rollout_form.py` makes the rollout form from the registry and reads its POST, hashing a login password with
+`shared/imager_password.py` and `shared/libxcrypt.py`, and `control_web.py` serves it. `browser/check.py` posts the page's forms from Chrome in the container test. The image
 build copies the server's modules:
 `docker build --build-context server=netinstall/server --build-context shared=shared netinstall/control`.

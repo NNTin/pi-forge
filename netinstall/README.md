@@ -618,7 +618,9 @@ field in `devices.yaml` (`ROLLOUT_OPTIONAL_FIELDS`: `hostname`, `timezone`, `key
 
 The control page's rollout form ([#117](https://github.com/NNTin/pi-forge/issues/117)) writes exactly these fields, and
 only those you change: it offers the settings of the image's manifest entry in the channel's release, through the same
-gating function as the release check below ([the rollout form](control/README.md#the-rollout-form)).
+gating function as the release check below ([the rollout form](control/README.md#the-rollout-form)). A login password typed
+on the page is stored as `user.password_hash` only, hashed as Imager does for the release
+([#118](https://github.com/NNTin/pi-forge/issues/118), [the login password](control/README.md#the-login-password)).
 
 A rollout's `wifi.ssid` keeps the device's passphrase, `hidden` and `wpa3_only` only for the device's own network:
 another network gets them only from the rollout. A network without a passphrase is open, as in the settings, and

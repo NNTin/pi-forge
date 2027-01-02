@@ -23,10 +23,12 @@ form field csrf: an HMAC of the username with a key the process makes at
 start. A token is valid for its user only, and until the pod restarts.
 
 Every answer has a Content-Security-Policy without scripts, and no answer
-or log line holds a token, a password hash, a Wi-Fi passphrase or an SSH key
-(control_state): the page shows keys by their fingerprints, a passphrase only
-as set or not, and its field is always empty. The values of a rollout's
-settings are in the POST body only, and the log names the settings set.
+or log line holds a token, a login password or its hash, a Wi-Fi passphrase
+or an SSH key (control_state): the page shows keys by their fingerprints, a
+password and a passphrase only as set or not, and their fields are always
+empty. The values of a rollout's settings are in the POST body only; a login
+password is hashed at once, as Imager does (pi-forge#118), and dropped. The
+log names the settings set, and says "password": true for a login password.
 """
 from dataclasses import dataclass
 import hashlib
@@ -55,8 +57,9 @@ _USERNAME = re.compile(r"[^\x00-\x1f\x7f]{1,150}")
 # A rollout's form: up to netinstall_devices.MAX_SSH_KEYS SSH keys, which
 # rollouts.MAX_VALUE fits, URL-encoded, and every other setting.
 MAX_FORM = 32 * 1024
-# pi-forge's own fields, a field per rollout setting and each mode group's.
-MAX_FIELDS = 16 + len(netinstall_devices.ROLLOUT_SETTINGS) + len(rollout_form.MODE_GROUPS)
+# pi-forge's own fields, a field per rollout setting, each password's
+# confirmation and each mode group's.
+MAX_FIELDS = 16 + len(netinstall_devices.ROLLOUT_SETTINGS) + rollout_form.CONFIRMATIONS + len(rollout_form.MODE_GROUPS)
 # The rollout form's fields that are pi-forge's own: every other is a setting.
 ROLLOUT_OWN_FIELDS = ("device", "image", "channel", "wipe", "confirm_hostname", "csrf")
 REFRESH = 10
@@ -299,10 +302,6 @@ class App:
                 grouped.add(group.name)
                 rows.append(self.group_row(form, group))
             rows.append(self.field_row(form, field))
-        for later in form.later:
-            fact = {True: "set", False: "not set"}.get(later.fact, "unknown")
-            rows.append(f"<tr><th>{h(later.setting.label)}</th><td>the device's: {h(fact)}</td>"
-                        f'<td><span class="muted">{h(later.reason)}.</span></td></tr>')
         for rule in form.rules:
             setting = rule.setting
             rows.append(f"<tr><th>{h(setting.label)}</th><td>a rule of this image</td>"
@@ -310,7 +309,7 @@ class App:
         return (f'<fieldset><legend>Settings for this install ({h(form.family)})</legend>'
                 "<p class=\"muted\">Every setting keeps the device's by default. Change only what this install "
                 "should set: the rollout holds only the settings you change, and the device settings the rest. "
-                "The page never shows a passphrase.</p>"
+                "The page never shows a passphrase or a password.</p>"
                 f'<table class="settings"><tbody>{"".join(rows)}</tbody></table></fieldset>')
 
     @staticmethod
@@ -357,6 +356,8 @@ class App:
             control = (f'<input type="password" name="{name}" aria-label="{h(setting.label)}" '
                        f'autocomplete="new-password"><br><span class="muted">The device\'s: {h(fact)}. Empty keeps '
                        "it for the same network.</span>")
+        elif kind == imager_settings.PASSWORD:
+            control = self.password_inputs(form, field)
         elif kind == imager_settings.KEYS:
             fingerprints = field.current if isinstance(field.current, tuple) else None
             now = ("".join(f"<br><code>{h(fingerprint)}</code>" for fingerprint in fingerprints) or " none") \
@@ -367,6 +368,28 @@ class App:
         else:
             raise ValueError(f"the page has no field for the kind {kind} of {setting.name}")
         return f"<tr><th>{h(setting.label)}</th><td>{control}</td><td>{self.explanation(form, setting)}</td></tr>"
+
+    @staticmethod
+    def password_inputs(form, field):
+        """A password and its confirmation, as on Imager's user page:
+        always empty, both empty keep the device's. For an entry that
+        declares user_required, both are required unless the device has a
+        password."""
+        setting, (typed, confirmation) = field.setting, field.inputs
+        fact = {True: "set", False: "none"}.get(field.current, "unknown")
+        required = " required" if form.user_required and field.current is not True else ""
+        note = (f"The device's: {fact}. Type the same password in both to set it; both empty keep the device's. "
+                f"It is hashed at once, as Imager does for this release ({form.hashing.algorithm}), and only the "
+                "hash is kept.")
+        if form.hashing != imager_settings.YESCRYPT and field.current is True:
+            note += (" This release predates yescrypt: if the device's hash is a yescrypt one, the rollout is "
+                     "refused, so type the password again.")
+        if required:
+            note += f" {rollout_form.USER_REQUIRED}."
+        return (f'<input type="password" name="{h(typed)}" aria-label="{h(setting.label)}" '
+                f'autocomplete="new-password"{required}><br>'
+                f'<input type="password" name="{h(confirmation)}" aria-label="Confirm {h(setting.label.lower())}" '
+                f'autocomplete="new-password"{required}><br><span class="muted">{h(note)}</span>')
 
     @staticmethod
     def not_on_the_form(form):

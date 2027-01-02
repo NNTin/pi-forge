@@ -24,6 +24,9 @@ from control_state import (  # noqa: E402
 )
 from install_state import Entry, Install, Refused, token_sha256  # noqa: E402
 from kube_api import Conflict, KubernetesError  # noqa: E402
+import imager_reference  # noqa: E402
+import imager_settings  # noqa: E402
+import libxcrypt  # noqa: E402
 import netinstall_devices  # noqa: E402
 from releases import ReleaseError, ReleaseImage  # noqa: E402
 import rollouts  # noqa: E402
@@ -878,13 +881,8 @@ class RolloutWriteTest(unittest.TestCase, Fixture):
         self.assertNotIn(DEVICE_SECRET, self.kube.reads)
 
 
-class RolloutSettingsTest(unittest.TestCase, Fixture):
-    """pi-forge#117: the settings of the rollout form, checked against the
-    manifest entry of the release the channel resolves to, and written
-    into the Secret as merge_rollout takes them."""
-
-    def setUp(self):
-        self.setup()
+class SettingsFixture(Fixture):
+    """A rollout with settings from the form, and what the server makes of it."""
 
     def start(self, fields, mac=ONE, image="pi-forge-emeet", hostname=""):
         self.control.start_rollout(mac, image, "nightly", True, hostname, "owner", fields)
@@ -905,6 +903,15 @@ class RolloutSettingsTest(unittest.TestCase, Fixture):
             f"    ssh_authorized_keys: ['{DEVICE_SSH_KEY}']\n"
             "    wifi: {ssid: Home network, password: SECRET-passphrase, country: DE}\n"
             "    install_token: settings-token-0000000000001\n", netinstall_devices.declared_capabilities())[ONE]
+
+
+class RolloutSettingsTest(unittest.TestCase, SettingsFixture):
+    """pi-forge#117: the settings of the rollout form, checked against the
+    manifest entry of the release the channel resolves to, and written
+    into the Secret as merge_rollout takes them."""
+
+    def setUp(self):
+        self.setup()
 
     def test_keep_set_and_clear(self):
         keys = [ssh_key("new-one"), ssh_key("new-two")]
@@ -979,7 +986,6 @@ class RolloutSettingsTest(unittest.TestCase, Fixture):
         self.assertIn("doesn't declare the capability i2c", self.refused(400, {"interfaces.i2c": "on"}))
 
     def test_fields_the_page_doesn_t_have(self):
-        self.assertIn("pi-forge#118", self.refused(400, {"user.password_hash": "$y$j9T$SECRET"}))
         for fields in ({"wifi_ssid": "SECRET-net"}, {"SECRET": "x"}, {"install_token": "SECRET-token-0000000001"},
                        {"secure_boot": "on", "rpi_connect": "on"}):
             with self.subTest(fields=fields):
@@ -1035,6 +1041,157 @@ class RolloutSettingsTest(unittest.TestCase, Fixture):
         text = json.dumps(self.logs) + repr(self.control.snapshot())
         for value in ("SECRET-passphrase", DEVICE_SSH_KEY.split()[1], *self.secret_values()):
             self.assertNotIn(value, text)
+
+
+# A login password typed on the page (pi-forge#118): a marker that must
+# never show, with a character beyond ASCII, as a login may type it.
+LOGIN_PASSWORD = "login-SECRET-pässword"
+
+
+class LoginPasswordTest(unittest.TestCase, SettingsFixture):
+    """pi-forge#118: the login password, typed twice, hashed at once as
+    Imager's cryptPassword does for the entry's release_date, and stored
+    only as its hash; user_required enforced on the page."""
+
+    def setUp(self):
+        self.setup()
+
+    def typed(self, password=LOGIN_PASSWORD, confirmation=None, **fields):
+        return {"user.password_hash": password,
+                "user.password_hash.confirm": password if confirmation is None else confirmation, **fields}
+
+    def written_hash(self):
+        return self.kube.rollouts()[ONE]["user"]["password_hash"]
+
+    def set_view(self, **settings):
+        self.kube.data("ConfigMap", NAMES.devices_view)["dc-a6-32-00-00-01"] = view_entry("pi-one", **settings)
+
+    def assert_verifies(self, hashed, password=LOGIN_PASSWORD):
+        self.assertEqual(libxcrypt.crypt(password, hashed), hashed)
+        self.assertNotEqual(libxcrypt.crypt(password + "x", hashed), hashed)
+
+    def test_yescrypt_for_a_release_of_2023_or_later(self):
+        for release_date in ("2026-12-30", "2023-01-01"):
+            with self.subTest(release_date=release_date):
+                self.images.release_date = release_date
+                self.kube.data("Secret", NAMES.rollouts).clear()
+                self.start(self.typed())
+                hashed = self.written_hash()
+                # Imager's parameters, N = 2^14 and r = 8, and 16 salt characters.
+                self.assertTrue(hashed.startswith("$y$jB5$"), hashed[:7])
+                salt = imager_reference.yescrypt_salt(hashed[len("$y$jB5$"):].partition("$")[0])
+                self.assertEqual(len(salt), 16)
+                self.assertTrue(all(chr(byte) in imager_settings.SALT_ALPHABET for byte in salt))
+                self.assert_verifies(hashed)
+                self.assertEqual(imager_reference.hash_problems(
+                    imager_reference.Hash("page", LOGIN_PASSWORD, release_date),
+                    {"hash": hashed, "yescrypt": True}), [])
+
+    def test_sha256_crypt_before_2023_and_without_a_date(self):
+        for release_date in ("2022-12-31", ""):
+            with self.subTest(release_date=release_date):
+                self.images.release_date = release_date
+                self.kube.data("Secret", NAMES.rollouts).clear()
+                self.start(self.typed())
+                hashed = self.written_hash()
+                self.assertRegex(hashed, r"^\$5\$[./0-9A-Za-z]{10}\$[./0-9A-Za-z]{43}$")
+                self.assert_verifies(hashed)
+                self.assertEqual(imager_reference.hash_problems(
+                    imager_reference.Hash("page", LOGIN_PASSWORD, release_date),
+                    {"hash": hashed, "yescrypt": False}), [])
+
+    def test_cr_and_lf_are_stripped_as_imager_strips_them(self):
+        self.start(self.typed(LOGIN_PASSWORD + "\r\n"))
+        hashed = self.written_hash()
+        self.assert_verifies(hashed)
+        self.assertNotEqual(libxcrypt.crypt(LOGIN_PASSWORD + "\r\n", hashed), hashed)
+
+    def test_every_hash_has_a_salt_of_its_own(self):
+        hashes = set()
+        for _ in range(3):
+            self.kube.data("Secret", NAMES.rollouts).clear()
+            self.start(self.typed())
+            hashes.add(self.written_hash())
+        self.assertEqual(len(hashes), 3)
+
+    def test_the_rollout_holds_the_hash_only_and_the_server_takes_it(self):
+        self.start(self.typed(**{"user.name": "alice"}))
+        written = self.kube.rollouts()[ONE]
+        self.assertEqual(set(written["user"]), {"name", "password_hash"})
+        self.assertNotIn(LOGIN_PASSWORD, json.dumps(written, ensure_ascii=False))
+        merged = netinstall_devices.merge_rollout(self.device_settings(), written,
+                                                  netinstall_devices.declared_capabilities())
+        self.assertEqual(merged.user, "alice")
+        self.assert_verifies(merged.password_hash)
+        release = self.images.image("nightly", "pi-forge-emeet.img.xz", "cloudinit-rpi")
+        self.assertEqual(netinstall_devices.release_problems(merged, release), [])
+
+    def test_both_empty_keep_the_device_s(self):
+        for fields in ({}, self.typed(""), {"user.password_hash": ""}):
+            with self.subTest(fields=fields):
+                self.kube.data("Secret", NAMES.rollouts).clear()
+                self.start(fields)
+                self.assertNotIn("user", self.kube.rollouts()[ONE])
+                self.assertNotIn("password", self.logs[-1])
+
+    def test_a_password_its_confirmation_doesn_t_match_is_refused(self):
+        for fields in (self.typed(confirmation=LOGIN_PASSWORD + "!"), self.typed(confirmation=""),
+                       {"user.password_hash": LOGIN_PASSWORD}, {"user.password_hash.confirm": LOGIN_PASSWORD}):
+            with self.subTest(fields=sorted(fields)):
+                text = self.refused(400, fields)
+                self.assertIn("Login password: the password and its confirmation differ", text)
+                self.assertNotIn("SECRET", text)
+
+    def test_a_password_of_line_breaks_only_is_refused(self):
+        text = self.refused(400, self.typed("\r\n"))
+        self.assertIn("Login password: the password is empty", text)
+
+    def test_user_required_refuses_a_rollout_without_a_password(self):
+        # The device has none, or the view doesn't tell: the page refuses,
+        # as the server would at arm.
+        for facts in ({"password_set": False}, {"password_set": None}):
+            with self.subTest(facts=facts):
+                self.set_view(**facts)
+                text = self.refused(400, {})
+                self.assertIn("Login password: missing", text)
+                self.assertIn("user_required", text)
+        # A password typed with the rollout: accepted.
+        self.start(self.typed())
+        self.assert_verifies(self.written_hash())
+
+    def test_user_required_accepts_the_device_s_password_set(self):
+        self.set_view(password_set=True)
+        self.start({"timezone": "Europe/Paris"})
+        self.assertNotIn("user", self.kube.rollouts()[ONE])
+
+    def test_user_required_refuses_a_rollout_without_a_user_name(self):
+        self.set_view(user={"name": None})
+        text = self.refused(400, self.typed())
+        self.assertIn("User name: missing", text)
+        self.assertIn("user_required", text)
+        self.start(self.typed(**{"user.name": "alice"}))
+        self.assertEqual(self.kube.rollouts()[ONE]["user"]["name"], "alice")
+
+    def test_without_user_required_no_password_is_needed(self):
+        self.images.os_capabilities["cloudinit-rpi"] = tuple(
+            name for name in self.images.os_capabilities["cloudinit-rpi"] if name != "user_required")
+        self.set_view(password_set=False)
+        self.start({})
+        self.assertNotIn("user", self.kube.rollouts()[ONE])
+
+    def test_the_log_says_password_true_and_nothing_holds_the_password_or_its_hash(self):
+        self.start(self.typed(**{"timezone": "Europe/Paris"}))
+        hashed = self.written_hash()
+        requested = self.logs[-1]
+        self.assertEqual(requested["event"], "rollout-requested")
+        self.assertEqual(requested["settings"], ["timezone"])
+        self.assertIs(requested["password"], True)
+        snapshot = self.control.snapshot()
+        self.assertIn(("Login password", "set with this rollout"), snapshot.device(ONE).rollout.settings)
+        texts = [json.dumps(self.logs, ensure_ascii=False), repr(snapshot)]
+        for value in (LOGIN_PASSWORD, hashed, hashed.rpartition("$")[2], *self.secret_values()):
+            for text in texts:
+                self.assertNotIn(value, text)
 
 
 class SlowReleaseTest(unittest.TestCase, Fixture):

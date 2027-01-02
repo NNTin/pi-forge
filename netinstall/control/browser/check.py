@@ -13,33 +13,48 @@ browser's own: nothing here sets Origin.
     python3 check.py http://127.0.0.1:8080 pi-forge.example.org dc:a6:32:00:00:01
 
 It rolls out an image to the device with settings from the rollout form
-(pi-forge#117): a time zone, SSH off and a Wi-Fi network with a passphrase.
-It sees the rollout requested with those settings, the passphrase only as
-"set with this rollout", and the passphrase in no answer and no URL: only in
-the body of the form's POST. It cancels the rollout, and then shows that the
-check catches the bug: with the proxy turning the page's Referrer-Policy into
-no-referrer, the browser sends Origin null and the page refuses the rollout. It needs Playwright, openssl and, with --channel, a
-browser installed on the machine (the runners have Google Chrome).
+(pi-forge#117): a time zone, SSH off, a Wi-Fi network with a passphrase and
+a login password typed twice (pi-forge#118). It sees the rollout requested
+with those settings, the passphrase and the password only as "set with this
+rollout", and neither in any answer or URL: only in the body of the form's
+POST. With --rollouts, it reads the rollout from the rollouts Secret and
+checks that the rollout holds only the password's hash, which verifies for
+the password with libxcrypt, and that no answer holds the hash. It cancels
+the rollout, and then shows that the check catches the bug: with the proxy
+turning the page's Referrer-Policy into no-referrer, the browser sends
+Origin null and the page refuses the rollout. It needs Playwright, openssl
+and, with --channel, a browser installed on the machine (the runners have
+Google Chrome).
+
+    python3 check.py --rollouts https://API/api/v1/namespaces/NS/secrets/ROLLOUTS \
+        --ca ca.crt --token token http://127.0.0.1:8080 pi-forge.example.org dc:a6:32:00:00:01
 """
 
 import argparse
+import base64
 import http.client
 import http.server
+import json
 import ssl
 import subprocess
 import sys
 import tempfile
 import threading
 import urllib.parse
+import urllib.request
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "shared"))
+import libxcrypt  # noqa: E402
 
 IDENTITY = {"X-authentik-username": "owner", "X-authentik-groups": "family|pi-forge-admins"}
 IMAGE, CHANNEL = "pi-forge-nixos-ao-rpi4", "v0.9.0"
 # What the form sets; the container test checks the log for the passphrase.
 TIMEZONE, SSID, COUNTRY = "Europe/Paris", "Browser network", "NL"
 PASSPHRASE = "browser-SECRET-passphrase"
+LOGIN_PASSWORD = "browser-SECRET-login-pässword"
 SETTINGS = ["ssh.enabled", "timezone", "wifi.country", "wifi.password", "wifi.ssid"]
 HOP_BY_HOP = {"connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade",
               "proxy-authorization", "proxy-authenticate"}
@@ -141,6 +156,10 @@ def roll_out(page, origin, device, settings=False):
     passphrase = page.locator('input[name="wifi.password"]')
     assert passphrase.get_attribute("type") == "password" and passphrase.input_value() == "", \
         "the passphrase field is not an empty password field"
+    passwords = [page.get_by_label("Login password", exact=True), page.get_by_label("Confirm login password")]
+    for password in passwords:
+        assert password.get_attribute("type") == "password" and password.input_value() == "", \
+            "a login password field is not an empty password field"
     if settings:
         page.locator('input[name="timezone"]').fill(TIMEZONE)
         page.locator('input[name="ssh.enabled"][value="off"]').check()
@@ -148,10 +167,37 @@ def roll_out(page, origin, device, settings=False):
         page.locator('input[name="wifi.ssid"]').fill(SSID)
         passphrase.fill(PASSPHRASE)
         page.locator('input[name="wifi.country"]').fill(COUNTRY)
+        for password in passwords:
+            password.fill(LOGIN_PASSWORD)
     return submit(page, page.get_by_role("button", name="Wipe and install"))
 
 
-def check(page_url, public_host, device, channel=None):
+def read_rollout(rollouts, device):
+    """The device's rollout in the rollouts Secret: rollouts is (the
+    Secret's URL, the CA file, the token file) of the Kubernetes API."""
+    url, ca, token = rollouts
+    request = urllib.request.Request(url, headers={"Authorization": f"Bearer {Path(token).read_text().strip()}"})
+    with urllib.request.urlopen(request, context=ssl.create_default_context(cafile=ca), timeout=30) as answer:
+        secret = json.load(answer)
+    return json.loads(base64.b64decode(secret["data"][device.replace(":", "-")]))
+
+
+def check_password_hash(rollout, answers):
+    """The rollout holds the login password's hash only, which verifies for
+    it with libxcrypt, as Imager's yescrypt of a release dated 2023 or
+    later; no answer holds the hash."""
+    user = rollout.get("user") or {}
+    assert set(user) == {"password_hash"}, f"the rollout's user holds {sorted(user)}, not the hash only"
+    hashed = user["password_hash"]
+    assert hashed.startswith("$y$jB5$"), "the hash is not Imager's yescrypt"
+    assert libxcrypt.crypt(LOGIN_PASSWORD, hashed) == hashed, "the rollout's hash does not verify for the password"
+    assert libxcrypt.crypt(LOGIN_PASSWORD + "x", hashed) != hashed, "the rollout's hash verifies for another password"
+    assert LOGIN_PASSWORD not in json.dumps(rollout, ensure_ascii=False), "the rollout holds the password"
+    digest = hashed.rpartition("$")[2].encode()
+    assert not any(hashed.encode() in answer or digest in answer for answer in answers), "an answer holds the hash"
+
+
+def check(page_url, public_host, device, channel=None, rollouts=None):
     origin = f"https://{public_host}"
     with tempfile.TemporaryDirectory() as directory, sync_playwright() as playwright:
         proxy = Proxy(page_url, directory)
@@ -168,15 +214,21 @@ def check(page_url, public_host, device, channel=None):
             assert row.locator(".state").inner_text() == "requested", row.inner_text()
             assert f"{IMAGE} from {CHANNEL}" in row.inner_text(), row.inner_text()
             for shown in (f"Time zone: {TIMEZONE}", "SSH: off", f"Wi-Fi network: {SSID}",
-                          "Wi-Fi passphrase: set with this rollout", f"Wi-Fi country: {COUNTRY}"):
+                          "Wi-Fi passphrase: set with this rollout", f"Wi-Fi country: {COUNTRY}",
+                          "Login password: set with this rollout"):
                 assert shown in row.inner_text(), (shown, row.inner_text())
             print("rollout: requested with its settings, with Origin", proxy.origins[-1])
             # Write-only: in the form's POST body, and in no answer or URL.
-            secret = PASSPHRASE.encode()
-            assert [secret in body for body in proxy.posted] == [True], "the passphrase is not in the POST only"
-            assert not any(secret in answer for answer in proxy.answers), "an answer holds the passphrase"
-            assert not any(PASSPHRASE in path for path in proxy.paths), "a URL holds the passphrase"
-            print("the passphrase: in the POST body only, in none of", len(proxy.answers), "answers")
+            for name, value in (("the passphrase", PASSPHRASE), ("the login password", LOGIN_PASSWORD)):
+                secret = urllib.parse.quote_plus(value).encode()
+                assert [secret in body for body in proxy.posted] == [True], f"{name} is not in the POST only"
+                assert not any(value.encode() in answer or secret in answer for answer in proxy.answers), \
+                    f"an answer holds {name}"
+                assert not any(value in urllib.parse.unquote_plus(path) for path in proxy.paths), f"a URL holds {name}"
+                print(f"{name}: in the POST body only, in none of", len(proxy.answers), "answers")
+            if rollouts is not None:
+                check_password_hash(read_rollout(rollouts, device), proxy.answers)
+                print("the login password: only its hash in the rollout, which verifies for it with libxcrypt")
 
             status = submit(page, row.get_by_role("button", name="Cancel"))
             assert status == 303, f"the cancel form got {status}, not 303"
@@ -192,7 +244,8 @@ def check(page_url, public_host, device, channel=None):
             assert "the request does not come from this page" in page.content()
             assert proxy.origins[2:] == ["null"], proxy.origins
             print("under no-referrer: refused, with Origin", proxy.origins[-1])
-            assert not any(PASSPHRASE.encode() in answer for answer in proxy.answers), "an answer holds the passphrase"
+            for value in (PASSPHRASE, LOGIN_PASSWORD):
+                assert not any(value.encode() in answer for answer in proxy.answers), "an answer holds a secret"
         finally:
             browser.close()
             proxy.shutdown()
@@ -204,8 +257,15 @@ def main(argv=None):
     parser.add_argument("public_host", help="PI_FORGE_PUBLIC_HOST of the page")
     parser.add_argument("device", help="the MAC of an installable device")
     parser.add_argument("--channel", help="an installed browser to use, for example chrome")
+    parser.add_argument("--rollouts", help="the rollouts Secret's URL in the Kubernetes API, to check the "
+                                           "rollout's password hash")
+    parser.add_argument("--ca", help="the Kubernetes API's CA file, with --rollouts")
+    parser.add_argument("--token", help="a file with the Kubernetes API's bearer token, with --rollouts")
     args = parser.parse_args(argv)
-    check(args.page, args.public_host, args.device, args.channel)
+    if args.rollouts and not (args.ca and args.token):
+        parser.error("--rollouts needs --ca and --token")
+    rollouts = (args.rollouts, args.ca, args.token) if args.rollouts else None
+    check(args.page, args.public_host, args.device, args.channel, rollouts)
     print("the page's forms work from a browser")
 
 

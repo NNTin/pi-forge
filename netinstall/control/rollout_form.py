@@ -3,10 +3,12 @@ may set, generated from Imager's registry (shared/imager_settings.py) for the
 manifest entry of the image and release it installs, and pre-filled from the
 device view.
 
-    build(offer, settings, facts)   the Form: a field for every setting the
+    build(offer, settings, facts, release_date)
+                                    the Form: a field for every setting the
                                     entry offers, and every other setting
                                     listed with why it is not on the form
     parse(form, fields, taken)      the settings a POST of the form sets
+    logged(settings)                what the log says of them
     describe(values)                what a rollout in the Secret sets, for
                                     the page
 
@@ -15,6 +17,7 @@ offer is what the registry's gating function gives for the entry
 against, pi-forge#116), settings and facts those of the device view: the
 shown settings by their devices.yaml field, and the facts of the others
 (whether a password or a passphrase is set, the SSH keys' fingerprints).
+release_date is the entry's, which picks how a login password is hashed.
 
 Every field has "keep the device's setting" as its default, and a POST sets
 only the fields that aren't kept, by their rollout field, named as in
@@ -26,15 +29,25 @@ devices.yaml (netinstall_devices.merge_rollout):
                    another value sets it, and empty clears it where the
                    device settings may leave it out (time zone, keyboard)
     secrets        always empty, which keeps the device's
+    passwords      a password and its confirmation, as on Imager's user page,
+                   always empty: both empty keep the device's; the same
+                   password in both is hashed at once as Imager's
+                   cryptPassword does (imager_password, pi-forge#118), and
+                   the rollout holds only the hash
     SSH keys       one public key per line; empty keeps the device's
     Wi-Fi          keep, set or none: no Wi-Fi
 
 A field the entry doesn't allow is refused, never dropped, and so is one the
-page doesn't know. Errors name the setting, never a value.
+page doesn't know. For an entry that declares user_required, a POST whose
+merged settings would have no user name or no password hash is refused: the
+device's password counts when the device view says it is set. Errors name
+the setting, never a value, and the log names the settings set, and says
+"password": true for a login password, never its hash.
 """
 from dataclasses import dataclass
 from http import HTTPStatus
 
+import imager_password
 import imager_settings as registry
 from install_state import Refused
 import netinstall_devices
@@ -45,10 +58,15 @@ BOOLEAN_CHOICES = (KEEP, ON, OFF)
 MODE_CHOICES = (KEEP, SET, NO)
 SET_WITH_THIS_ROLLOUT = "set with this rollout"
 
-# Offered settings the page has no field for yet, and why.
-LATER = {
-    "password": "setting it from the page comes with pi-forge#118, which hashes it as Imager does",
-}
+# The name of a password field's confirmation: the field's and this.
+CONFIRM = ".confirm"
+# The fields of a form beyond one per rollout setting: the confirmations.
+CONFIRMATIONS = sum(setting.field.kind == registry.PASSWORD for setting in netinstall_devices.ROLLOUT_SETTINGS.values())
+# The settings user_required needs (Imager's UserCustomizationStep).
+USER_NAME = registry.SETTINGS["user_name"].rollout_field
+PASSWORD = registry.SETTINGS["password"].rollout_field
+USER_REQUIRED = ("This image has no account you can sign in with until the rollout gives it one, so a user name "
+                 "and a login password are required (user_required)")
 # The mappings that a device's settings may leave out as a whole, but that
 # need some of their fields when given: the Wi-Fi. Their form has a mode of
 # its own: keep, set or none.
@@ -90,6 +108,12 @@ class Field:
         """Whether empty text clears it: the device settings may leave it out."""
         return self.name not in netinstall_devices.REQUIRED and self.name not in netinstall_devices.REQUIRED_LEAVES
 
+    @property
+    def inputs(self):
+        """The names of its inputs in the form: a password's and its
+        confirmation's, or the field's alone."""
+        return (self.name, self.name + CONFIRM) if self.kind == registry.PASSWORD else (self.name,)
+
 
 @dataclass(frozen=True)
 class Group:
@@ -104,23 +128,15 @@ class Group:
 
 
 @dataclass(frozen=True)
-class Later:
-    """An offered setting without a field yet: its fact and why."""
-
-    setting: registry.Setting
-    fact: object
-    reason: str
-
-
-@dataclass(frozen=True)
 class Form:
     init_format: str
+    # The manifest entry's, which picks how a login password is hashed.
+    release_date: str
     fields: tuple
     groups: tuple
     # Offered settings without a field of their own: rules such as
     # user_required.
     rules: tuple
-    later: tuple
     # imager_settings.SettingOffer of the settings the entry doesn't offer,
     # those it offers and pi-forge excludes, and those not supported yet.
     not_offered: tuple
@@ -135,6 +151,17 @@ class Form:
     @property
     def family(self):
         return registry.FAMILIES.get(self.init_format, self.init_format)
+
+    @property
+    def hashing(self):
+        """How a login password is hashed for the entry, as Imager does
+        (imager_settings.password_hashing)."""
+        return registry.password_hashing(self.release_date)
+
+    @property
+    def user_required(self):
+        """Whether the entry declares user_required, which the page enforces."""
+        return any(rule.setting.name == "user_required" for rule in self.rules)
 
     def effect(self, setting):
         """What the setting does on the entry's family."""
@@ -154,18 +181,19 @@ class Form:
 
     @property
     def names(self):
-        """The names of the form's fields."""
-        return {field.name for field in self.fields} | {group.name for group in self.groups}
+        """The names of the form's inputs."""
+        return {name for field in self.fields for name in field.inputs} | {group.name for group in self.groups}
 
 
 def _top(path):
     return path.partition(".")[0]
 
 
-def build(offer, settings, facts):
+def build(offer, settings, facts, release_date):
     """The Form for an imager_settings.Offer, pre-filled from the device
-    view's settings {devices.yaml field: value} and facts {fact: value}."""
-    fields, rules, later, not_offered, excluded, not_supported_yet = [], [], [], [], [], []
+    view's settings {devices.yaml field: value} and facts {fact: value};
+    release_date is the manifest entry's."""
+    fields, rules, not_offered, excluded, not_supported_yet = [], [], [], [], []
     offers = {}
     for setting_offer in offer.settings:
         setting = setting_offer.setting
@@ -179,8 +207,6 @@ def build(offer, settings, facts):
             not_offered.append(setting_offer)
         elif setting.field.kind == registry.NONE:
             rules.append(setting_offer)
-        elif setting.name in LATER:
-            later.append(Later(setting, facts.get(setting.fact), LATER[setting.name]))
         elif not setting.rollout_field:
             raise ValueError(f"the setting {setting.name} is offered, and has no rollout field")
         else:
@@ -198,8 +224,8 @@ def build(offer, settings, facts):
         groups.append(Group(name, GROUP_LABELS.get(name, name), first.setting.default, required,
                             present=first.current is not None))
     return Form(
-        init_format=offer.init_format, fields=tuple(fields), groups=tuple(groups), rules=tuple(rules),
-        later=tuple(later), not_offered=tuple(not_offered), excluded=tuple(excluded),
+        init_format=offer.init_format, release_date=release_date, fields=tuple(fields), groups=tuple(groups),
+        rules=tuple(rules), not_offered=tuple(not_offered), excluded=tuple(excluded),
         not_supported_yet=tuple(not_supported_yet),
         unsupported_capabilities=offer.unknown_capabilities() + offer.unported_capabilities(), offers=offers,
     )
@@ -219,6 +245,24 @@ def _check(field, value):
 
 def _text(field, raw):
     return raw if field.name in VERBATIM else raw.strip()
+
+
+def _password(form, field, fields):
+    """What a password field of the POST sets: _KEPT when the password and
+    its confirmation are both empty, else the hash of the password, which
+    both must give, as Imager's cryptPassword hashes it for the entry. The
+    password is dropped here: only its hash is returned."""
+    typed, confirmation = (fields.get(name) or "" for name in field.inputs)
+    if not typed and not confirmation:
+        return _KEPT
+    if typed != confirmation:
+        raise _refused(f"{field.setting.label}: the password and its confirmation differ; type the same password "
+                       "in both, or leave both empty to keep the device's")
+    try:
+        hashed = imager_password.hash_password(typed, form.release_date)
+    except imager_password.Invalid as error:
+        raise _refused(f"{field.setting.label}: {error}") from None
+    return _check(field, hashed)
 
 
 def _value(field, raw):
@@ -264,9 +308,7 @@ def _refuse_unknown(form, names):
         if setting_offer is None:
             continue
         setting = setting_offer.setting
-        if setting.name in LATER:
-            why = LATER[setting.name]
-        elif setting_offer.state == registry.EXCLUDED:
+        if setting_offer.state == registry.EXCLUDED:
             why = f"not supported by pi-forge: {setting_offer.reason}"
         else:
             why = setting_offer.reason or "not offered"
@@ -287,14 +329,41 @@ def parse(form, fields, taken_hostnames=()):
     for field in form.fields:
         if field.group:
             continue
-        value = _value(field, fields.get(field.name))
+        if field.kind == registry.PASSWORD:
+            value = _password(form, field, fields)
+        else:
+            value = _value(field, fields.get(field.name))
         if value is not _KEPT:
             settings[field.name] = value
     for group in form.groups:
         settings.update(_group(form, group, fields))
     if settings.get("hostname") in set(taken_hostnames) - {None}:
         raise _refused("Hostname: another device has it, in the device settings or its rollout")
+    if form.user_required:
+        _check_user_required(form, settings)
     return settings
+
+
+def _check_user_required(form, settings):
+    """Refused when the merged settings would have no user name or no
+    password hash, as the server refuses them at arm and at handout
+    (netinstall_devices.release_problems): the device's count when the
+    device view has the name and says a password is set."""
+    if not settings.get(USER_NAME, _current(form, USER_NAME)):
+        raise _refused(f"{registry.SETTINGS['user_name'].label}: missing. {USER_REQUIRED}")
+    device_password = _current(form, PASSWORD)
+    if PASSWORD not in settings and device_password is not True:
+        why = "the device has none" if device_password is False else "the device view doesn't say whether it has one"
+        raise _refused(f"{registry.SETTINGS['password'].label}: missing, as {why}; type one, twice. {USER_REQUIRED}")
+
+
+def logged(settings):
+    """What the log says of the settings a POST sets: their names, and
+    "password": true for a login password instead of its field, never a
+    value."""
+    passwords = {name for name in settings
+                 if netinstall_devices.ROLLOUT_SETTINGS[name].field.kind == registry.PASSWORD}
+    return {"settings": sorted(set(settings) - passwords), **({"password": True} if passwords else {})}
 
 
 def _group(form, group, fields):

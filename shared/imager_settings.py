@@ -151,12 +151,17 @@ EVERY = Gate(EVERY_FORMAT)
 TEXT = "text"
 BOOLEAN = "boolean"
 CHOICE = "choice"
+# A secret stored as typed: the Wi-Fi passphrase.
 SECRET = "secret"
+# A login password: typed twice, as on Imager's user page, hashed at once
+# as Imager's cryptPassword does (password_hashing), and stored only as its
+# crypt(3) hash.
+PASSWORD = "password"
 # SSH public keys, one per line.
 KEYS = "keys"
 # Nothing to enter: a rule (user_required), or an excluded setting.
 NONE = "none"
-KINDS = (TEXT, BOOLEAN, CHOICE, SECRET, KEYS, NONE)
+KINDS = (TEXT, BOOLEAN, CHOICE, SECRET, PASSWORD, KEYS, NONE)
 
 
 @dataclass(frozen=True)
@@ -289,7 +294,7 @@ _SETTINGS = (
     Setting(
         name="password", status=SUPPORTED, port="password_hash", label="Login password", page="UserCustomizationStep", imager_keys=("sshUserPassword",),
         gate=EVERY, init_formats=BOTH,
-        field=Field(SECRET, (
+        field=Field(PASSWORD, (
             "typed twice, and stored only as its crypt(3) hash",
             "hashed as Imager's cryptPassword does: yescrypt for an entry whose release_date is 2023-01-01 "
             "or later, otherwise sha256-crypt ($5$)",

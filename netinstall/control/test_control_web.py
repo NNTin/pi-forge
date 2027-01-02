@@ -19,6 +19,7 @@ from control_web import ADMINS, App, Csrf, Server, User  # noqa: E402
 import fake_services  # noqa: E402
 import imager_settings  # noqa: E402
 from install_state import Entry  # noqa: E402
+import libxcrypt  # noqa: E402
 from releases import GitHub, ReleaseError, Releases  # noqa: E402
 import rollout_form  # noqa: E402
 import rollouts  # noqa: E402
@@ -444,7 +445,6 @@ class HttpTest(unittest.TestCase, WebFixture):
                                                         "confirm_hostname": "pi-two", "interfaces.i2c": "on"})
         self.assertEqual(status, 400)
         self.assertIn("I2C: this image of this release doesn&#x27;t allow it", text)
-        self.assertEqual(self.start(**{"user.password_hash": "$y$x"})[0], 400)
         self.assertEqual(self.start(**{"wifi_ssid": "old field"})[0], 400)
         self.assertEqual(self.kube.rollouts(), {})
         self.assertEqual(self.logs[-1]["status"], 400)
@@ -584,11 +584,31 @@ class FormTest(unittest.TestCase, WebFixture):
                           ("wifi.hidden", "off"), ("wifi.wpa3_only", "off"), ("interfaces.i2c", "off")):
             self.assertIn(f'<input type="radio" name="{name}" value="keep" checked>keep ({now})', form)
         # Facts only: the password, the passphrase, the keys' fingerprints.
-        self.assertIn("<th>Login password</th><td>the device's: set</td>", form)
+        self.assertIn("The device&#x27;s: set. Type the same password in both to set it; both empty keep the "
+                      "device&#x27;s. It is hashed at once, as Imager does for this release (yescrypt)", form)
         self.assertIn("The device's: set. Empty keeps it for the same network.", form)
         self.assertIn(f"<code>{DEVICE_SSH_FINGERPRINT}</code>", form)
         self.assertIn('<input type="radio" name="wifi" value="keep" checked>keep the device&#x27;s (the device has one)',
                       form)
+
+    def test_the_login_password_is_required_by_user_required_without_the_device_s(self):
+        # pi-forge#118: plain HTML does it, and the POST is checked again.
+        for password_set, required in ((True, False), (False, True), (None, True)):
+            with self.subTest(password_set=password_set):
+                self.kube.data("ConfigMap", NAMES.devices_view)["dc-a6-32-00-00-01"] = view_entry(
+                    "pi-one", password_set=password_set)
+                form = post_form(self.confirm())
+                inputs = re.findall(r'<input type="password" name="user\.password_hash[^"]*"[^>]*>', form)
+                self.assertEqual(len(inputs), 2)
+                self.assertEqual([" required" in tag for tag in inputs], [required, required])
+                self.assertEqual("so a user name and a login password are required (user_required)" in form,
+                                 required)
+
+    def test_a_release_before_2023_hashes_with_sha256_crypt(self):
+        self.images.release_date = "2022-06-01"
+        form = post_form(self.confirm())
+        self.assertIn("as Imager does for this release (sha256crypt)", form)
+        self.assertIn("This release predates yescrypt", form)
 
     def test_a_device_without_wifi(self):
         self.kube.data("ConfigMap", NAMES.devices_view)["dc-a6-32-00-00-01"] = view_entry(
@@ -630,7 +650,7 @@ class FormTest(unittest.TestCase, WebFixture):
                                     ("none", "Imager customises nothing"),
                                     ("cloudinit-future", "init_format cloudinit-future is not supported yet")):
             with self.subTest(init_format=init_format):
-                form = rollout_form.build(imager_settings.offer(init_format, ["passwordless_sudo"]), {}, {})
+                form = rollout_form.build(imager_settings.offer(init_format, ["passwordless_sudo"]), {}, {}, "")
                 self.assertEqual((form.fields, form.groups), ((), ()))
                 listed = form.not_offered + form.not_supported_yet
                 self.assertEqual(len(listed), len(imager_settings.SETTINGS))
@@ -717,9 +737,6 @@ class ContractTest(unittest.TestCase, WebFixture):
                 # A rule such as user_required: shown, with nothing to enter.
                 if f"<th>{control_web.h(setting.label)}</th><td>a rule of this image</td>" not in form:
                     problems.append(f"{setting.name}: its rule is not shown")
-            elif setting.name in rollout_form.LATER:
-                if f"<th>{control_web.h(setting.label)}</th>" not in form:
-                    problems.append(f"{setting.name}: not shown")
             elif not has_field:
                 problems.append(f"{setting.name}: no field")
             for choice in setting.field.choices:
@@ -735,10 +752,15 @@ class ContractTest(unittest.TestCase, WebFixture):
             with self.subTest(case=case):
                 self.assertEqual(self.missing(*case), [])
 
-    def test_only_the_login_password_waits_for_118(self):
-        # Sub-issue 9 (pi-forge#118) adds its field: until then it is the
-        # one supported setting the form may list without a field.
-        self.assertEqual(set(rollout_form.LATER), {"password"})
+    def test_the_login_password_is_a_password_and_its_confirmation(self):
+        # pi-forge#118: as on Imager's user page, both always empty.
+        for init_format in ("cloudinit-rpi", "cloudinit"):
+            with self.subTest(init_format=init_format):
+                form = self.page(init_format, ["user_required"], [])
+                for name in ("user.password_hash", "user.password_hash.confirm"):
+                    self.assertRegex(form, rf'<input type="password" name="{re.escape(name)}" aria-label="[^"]+" '
+                                           r'autocomplete="new-password">')
+                self.assertNotRegex(form, r'<input type="password"[^>]*value=')
 
     def test_a_supported_setting_without_a_field_fails(self):
         # The contract holds the page to the registry: a setting left
@@ -755,6 +777,9 @@ class ContractTest(unittest.TestCase, WebFixture):
 
 
 WIFI_PASSPHRASE = "wifi-SECRET-passphrase"
+# A login password the rollout sets (pi-forge#118): neither it nor its hash
+# is ever shown, returned or logged.
+LOGIN_PASSWORD = "login-SECRET-password"
 # A public key the rollout sets: the page shows its fingerprint only.
 ROLLOUT_SSH_KEY = ssh_key("rollout-SECRET-key")
 
@@ -786,10 +811,13 @@ class NoSecretTest(unittest.TestCase, WebFixture):
         # refused ones, and the pages after them.
         self.kube.data("Secret", NAMES.rollouts).pop("dc-a6-32-00-00-01", None)
         wifi = {"wifi": "set", "wifi.ssid": "Other net", "wifi.password": WIFI_PASSPHRASE, "wifi.country": "de"}
-        self.assertEqual(self.start(**wifi, ssh_authorized_keys=ROLLOUT_SSH_KEY)[0], 303)
+        password = {"user.password_hash": LOGIN_PASSWORD, "user.password_hash.confirm": LOGIN_PASSWORD}
+        self.assertEqual(self.start(**wifi, **password, ssh_authorized_keys=ROLLOUT_SSH_KEY)[0], 303)
         written = self.kube.rollouts()[ONE]
         self.assertEqual(written["wifi"], {"ssid": "Other net", "password": WIFI_PASSPHRASE, "country": "DE"})
         self.assertEqual(written["ssh_authorized_keys"], [ROLLOUT_SSH_KEY])
+        password_hash = written["user"]["password_hash"]
+        self.assertEqual(libxcrypt.crypt(LOGIN_PASSWORD, password_hash), password_hash)
         settings_token = written["install_token"]
         self.request("GET", "/")
         self.confirm_pages()
@@ -799,7 +827,11 @@ class NoSecretTest(unittest.TestCase, WebFixture):
                         {**wifi, "interfaces.serial": "console"},
                         {**wifi, "hostname": "pi-two"},
                         {**wifi, "ssh_authorized_keys": ROLLOUT_SSH_KEY.replace("ssh-ed25519", "ssh-rsa")},
-                        {**wifi, "ssh_authorized_keys": "-----BEGIN OPENSSH PRIVATE KEY-----\n" + WIFI_PASSPHRASE}):
+                        {**wifi, "ssh_authorized_keys": "-----BEGIN OPENSSH PRIVATE KEY-----\n" + WIFI_PASSPHRASE},
+                        # A failed POST with a password echoes neither of its fields.
+                        {**password, "user.password_hash.confirm": LOGIN_PASSWORD + "-other"},
+                        {**password, "hostname": "pi-two"},
+                        {**password, "interfaces.serial": "console"}):
             with self.subTest(refused=sorted(refused)):
                 self.assertEqual(self.start(**refused)[0], 400)
         self.assertEqual(self.post("/rollouts/start", {"device": TWO, "image": "pi-forge-nixos-ao-rpi4",
@@ -815,7 +847,8 @@ class NoSecretTest(unittest.TestCase, WebFixture):
         self.kube.failing = False
 
         secrets = self.secret_values() | {new_token, settings_token, WIFI_PASSPHRASE, WIFI_PASSPHRASE[:5],
-                                          ROLLOUT_SSH_KEY.split()[1], DEVICE_SSH_KEY.split()[1]}
+                                          ROLLOUT_SSH_KEY.split()[1], DEVICE_SSH_KEY.split()[1],
+                                          LOGIN_PASSWORD, password_hash, password_hash.rpartition("$")[2]}
         texts = self.answers + [json.dumps(line) for line in self.logs]
         for value in secrets:
             for text in texts:
@@ -829,6 +862,9 @@ class NoSecretTest(unittest.TestCase, WebFixture):
         requested = [line for line in self.logs if line["event"] == "rollout-requested"]
         self.assertEqual(requested[-1]["settings"], ["ssh_authorized_keys", "wifi.country", "wifi.password",
                                                      "wifi.ssid"])
+        # A login password: "password": true, at most.
+        self.assertIs(requested[-1]["password"], True)
+        self.assertEqual([line.get("password") for line in requested], [None, True])
         self.assertNotIn("pi-forge-devices", self.kube.reads)
         self.assertLessEqual(set(self.kube.reads), {NAMES.devices_view, NAMES.install_record, NAMES.agents,
                                                     NAMES.approvals, NAMES.rollouts})
