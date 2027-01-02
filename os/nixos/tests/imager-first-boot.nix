@@ -201,9 +201,10 @@ in
         assert machine.succeed(password_ssh("imager-test"), timeout=60).strip() == "imager-test"
 
     def password_refused(machine, login="imager-test"):
-        # sshd answers, and refuses the password.
+        # sshd answers, and refuses: ssh exits 255 when it offers no password
+        # login, sshpass 5 when it rejects the password.
         status, output = machine.execute(password_ssh(login) + " 2>&1", timeout=60)
-        assert status == 255 and "Permission denied" in output, (status, output)
+        assert status in (5, 255) and "Permission denied" in output, (status, output)
 
     def check_ssh_off(machine):
         # sshd's condition keeps it off, also when something asks for it.
