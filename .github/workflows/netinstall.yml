@@ -551,8 +551,13 @@ jobs:
           grep -F '"event": "agent-removed"' server.log | grep -F "\"key\": \"$key_a\""
           # No secret value of the device settings, and no enrollment proof,
           # is in the log, and none of them, nor a token's hash, in the
-          # record, the view or the agents.
-          for secret in placeholder-token- rollout-token- example-passphrase "Example network" rollout-passphrase \
+          # record, the view or the agents. The settings' SSID is in the view
+          # by design (pi-forge#113), and in none of the others.
+          if grep -F -- "Example network" server.log record.json agents.json; then
+            echo "the log, the record or the agents hold the Wi-Fi network's name" >&2
+            exit 1
+          fi
+          for secret in placeholder-token- rollout-token- example-passphrase rollout-passphrase \
               "Rollout network" AAAAC3NzaC1lZDI1NTE5 "$proof"; do
             if grep -F -- "$secret" server.log record.json view.json agents.json; then
               echo "the log, the record, the view or the agents hold a secret value" >&2
