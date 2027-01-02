@@ -7,6 +7,8 @@ import sys
 import tempfile
 import unittest
 
+import imager_settings
+
 
 SCRIPT = Path(__file__).with_name("create-imager-manifest.py")
 
@@ -170,6 +172,38 @@ class ManifestTest(unittest.TestCase):
                 [device["tags"] for device in manifest["imager"]["devices"]],
                 [["pi3-64bit"], ["pi4-64bit"]],
             )
+
+    def test_the_manifests_declare_only_capabilities_the_registry_supports_or_excludes(self):
+        # Both manifests with every image, as the release writes them. Each
+        # entry, for each of its boards, gets no capability that pi-forge
+        # doesn't know (shared/imager_settings.py): a new one has to be
+        # ported or excluded there first.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            names = ["pi-forge-ao.img.xz", "pi-forge-emeet.img.xz"] + [
+                f"pi-forge-nixos-{variant}-{board}.img.xz" for variant in ("ao", "emeet") for board in ("rpi3", "rpi4")
+            ]
+            for name in names:
+                (root / name).write_bytes(lzma.compress(name.encode()))
+            for nixos in ([], ["--nixos"]):
+                subprocess.run([sys.executable, str(SCRIPT), *nixos, directory, "NNTin/pi-forge", "v1.0.0"],
+                               check=True)
+            checked = 0
+            for manifest_name in ("pi-forge.rpi-imager-manifest", "pi-forge-nixos.rpi-imager-manifest"):
+                manifest = json.loads((root / manifest_name).read_text())
+                for entry in manifest["os_list"]:
+                    self.assertIn(entry["init_format"], imager_settings.PI_FORGE_FORMATS)
+                    for device in manifest["imager"]["devices"]:
+                        if device["tags"][0] not in entry["devices"]:
+                            continue
+                        with self.subTest(entry=entry["name"], device=device["name"]):
+                            offer = imager_settings.offer_for_entry(entry, device)
+                            self.assertEqual(offer.unknown_capabilities(), ())
+                            for capability in offer.capabilities:
+                                self.assertIn(capability.state, (imager_settings.SUPPORTED, imager_settings.EXCLUDED))
+                            self.assertNotEqual(offer.offered(), ())
+                            checked += 1
+            self.assertEqual(checked, 2 * 2 + 4)
 
     def test_nightly_manifests_download_from_the_nightly_release(self):
         # The rolling prerelease (pi-forge#41) has the tag nightly.

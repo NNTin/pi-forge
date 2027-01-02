@@ -3,12 +3,17 @@ import io
 import json
 from pathlib import Path
 import re
+import sys
 import tempfile
 import unittest
 from unittest import mock
 import urllib.error
 
 import build
+
+# The registry of Imager's settings and capabilities (pi-forge#109).
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "shared"))
+import imager_settings  # noqa: E402
 
 
 def official_entry(**changes):
@@ -456,6 +461,42 @@ class WebsiteBuildTest(unittest.TestCase):
                 official_entry()["capabilities"],
             ],
         )
+
+    def test_the_combined_manifest_declares_only_supported_or_excluded_capabilities(self):
+        # The boards as shared/create-imager-manifest.py describes them.
+        self.devices = [
+            {"name": "Raspberry Pi 3 Model B", "description": "Model B v1.2", "tags": ["pi3-64bit"]},
+            {"name": "Raspberry Pi 4", "description": "Model B", "tags": ["pi4-64bit"]},
+        ]
+        self.write_fixture()
+        self.release["assets"] = list(self.assets.values())
+        combined, _ = self.published(self.build())
+
+        devices = combined["imager"]["devices"]
+        seen = {}
+        for entry in combined["os_list"]:
+            boards = [device for device in devices if set(device["tags"]) & set(entry["devices"])]
+            self.assertTrue(boards, entry["name"])
+            for device in boards:
+                with self.subTest(entry=entry["name"], device=device["name"]):
+                    offer = imager_settings.offer_for_entry(entry, device)
+                    self.assertEqual(offer.unknown_capabilities(), ())
+                    for capability in offer.capabilities:
+                        self.assertIn(capability.state, (imager_settings.SUPPORTED, imager_settings.EXCLUDED))
+                        seen[capability.name] = capability.state
+        self.assertEqual(seen["passwordless_sudo"], imager_settings.SUPPORTED)
+
+        # Raspberry Pi's own Lite entry declares rpi_connect, which pi-forge
+        # excludes. It is published as Raspberry Pi wrote it and installed by
+        # Imager from Raspberry Pi; the control page installs only pi-forge's
+        # release images, never this entry.
+        lite = combined["os_list"][-1]
+        self.assertEqual(lite["name"], build.OFFICIAL_ENTRY)
+        self.assertEqual(lite["capabilities"], ["rpi_connect"])
+        self.assertTrue(lite["url"].startswith(f"https://{build.OFFICIAL_HOST}/"))
+        offer = imager_settings.offer_for_entry(lite)
+        self.assertEqual([(c.name, c.state) for c in offer.capabilities], [("rpi_connect", imager_settings.EXCLUDED)])
+        self.assertEqual(offer.setting("rpi_connect").state, imager_settings.EXCLUDED)
 
     def test_publishes_the_same_combined_manifest_under_both_names(self):
         output = self.build()

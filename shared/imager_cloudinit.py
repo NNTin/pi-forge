@@ -1,8 +1,10 @@
 """The cloud-init files Raspberry Pi Imager writes to a card's boot partition.
 
 A port of Imager's CustomisationGenerator::generateCloudInitUserData and
-generateCloudInitNetworkConfig (src/customization_generator.cpp of
-raspberrypi/rpi-imager at 59702384, v2.1.0), with the "#cloud-config" line
+generateCloudInitNetworkConfig (src/customization_generator.cpp) of the
+Imager that shared/pins.json pins as rpi-imager: raspberrypi/rpi-imager
+v2.1.0 at 59702384. shared/imager_settings.py holds every setting of that
+Imager and what pi-forge does with it. The port adds the "#cloud-config" line
 that DownloadThread::_customizeImage puts in front of the user-data. Both the
 Raspberry Pi OS boot test and the network install server render with it, so
 what a network install writes is what Imager would write for the same

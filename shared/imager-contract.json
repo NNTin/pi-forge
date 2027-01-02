@@ -1,0 +1,206 @@
+{
+  "capability_checks": [
+    {
+      "capability": "user_required",
+      "check": "checkSWCapability",
+      "file": "src/imagewriter.cpp",
+      "os_capability": null
+    },
+    {
+      "capability": "i2c",
+      "check": "checkHWAndSWCapability",
+      "file": "src/wizard/IfAndFeaturesCustomizationStep.qml",
+      "os_capability": null
+    },
+    {
+      "capability": "onewire",
+      "check": "checkHWAndSWCapability",
+      "file": "src/wizard/IfAndFeaturesCustomizationStep.qml",
+      "os_capability": null
+    },
+    {
+      "capability": "serial",
+      "check": "checkHWAndSWCapability",
+      "file": "src/wizard/IfAndFeaturesCustomizationStep.qml",
+      "os_capability": null
+    },
+    {
+      "capability": "spi",
+      "check": "checkHWAndSWCapability",
+      "file": "src/wizard/IfAndFeaturesCustomizationStep.qml",
+      "os_capability": null
+    },
+    {
+      "capability": "usb_otg",
+      "check": "checkHWAndSWCapability",
+      "file": "src/wizard/IfAndFeaturesCustomizationStep.qml",
+      "os_capability": null
+    },
+    {
+      "capability": "serial_on_console_only",
+      "check": "checkHWCapability",
+      "file": "src/wizard/IfAndFeaturesCustomizationStep.qml",
+      "os_capability": null
+    },
+    {
+      "capability": "i2c",
+      "check": "checkHWAndSWCapability",
+      "file": "src/wizard/OSSelectionStep.qml",
+      "os_capability": null
+    },
+    {
+      "capability": "onewire",
+      "check": "checkHWAndSWCapability",
+      "file": "src/wizard/OSSelectionStep.qml",
+      "os_capability": null
+    },
+    {
+      "capability": "serial",
+      "check": "checkHWAndSWCapability",
+      "file": "src/wizard/OSSelectionStep.qml",
+      "os_capability": null
+    },
+    {
+      "capability": "spi",
+      "check": "checkHWAndSWCapability",
+      "file": "src/wizard/OSSelectionStep.qml",
+      "os_capability": null
+    },
+    {
+      "capability": "usb_otg",
+      "check": "checkHWAndSWCapability",
+      "file": "src/wizard/OSSelectionStep.qml",
+      "os_capability": null
+    },
+    {
+      "capability": "passwordless_sudo",
+      "check": "checkSWCapability",
+      "file": "src/wizard/OSSelectionStep.qml",
+      "os_capability": null
+    },
+    {
+      "capability": "rpi_connect",
+      "check": "checkSWCapability",
+      "file": "src/wizard/OSSelectionStep.qml",
+      "os_capability": null
+    },
+    {
+      "capability": "secure_boot",
+      "check": "checkSWCapability",
+      "file": "src/wizard/OSSelectionStep.qml",
+      "os_capability": null
+    },
+    {
+      "capability": "secure_boot",
+      "check": "checkSWCapability",
+      "file": "src/wizard/dialogs/AppOptionsDialog.qml",
+      "os_capability": null
+    }
+  ],
+  "generator_keys": [
+    "enable1Wire",
+    "enableI2C",
+    "enableSPI",
+    "enableSerial",
+    "enableUsbGadget",
+    "hostname",
+    "keyboard",
+    "osReleaseDate",
+    "passwordlessSudo",
+    "piConnectEnabled",
+    "recommendedWifiCountry",
+    "sshAuthorizedKeys",
+    "sshEnabled",
+    "sshPasswordAuth",
+    "sshPublicKey",
+    "sshUserName",
+    "sshUserPassword",
+    "sshUserPasswordPlain",
+    "timezone",
+    "wifiConfigured",
+    "wifiHidden",
+    "wifiMode",
+    "wifiPassword",
+    "wifiSSID",
+    "wifiSSIDHidden",
+    "wifiSsidOctets",
+    "wifiSsidOctetsBase64"
+  ],
+  "schema": {
+    "device_capabilities": [
+      "i2c",
+      "onewire",
+      "serial",
+      "serial_on_console_only",
+      "spi",
+      "usb_otg"
+    ],
+    "init_formats": [
+      "",
+      "cloudinit",
+      "cloudinit-rpi",
+      "none",
+      "rpi-preseed",
+      "systemd"
+    ],
+    "os_capabilities": [
+      "i2c",
+      "onewire",
+      "passwordless_sudo",
+      "rpi_connect",
+      "secure_boot",
+      "serial",
+      "spi",
+      "usb_otg",
+      "user_required"
+    ]
+  },
+  "wizard_pages": {
+    "DeviceSelectionStep": [],
+    "DoneStep": [],
+    "EulaAcceptanceStep": [],
+    "HostnameCustomizationStep": [
+      "hostname"
+    ],
+    "IfAndFeaturesCustomizationStep": [
+      "enable1Wire",
+      "enableI2C",
+      "enableSPI",
+      "enableSerial",
+      "enableUsbGadget"
+    ],
+    "LanguageSelectionStep": [],
+    "LocaleCustomizationStep": [
+      "capitalCity",
+      "keyboard",
+      "recommendedWifiCountry",
+      "timezone"
+    ],
+    "OSSelectionStep": [],
+    "PiConnectCustomizationStep": [
+      "piConnectEnabled"
+    ],
+    "RemoteAccessStep": [
+      "sshAuthorizedKeys",
+      "sshEnabled",
+      "sshPasswordAuth"
+    ],
+    "SecureBootCustomizationStep": [
+      "secureBootEnabled"
+    ],
+    "StorageSelectionStep": [],
+    "UserCustomizationStep": [
+      "passwordlessSudo",
+      "sshUserName",
+      "sshUserPassword"
+    ],
+    "WifiCustomizationStep": [
+      "wifiHidden",
+      "wifiMode",
+      "wifiPassword",
+      "wifiSSID",
+      "wifiSsidOctetsBase64"
+    ],
+    "WritingStep": []
+  }
+}

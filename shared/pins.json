@@ -9,5 +9,10 @@
     "repository": "NNTin/emeet-pixyd",
     "commit": "9cec9439896b8f7586734de2e2c56b4f92d8e4bd",
     "version": "v0.7.0-722-g9cec943"
+  },
+  "rpi-imager": {
+    "repository": "raspberrypi/rpi-imager",
+    "tag": "v2.1.0",
+    "commit": "59702384339f6096b9b84c98935384564a705fd1"
   }
 }
