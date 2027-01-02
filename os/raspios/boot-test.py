@@ -98,11 +98,24 @@ RASPI_CONFIG_STATES = {
 }
 # What raspi-config puts on cmdline.txt for the serial console.
 SERIAL_CONSOLE = "console=serial0,115200"
-# rpi-usb-gadget's overlay line, with or without its mode; never a host
-# mode, such as the one the image's config.txt has for a Compute Module 5.
-GADGET_OVERLAYS = ("dtoverlay=dwc2", "dtoverlay=dwc2,dr_mode=peripheral")
+# The config.txt filters whose lines the firmware of the emulated board, a
+# Pi 3 Model B, applies; a line before any filter applies to every board.
+# The image's config.txt has lines for others, such as a host mode for the
+# USB of a Compute Module 5 under [cm5].
+BOARD_FILTERS = ("[all]", "[pi3]")
+# The USB controller's overlay: a line of it that applies to the board
+# before the first boot would hide rpi-usb-gadget's.
+DWC2_OVERLAY = "dtoverlay=dwc2"
+# What `rpi-usb-gadget on` appends to config.txt, in 1.0.6 (the trixie
+# package) as in 1.1.0.
+GADGET_OVERLAY = "dtoverlay=dwc2,dr_mode=peripheral"
+# Its module list, which `rpi-usb-gadget status` reads, with its module:
+# g_ether up to 1.0.6, libcomposite (a configfs gadget) from 1.1.0.
 GADGET_MODULES = "/etc/modules-load.d/usb-gadget.conf"
-GADGET_UNITS = ("rpi-usb-gadget.service", "rpi-usb-gadget-ics.service")
+GADGET_KERNEL_MODULES = ("g_ether", "libcomposite")
+# Its units: the ICS watcher in every version, the gadget's own from 1.1.0.
+GADGET_UNITS = "rpi-usb-gadget*.service"
+GADGET_ICS_UNIT = "rpi-usb-gadget-ics.service"
 # What the kernel prints when the guest restarts, even with `quiet`.
 RESTART_LINE = "reboot: Restarting system"
 # The serial consoles of a test, and what each is called when its boot is
@@ -342,25 +355,28 @@ def uses_initramfs(config_txt):
 
 
 def config_lines(config_txt):
-    """The settings of config.txt that apply to every board: its lines
-    without comments and blanks, before any filter such as [cm5] or under
-    [all]. Those under another filter are for other boards."""
+    """The settings of config.txt that the firmware of the emulated board
+    applies: its lines without comments and blanks, before any filter or
+    under [all] or [pi3]. Those under another filter, such as [cm5], are
+    for other boards."""
     lines = []
-    every_board = True
+    applies = True
     for line in (line.strip() for line in config_txt.splitlines()):
         if not line or line.startswith("#"):
             continue
         if line.startswith("["):
-            every_board = line == "[all]"
-        elif every_board:
+            applies = line.lower() in BOARD_FILTERS
+        elif applies:
             lines.append(line)
     return lines
 
 
 def rpi_section_lines(config_txt):
-    """The lines of config.txt that the test's rpi: section makes
-    cc_raspberry_pi write: the interfaces' and the USB gadget's overlay."""
-    return [line for line in config_lines(config_txt) if line in INTERFACE_LINES or line in GADGET_OVERLAYS]
+    """The lines of config.txt for the board that the test's rpi: section
+    makes cc_raspberry_pi write: the interfaces', and any overlay of the USB
+    controller, whose mode rpi-usb-gadget sets."""
+    return [line for line in config_lines(config_txt)
+            if line in INTERFACE_LINES or line.split(",")[0] == DWC2_OVERLAY]
 
 
 # What the test adds to cmdline.txt.
@@ -903,22 +919,26 @@ def check_rpi_section(guest):
         raise Failure(f"cmdline.txt has no serial console {SERIAL_CONSOLE}: {' '.join(cmdline)}")
     say(f"ok: config.txt has {', '.join(INTERFACE_LINES)}, and cmdline.txt the serial console {SERIAL_CONSOLE}")
 
-    overlays = [line for line in lines if line in GADGET_OVERLAYS]
-    if not overlays:
-        raise Failure(f"config.txt has no {' or '.join(GADGET_OVERLAYS)} for every board, for the USB gadget: {lines}")
+    if GADGET_OVERLAY not in lines:
+        overlays = [line for line in lines if line.split(",")[0] == DWC2_OVERLAY]
+        raise Failure(f"config.txt has no {GADGET_OVERLAY} for the board, for the USB gadget: {overlays or 'no overlay'}")
     status = guest.output("sudo -n rpi-usb-gadget status")
     if "USB Gadget mode is on" not in status:
         raise Failure(f"`rpi-usb-gadget status` does not say it is on: {status}")
-    modules = guest.output(f"cat {GADGET_MODULES}").split()
-    if "libcomposite" not in modules:
-        raise Failure(f"{GADGET_MODULES} does not load libcomposite: {modules}")
-    result = guest.run(f"systemctl is-enabled {' '.join(GADGET_UNITS)}")
-    states = result.stdout.split()
-    if states != ["enabled"] * len(GADGET_UNITS):
-        raise Failure(f"the USB gadget's units are not enabled: {dict(zip(GADGET_UNITS, states))} "
-                      f"{output_of(result) if result.returncode else ''}".rstrip())
-    say(f"ok: the USB gadget is on: `rpi-usb-gadget status` says so, config.txt has {overlays[0]}, {GADGET_MODULES} "
-        f"loads libcomposite, and {' and '.join(GADGET_UNITS)} are enabled")
+    modules = [name for name in guest.output(f"cat {GADGET_MODULES}").split() if name in GADGET_KERNEL_MODULES]
+    if not modules:
+        raise Failure(f"{GADGET_MODULES} loads no gadget module ({' or '.join(GADGET_KERNEL_MODULES)})")
+    units = dict(
+        line.split()[:2] for line in guest.output(
+            f"systemctl list-unit-files --no-legend --plain '{GADGET_UNITS}'").splitlines() if line.strip()
+    )
+    if GADGET_ICS_UNIT not in units:
+        raise Failure(f"the image has no {GADGET_ICS_UNIT}: {units}")
+    disabled = {unit: state for unit, state in units.items() if state != "enabled"}
+    if disabled:
+        raise Failure(f"the USB gadget's units are not all enabled: {disabled}")
+    say(f"ok: the USB gadget is on: `rpi-usb-gadget status` says so, config.txt has {GADGET_OVERLAY}, "
+        f"{GADGET_MODULES} loads {', '.join(modules)}, and {', '.join(sorted(units))} enabled")
 
 
 # ------------------------------------------------------------- the test
@@ -970,8 +990,8 @@ def prepare(options, work, limits):
         already = rpi_section_lines(config_txt)
         if already:
             raise Failure(f"the image's config.txt already has {', '.join(already)}")
-        say(f"ok: the image's config.txt has none of {', '.join(INTERFACE_LINES)} and no {GADGET_OVERLAYS[0]} overlay "
-            "for every board")
+        say(f"ok: the image's config.txt has, for the board, none of {', '.join(INTERFACE_LINES)} and no "
+            f"{DWC2_OVERLAY} overlay")
     for name, content in seed(public_key, options.passwordless_sudo, options.interfaces).items():
         (work / name).write_text(content, encoding="utf-8")
         image.write(work / name, name)

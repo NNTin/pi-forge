@@ -173,8 +173,10 @@ def healthy_guest(sudo):
         answer(r"^cat /boot/firmware/cmdline\.txt$", RESTARTED_CMDLINE),
         answer(r"^sudo -n rpi-usb-gadget status$",
                "\x1b[33mUSB Gadget mode is on\x1b[0m\n:: NetworkManager:\n  iface:        usb0\n"),
-        answer(r"^cat /etc/modules-load\.d/usb-gadget\.conf$", "libcomposite\n"),
-        answer(r"^systemctl is-enabled rpi-usb-gadget\.service rpi-usb-gadget-ics\.service$", "enabled\nenabled\n"),
+        # rpi-usb-gadget 1.0.6, the trixie package: g_ether and the ICS watcher.
+        answer(r"^cat /etc/modules-load\.d/usb-gadget\.conf$", "g_ether\n"),
+        answer(r"^systemctl list-unit-files --no-legend --plain 'rpi-usb-gadget\*\.service'$",
+               "rpi-usb-gadget-ics.service enabled enabled\n"),
     ]
 
 
@@ -249,13 +251,20 @@ class PureFunctionsTest(unittest.TestCase):
             "dtparam=i2c_arm=on", "dtparam=spi=on", "dtoverlay=w1-gpio", "enable_uart=1",
             "dtoverlay=dwc2,dr_mode=peripheral",
         ])
-        # Commented out, another overlay, a host mode, or a line for another
-        # board is not the rpi: section's.
+        # Commented out, another overlay, or a line for another board is not
+        # the rpi: section's; any mode of the USB controller's overlay is.
         self.assertEqual(
-            boot_test.rpi_section_lines("#enable_uart=1\ndtoverlay=dwc2x\ndtoverlay=dwc2,dr_mode=host\n dtoverlay=dwc2 \n"
-                                        "[pi5]\nenable_uart=1\n[all]\ndtparam=spi=on\n"),
-            ["dtoverlay=dwc2", "dtparam=spi=on"],
+            boot_test.rpi_section_lines("#enable_uart=1\ndtoverlay=dwc2x\n dtoverlay=dwc2 \n"
+                                        "[pi5]\nenable_uart=1\n[all]\ndtparam=spi=on\ndtoverlay=dwc2,dr_mode=host\n"),
+            ["dtoverlay=dwc2", "dtparam=spi=on", "dtoverlay=dwc2,dr_mode=host"],
         )
+
+    def test_config_txt_is_read_for_the_emulated_board_as_its_firmware_reads_it(self):
+        # Before any filter, [all] and [pi3] apply to a Pi 3 Model B; [cm5],
+        # [pi4] and [pi5] do not. Filters are matched in any case.
+        config = ("enable_uart=1\n[cm5]\ndtoverlay=dwc2,dr_mode=host\n[pi4]\ndtparam=spi=on\n[PI3]\n"
+                  "dtoverlay=w1-gpio\n[pi5]\ndtparam=i2c_arm=on\n[all]\narm_64bit=1\n")
+        self.assertEqual(boot_test.config_lines(config), ["enable_uart=1", "dtoverlay=w1-gpio", "arm_64bit=1"])
 
     def test_no_credential_is_in_the_script(self):
         # The key pair is made for each boot (AGENTS.md).
@@ -574,8 +583,8 @@ class BootTest(FakeMachineCase):
     def test_every_interface_and_the_usb_gadget_pass(self):
         output = self.boot_interfaces(variant="emeet")
         for line in (
-            "ok: the image's config.txt has none of dtparam=i2c_arm=on, dtparam=spi=on, dtoverlay=w1-gpio, "
-            "enable_uart=1 and no dtoverlay=dwc2 overlay for every board",
+            "ok: the image's config.txt has, for the board, none of dtparam=i2c_arm=on, dtparam=spi=on, "
+            "dtoverlay=w1-gpio, enable_uart=1 and no dtoverlay=dwc2 overlay",
             "ok: wrote user-data and network-config as Raspberry Pi Imager does: user imager-test, hostname "
             "imager-firstboot, passwordless sudo on, every interface, serial Console & Hardware and the USB gadget",
             "ok: the first boot restarted the guest ('reboot: Restarting system', QEMU ended with exit code 0)",
@@ -584,8 +593,8 @@ class BootTest(FakeMachineCase):
             "ok: config.txt has dtparam=i2c_arm=on, dtparam=spi=on, dtoverlay=w1-gpio, enable_uart=1, and "
             "cmdline.txt the serial console console=serial0,115200",
             "ok: the USB gadget is on: `rpi-usb-gadget status` says so, config.txt has "
-            "dtoverlay=dwc2,dr_mode=peripheral, /etc/modules-load.d/usb-gadget.conf loads libcomposite, and "
-            "rpi-usb-gadget.service and rpi-usb-gadget-ics.service are enabled",
+            "dtoverlay=dwc2,dr_mode=peripheral, /etc/modules-load.d/usb-gadget.conf loads g_ether, and "
+            "rpi-usb-gadget-ics.service enabled",
             # The other checks run after the restart as in any boot.
             "ok: passwordless sudo is on, and `sudo -n` runs as root",
             "ok: one emeet-pixyd runs, as pixy",
@@ -619,6 +628,30 @@ class BootTest(FakeMachineCase):
             times = boot_test.boot_test(options, QUICK, self.work)
         self.assert_qemu_stopped()
         self.assertEqual(list(times), ["prepare", "boot until the restart", "boot", "checks"])
+
+    def test_the_usb_gadget_of_rpi_usb_gadget_1_1(self):
+        # A configfs gadget (libcomposite) and a unit of its own.
+        output = self.boot_interfaces(guest=[
+            answer(r"^cat /etc/modules-load\.d/usb-gadget\.conf$", "libcomposite\n"),
+            answer(r"^systemctl list-unit-files ", "rpi-usb-gadget-ics.service enabled enabled\n"
+                                                   "rpi-usb-gadget.service enabled enabled\n"),
+        ])
+        self.assertIn("/etc/modules-load.d/usb-gadget.conf loads libcomposite, and rpi-usb-gadget-ics.service, "
+                      "rpi-usb-gadget.service enabled", output)
+
+    def test_a_host_mode_of_the_usb_controller_for_another_board_is_no_gadget(self):
+        # The image's config.txt (CONFIG) has dtoverlay=dwc2,dr_mode=host
+        # under [cm5]: it doesn't apply to the board, so the test boots.
+        self.assertIn("[cm5]\ndtoverlay=dwc2,dr_mode=host\n", CONFIG)
+        self.assertIn("ok: the first boot restarted the guest", self.boot_interfaces())
+
+    def test_a_host_mode_of_the_usb_controller_for_every_board_fails_before_it_boots(self):
+        self.scenario["boot_files"]["config.txt"] = CONFIG + "dtoverlay=dwc2,dr_mode=host\n"  # under [all]
+        self.scenario["qemu"] = {"exit": None, "restart": RESTART}
+        with self.assertRaises(Failure) as raised:
+            self.boot(interfaces=True)
+        self.assertEqual(str(raised.exception), "the image's config.txt already has dtoverlay=dwc2,dr_mode=host")
+        self.assertFalse((self.state / "qemu-arguments").exists())
 
     def test_an_image_whose_config_txt_has_the_rpi_section_already_fails_before_it_boots(self):
         for line in ("enable_uart=1", "dtoverlay=dwc2"):
@@ -661,15 +694,21 @@ class BootTest(FakeMachineCase):
              "cmdline.txt has no serial console console=serial0,115200: console=tty1 root=PARTUUID=2c066f07-02 "
              "rootwait"),
             ([answer(r"^cat /boot/firmware/config\.txt$", CONFIG + "\n".join(boot_test.INTERFACE_LINES))],
-             "config.txt has no dtoverlay=dwc2 or dtoverlay=dwc2,dr_mode=peripheral for every board, for the USB "
-             "gadget"),
+             "config.txt has no dtoverlay=dwc2,dr_mode=peripheral for the board, for the USB gadget: no overlay"),
+            # Only the Compute Module 5's host mode, which is not for the board.
+            ([answer(r"^cat /boot/firmware/config\.txt$", RESTARTED_CONFIG.replace(
+                "dtoverlay=dwc2,dr_mode=peripheral\n", "[cm5]\ndtoverlay=dwc2,dr_mode=peripheral\n"))],
+             "config.txt has no dtoverlay=dwc2,dr_mode=peripheral for the board, for the USB gadget: no overlay"),
             ([answer(r"^sudo -n rpi-usb-gadget status$", "USB Gadget mode is off\n")],
              "`rpi-usb-gadget status` does not say it is on: USB Gadget mode is off"),
             ([answer(r"^cat /etc/modules-load\.d/usb-gadget\.conf$", code=1, stderr="No such file or directory\n")],
              "`cat /etc/modules-load.d/usb-gadget.conf` failed in the guest with exit code 1"),
-            ([answer(r"^systemctl is-enabled rpi-usb-gadget", "enabled\ndisabled\n", code=1)],
-             "the USB gadget's units are not enabled: {'rpi-usb-gadget.service': 'enabled', "
-             "'rpi-usb-gadget-ics.service': 'disabled'}"),
+            ([answer(r"^cat /etc/modules-load\.d/usb-gadget\.conf$", "i2c-dev\n")],
+             "/etc/modules-load.d/usb-gadget.conf loads no gadget module (g_ether or libcomposite)"),
+            ([answer(r"^systemctl list-unit-files ", "rpi-usb-gadget-ics.service disabled enabled\n"
+                                                     "rpi-usb-gadget.service enabled enabled\n")],
+             "the USB gadget's units are not all enabled: {'rpi-usb-gadget-ics.service': 'disabled'}"),
+            ([answer(r"^systemctl list-unit-files ", "")], "the image has no rpi-usb-gadget-ics.service: {}"),
         ):
             with self.subTest(message=message):
                 with self.assertRaises(Failure) as raised:

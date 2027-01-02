@@ -302,8 +302,12 @@ in over SSH with that key and checks, as the login user:
   `get_serial_cons` and `get_serial_hw`, the lines `dtparam=i2c_arm=on`,
   `dtparam=spi=on`, `dtoverlay=w1-gpio` and `enable_uart=1` in `config.txt`,
   `console=serial0,115200` in `cmdline.txt`, and the USB gadget: `rpi-usb-gadget
-  status`, its `dtoverlay=dwc2` overlay, `libcomposite` in its module list and
-  its two units enabled. It doesn't check that the board has those buses: the
+  status`, its `dtoverlay=dwc2,dr_mode=peripheral`, its gadget module in its
+  module list (`g_ether` in 1.0.6, trixie's package, `libcomposite` from 1.1.0)
+  and its units enabled. `config.txt` is read as the emulated board's firmware
+  reads it: lines before any filter or under `[all]` or `[pi3]`, not, for
+  example, the Compute Module 5's `dtoverlay=dwc2,dr_mode=host` under `[cm5]`.
+  It doesn't check that the board has those buses: the
   script passes the device tree without the overlays `config.txt` names, and the
   emulated Pi 3 Model B has no USB device controller (`cc_raspberry_pi` forces
   `rpi-usb-gadget` on for any board).
