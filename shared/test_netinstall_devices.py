@@ -895,6 +895,28 @@ class MergeEverySetting(unittest.TestCase):
         self.assertEqual(self.refused(device, wifi={"open": True, "password": "another-passphrase"}),
                          [f"rollout {MAC}: wifi.open: an open network has no passphrase; leave out password or open"])
 
+    def test_another_network_takes_nothing_of_the_devices_own(self):
+        # A device on a hidden WPA3-only network, moved to another network
+        # by a rollout as the control page writes it (ssid, password,
+        # country): it gets neither flag, nor the old passphrase.
+        device = on_device()
+        self.assertEqual((device.wifi.hidden, device.wifi.wpa3_only), (True, True))
+        for wifi, password in (({"ssid": "Another network", "password": "another-passphrase", "country": "DE"},
+                                "another-passphrase"),
+                               ({"ssid": "Another network", "password": "0123456789abcdef" * 4, "country": "DE"},
+                                "0123456789abcdef" * 4),
+                               ({"ssid": "Another network", "country": "DE"}, "")):
+            with self.subTest(password=password):
+                merged = self.merge(device, wifi=wifi).wifi
+                self.assertEqual(merged, nd.Wifi(ssid="Another network", country="DE", password=password))
+                self.assertNotIn("key-management: sae", self.merge(device, wifi=wifi).cloud_init()["network-config"])
+        # Given for the new network, they are set; on the device's own, they stay.
+        merged = self.merge(device, wifi={"ssid": "Another network", "password": "another-passphrase",
+                                          "hidden": True, "wpa3_only": True}).wifi
+        self.assertEqual((merged.hidden, merged.wpa3_only), (True, True))
+        self.assertEqual(self.merge(device, wifi={"ssid": SSID, "country": "NL"}).wifi,
+                         dataclasses.replace(device.wifi, country="NL"))
+
     def test_the_merged_settings_are_checked_as_devices_yaml(self):
         nixos = nd.load(document())[MAC]
         self.assertEqual(self.refused(nixos, image="pi-forge-nixos-ao-rpi4", interfaces={"i2c": True}), [

@@ -609,8 +609,9 @@ field in `devices.yaml` (`ROLLOUT_OPTIONAL_FIELDS`: `hostname`, `timezone`, `key
   `ssh.enabled` false is SSH off, an interface `false` or `null` is off, `passwordless_sudo` `null` is off, and `null`
   removes a value such as `timezone` or `user.password_hash`.
 
-A rollout's `wifi.ssid` keeps the device's passphrase only for the device's own network; a network without a passphrase
-is open, as in the settings, and `wifi.open: true` says so explicitly. The rollouts of before, with `image`, `channel`,
+A rollout's `wifi.ssid` keeps the device's passphrase, `hidden` and `wpa3_only` only for the device's own network:
+another network gets them only from the rollout. A network without a passphrase is open, as in the settings, and
+`wifi.open: true` says so explicitly. The rollouts of before, with `image`, `channel`,
 `install_token` and `wifi` only, stay valid and mean what they meant, but for an open network on the device's own SSID,
 which now keeps its passphrase. A value may hold up to 16 SSH keys: `MAX_VALUE` is 20 KiB, and a larger rollout is
 `invalid`.

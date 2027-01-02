@@ -1060,6 +1060,11 @@ def _set(raw, path, value):
         raw.setdefault(top, {})[leaf] = value
 
 
+# The fields of devices.yaml's wifi that are a network's own, which a rollout
+# to another network does not take from the device's.
+_NETWORK_FIELDS = ("password", "hidden", "wpa3_only")
+
+
 def _overlay(raw, device, given, where, errors):
     """raw with the rollout's settings: a value sets a field; null turns it
     off: false for a boolean, the first choice (disabled) for a choice, and
@@ -1074,13 +1079,19 @@ def _overlay(raw, device, given, where, errors):
             errors.append(f"{where}: wifi: no Wi-Fi (wifi.ssid null) takes no other Wi-Fi field")
         raw.pop("wifi", None)
     wifi = raw.get("wifi")
-    if wifi is not None and "wifi.password" not in given:
-        # The device's passphrase is kept for its own network only, and an
-        # open network has none.
-        ssid = given.get("wifi.ssid")
-        another_network = ssid is not None and (device.wifi is None or ssid != device.wifi.ssid)
-        if another_network or given.get("wifi.open") is True:
-            wifi.pop("password", None)
+    if wifi is None:
+        return
+    # What belongs to the device's own network, its passphrase and whether it
+    # is hidden or WPA3-only, is kept for that network only; an open network
+    # has no passphrase.
+    ssid = given.get("wifi.ssid")
+    another_network = ssid is not None and (device.wifi is None or ssid != device.wifi.ssid)
+    if another_network:
+        for leaf in _NETWORK_FIELDS:
+            if f"wifi.{leaf}" not in given:
+                wifi.pop(leaf, None)
+    if given.get("wifi.open") is True and "wifi.password" not in given:
+        wifi.pop("password", None)
 
 
 def merge_rollout(device, values, capabilities=None):
@@ -1089,8 +1100,9 @@ def merge_rollout(device, values, capabilities=None):
 
     A setting the rollout leaves out keeps the device's value; a value sets
     it; false, disabled or null turns it off. A rollout's wifi.ssid keeps
-    the device's passphrase only when it is the device's own network, and a
-    wifi without a passphrase is open, as in devices.yaml. The merged
+    the device's passphrase, hidden and wpa3_only only when it is the
+    device's own network, and a wifi without a passphrase is open, as in
+    devices.yaml. The merged
     settings are checked as devices.yaml's are. Errors never hold a value of
     the rollout, nor the name of a field it should not have."""
     where = f"rollout {device.key}"
