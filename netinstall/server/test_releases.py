@@ -1,17 +1,38 @@
 """releases: channel resolution against a fake GitHub."""
 import hashlib
+import json
+from pathlib import Path
+import sys
 import threading
 import unittest
 
-import fake_services
-from releases import COMMIT_RETRY, PER_PAGE, GitHub, ReleaseError, Releases, list_releases, parse_sums, select_latest
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "shared"))
+
+import fake_services  # noqa: E402
+import netinstall_devices  # noqa: E402
+from releases import (  # noqa: E402
+    COMMIT_RETRY, PER_PAGE, PI4_TAG, GitHub, ReleaseError, Releases, list_releases, parse_sums, select_latest,
+)
 
 NIXOS = "pi-forge-nixos-ao-rpi4.img.xz"
 RASPIOS = "pi-forge-ao.img.xz"
 
 
+NIXOS_MANIFEST = "pi-forge-nixos.rpi-imager-manifest"
+
+
 def images(tag):
     return {name: f"{tag}:{name}".encode() * 100 for name in (NIXOS, RASPIOS)}
+
+
+def edit_manifest(release, manifest, change):
+    """Change the release's manifest with change(its JSON), and its SHA256SUMS to match."""
+    value = json.loads(release.assets[manifest])
+    change(value)
+    release.assets[manifest] = json.dumps(value).encode()
+    release.assets["SHA256SUMS"] = "".join(
+        f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in release.assets.items()
+        if name != "SHA256SUMS").encode()
 
 
 class ReleasesTest(unittest.TestCase):
@@ -26,7 +47,9 @@ class ReleasesTest(unittest.TestCase):
         server = fake_services.start(self.fakes)
         self.addCleanup(fake_services.stop, server)
         self.now = 0
-        self.releases = Releases(GitHub(self.fakes.base_url, "NNTin/pi-forge"), ttl=300, clock=lambda: self.now)
+        self.logs = []
+        self.releases = Releases(GitHub(self.fakes.base_url, "NNTin/pi-forge"), ttl=300, clock=lambda: self.now,
+                                 log=lambda event, **fields: self.logs.append({"event": event, **fields}))
 
     def image(self, channel, name=NIXOS, init_format="cloudinit"):
         return self.releases.image(channel, name, init_format)
@@ -179,6 +202,70 @@ class ReleasesTest(unittest.TestCase):
         with self.assertRaises(ReleaseError) as error:
             self.image("v0.3.1")
         self.assertIn("does not list", str(error.exception))
+
+    def test_what_the_check_needs_of_the_manifest(self):
+        # pi-forge#116: the entry's capabilities and release_date, and the
+        # Pi 4's device capabilities, as create-imager-manifest.py declares them.
+        declared = netinstall_devices.declared_capabilities()
+        for name, init_format in ((NIXOS, "cloudinit"), (RASPIOS, "cloudinit-rpi")):
+            with self.subTest(init_format=init_format):
+                image = self.image("v0.3.1", name, init_format)
+                self.assertEqual(image.os_capabilities, declared.os[init_format])
+                self.assertEqual(image.device_capabilities, declared.device)
+                self.assertEqual(image.release_date, "2026-12-29")
+        self.assertIn("user_required", self.image("v0.3.1").os_capabilities)
+        self.assertNotIn("i2c", self.image("v0.3.1").os_capabilities)
+        self.assertEqual(self.logs, [])
+
+    def test_the_pi4_tag_is_that_of_the_manifest_script(self):
+        self.assertEqual(PI4_TAG, fake_services.MANIFEST.BOARDS["rpi4"][2])
+
+    def test_an_older_manifest_has_no_capabilities(self):
+        self.fakes.releases[0] = fake_services.pi_forge_release("v0.3.0", images("v0.3.0"), "2026-12-22T10:39:01Z",
+                                                                id=3, legacy=True)
+        image = self.image("v0.3.0")
+        self.assertEqual((image.os_capabilities, image.device_capabilities, image.release_date), ((), (), ""))
+
+    def test_a_manifest_the_server_cannot_read_is_no_image(self):
+        def pi4(value):
+            return next(device for device in value["imager"]["devices"] if PI4_TAG in device["tags"])
+
+        for change, problem in (
+            (lambda value: value["os_list"][0].update(capabilities="user_required"), "capabilities that are not"),
+            (lambda value: value["os_list"][0].update(capabilities=[1]), "capabilities that are not"),
+            (lambda value: value["os_list"][0].update(release_date=20261229), "release_date that is not"),
+            (lambda value: pi4(value).update(capabilities={"i2c": True}), "capabilities that are not"),
+            (lambda value: value["imager"].update(devices={}), "imager.devices that are not a list"),
+            (lambda value: value["imager"]["devices"].append(dict(pi4(value))), "more than one"),
+        ):
+            with self.subTest(problem=problem):
+                release = fake_services.pi_forge_release("v0.3.1", images("v0.3.1"), "2026-12-29T13:34:59Z", id=4)
+                edit_manifest(release, NIXOS_MANIFEST, change)
+                self.fakes.releases[1] = release
+                self.now += 301
+                with self.assertRaises(ReleaseError) as error:
+                    self.image("v0.3.1")
+                self.assertIn(problem, str(error.exception))
+                self.assertFalse(error.exception.transient)
+                # The other family's manifest is fine.
+                self.assertEqual(self.image("v0.3.1", RASPIOS, "cloudinit-rpi").tag, "v0.3.1")
+
+    def test_an_unknown_capability_is_kept_and_logged_once_per_release(self):
+        release = fake_services.pi_forge_release(
+            "nightly", images("nightly"), "2026-12-30T03:00:00Z", id=5,
+            os_capabilities={"cloudinit": ["user_required", "Teleport "]}, device_capabilities=["i2c", "warp"])
+        self.fakes.releases[2] = release
+        image = self.image("nightly")
+        self.assertEqual((image.os_capabilities, image.device_capabilities), (("user_required", "Teleport "),
+                                                                             ("i2c", "warp")))
+        self.assertEqual(self.logs, [
+            {"event": "capability-unknown", "release": "nightly", "side": "os", "capability": "teleport"},
+            {"event": "capability-unknown", "release": "nightly", "side": "device", "capability": "warp"},
+        ])
+        # Read again after the TTL: not logged again.
+        self.now += 301
+        self.image("nightly")
+        self.assertEqual(len(self.logs), 2)
 
     def test_github_unreachable_is_transient(self):
         releases = Releases(GitHub("http://127.0.0.1:9", "NNTin/pi-forge", timeout=2))

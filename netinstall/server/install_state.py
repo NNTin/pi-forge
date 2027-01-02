@@ -29,6 +29,11 @@ report. Entries without install, from older servers, are still valid; so
 is a done report for an attempt the record has no install of, which stores
 only finished.
 
+refused, when present, holds why the server last refused the install of
+the device's settings with this token: the release its channel resolved to
+doesn't allow them (pi-forge#116). The errors name fields and the release,
+never a value; the next install handed out, or done, clears them.
+
 proof_sha256 is the SHA-256 of the enrollment proof that the last attempt
 handed the device's agent, when its settings enable the agent; it is gone
 once the agent used it, or with the next attempt. The proof itself is in
@@ -49,6 +54,10 @@ A device's settings are those of the device settings, or, while the control
 page's rollout for it applies, those with the rollout's image, channel and
 install_token (rollouts); the rollout's state is in the record too, under
 <key>.rollout.
+
+Before the server hands out an install, it checks the settings against the
+release it resolved (netinstall_devices.release_problems): a rollout when
+it arms, and every install when GET /install hands it out (pi-forge#116).
 """
 from dataclasses import dataclass, replace
 import hashlib
@@ -61,6 +70,7 @@ import time
 
 from kube_api import Conflict, KubernetesError
 import netinstall_devices
+from releases import ReleaseError
 import rollouts
 from rollouts import RolloutState
 
@@ -68,6 +78,12 @@ MAX_ATTEMPTS = 3
 # A last attempt that has not reported after this many seconds is over: its
 # rollout failed. The server forgets running attempts when it restarts.
 LAST_ATTEMPT_TIMEOUT = 2 * 3600
+# A rollout whose release the server could not reach is checked again after
+# this many seconds, and one its release doesn't allow after RELEASE_RECHECK,
+# the time the server keeps a release: GitHub's API allows 60 requests an
+# hour without credentials, which rounds every few seconds would spend.
+RELEASE_RETRY = 60
+RELEASE_RECHECK = 300
 _MAC = re.compile(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}")
 _KEY = re.compile(r"[0-9a-f]{2}(-[0-9a-f]{2}){5}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -149,9 +165,11 @@ class Entry:
     install: Install = None
     # Empty: no enrollment proof is waiting.
     proof_sha256: str = ""
+    # Why the release refused the settings' last install, if it did.
+    refused: tuple = ()
 
     REQUIRED = ("token_sha256", "attempts", "done")
-    OPTIONAL = ("install", "proof_sha256")
+    OPTIONAL = ("install", "proof_sha256", "refused")
 
     def to_text(self):
         value = {"token_sha256": self.token_sha256, "attempts": self.attempts, "done": self.done}
@@ -159,6 +177,8 @@ class Entry:
             value["install"] = self.install.to_json()
         if self.proof_sha256:
             value["proof_sha256"] = self.proof_sha256
+        if self.refused:
+            value["refused"] = list(self.refused)
         return json.dumps(value, sort_keys=True)
 
     @classmethod
@@ -179,7 +199,10 @@ class Entry:
         proof = value.get("proof_sha256", "")
         if not isinstance(proof, str) or (proof and not _SHA256.fullmatch(proof)):
             raise ValueError("proof_sha256 is not a SHA-256")
-        return cls(digest, attempts, done, install, proof)
+        refused = value.get("refused", [])
+        if not isinstance(refused, list) or not all(isinstance(error, str) for error in refused):
+            raise ValueError("refused is not a list of texts")
+        return cls(digest, attempts, done, install, proof, tuple(refused))
 
 
 class InstallRecord:
@@ -286,10 +309,20 @@ class Installs:
     out its install, then done or failed; superseded when the device
     settings got a new token, invalid while the merged settings are not
     valid.
+
+    A rollout arms, as a new one or from invalid, only once the release
+    its channel resolves to allows its merged settings: check_releases
+    resolves the releases that rollouts wait for, without holding the lock,
+    and the next sync applies what it found. A release that doesn't allow
+    them makes the rollout invalid, and it is checked again after
+    RELEASE_RECHECK seconds; one the server can't reach yet leaves it as it
+    is (the page shows a new one as requested), and is tried again after
+    RELEASE_RETRY seconds. releases resolves a channel's image
+    (releases.Releases.image).
     """
 
-    def __init__(self, record, hosts, log, clock=time.time):
-        self.record, self.hosts, self.log, self.clock = record, hosts, log, clock
+    def __init__(self, record, hosts, log, releases, clock=time.time):
+        self.record, self.hosts, self.log, self.releases, self.clock = record, hosts, log, releases, clock
         # The device settings, and the rollouts: None until they are read.
         self.settings = {}
         self.rollouts = None
@@ -298,6 +331,15 @@ class Installs:
         # (token SHA-256, image SHA-256, start by clock) of each device's last attempt.
         self.handed = {}
         self.ignored = set()
+        # The merged settings of each rollout that waits for its release's
+        # check, and what check_releases found, for the sync it runs.
+        self.awaiting = {}
+        self.release_checks = {}
+        # (the merged settings, when to check them again) of each rollout
+        # whose release was unreachable or didn't allow them, and why the
+        # server couldn't reach it, by device.
+        self.next_check = {}
+        self.waiting = {}
         self.lock = threading.RLock()
 
     # ------------------------------------------------------------ inputs
@@ -331,6 +373,9 @@ class Installs:
                 for mac in sorted(set(self.record.rollouts) - set(self.rollouts)):
                     # Removed: the device has its settings again.
                     self._set_rollout(mac, None)
+                for mac in set(self.next_check) - set(self.rollouts):
+                    self.next_check.pop(mac)
+                    self.waiting.pop(mac, None)
                 for mac, rollout in sorted(self.rollouts.items()):
                     self._sync_rollout(mac, rollout)
                 self._derive()
@@ -366,34 +411,139 @@ class Installs:
             # The device settings won.
             self._set_rollout(mac, replace(recorded, state=rollouts.SUPERSEDED, errors=()))
             return
-        errors = tuple(self._rollout_errors(mac, device, rollout))
+        merged, errors = self._rollout_errors(mac, device, rollout)
+        errors = tuple(errors)
+        arming = not errors and (not same or recorded.state == rollouts.INVALID)
+        if arming:
+            # It would arm: only if the release it installs allows it.
+            errors = self._release_check(mac, merged)
+            if errors is None:
+                return
         if not same:
             state = rollouts.INVALID if errors else rollouts.ARMED
-            self._set_rollout(mac, RolloutState(rollout.identity, secret_digest, state, errors))
+            written = self._set_rollout(mac, RolloutState(rollout.identity, secret_digest, state, errors))
         elif errors and (recorded.state != rollouts.INVALID or recorded.errors != errors):
-            self._set_rollout(mac, replace(recorded, state=rollouts.INVALID, errors=errors))
+            written = self._set_rollout(mac, replace(recorded, state=rollouts.INVALID, errors=errors))
         elif not errors and recorded.state == rollouts.INVALID:
-            self._set_rollout(mac, replace(recorded, state=rollouts.ARMED, errors=()))
+            written = self._set_rollout(mac, replace(recorded, state=rollouts.ARMED, errors=()))
+        else:
+            written = True
+        if arming and (errors or not written):
+            # Still not armed: the next round checks its release again.
+            self.awaiting[mac] = merged
 
     def _rollout_errors(self, mac, device, rollout):
-        """Why the rollout's merged settings are not valid, as the device
-        settings' check would say: its fields, and a token or a hostname
-        that another device's settings or rollout has too."""
+        """(the rollout's merged settings or None, why they are not valid),
+        as the device settings' check would say: its fields, and a token or
+        a hostname that another device's settings or rollout has too."""
         if rollout.too_large:
-            return [f"rollout {mac}: is larger than {rollouts.MAX_VALUE} bytes; it may hold at most "
-                    f"{netinstall_devices.MAX_SSH_KEYS} SSH keys"]
+            return None, [f"rollout {mac}: is larger than {rollouts.MAX_VALUE} bytes; it may hold at most "
+                          f"{netinstall_devices.MAX_SSH_KEYS} SSH keys"]
         try:
             merged = netinstall_devices.merge_rollout(device, rollout.values)
         except netinstall_devices.SchemaError as error:
-            return error.errors
+            return None, error.errors
         conflicts = netinstall_devices.rollout_conflicts(
             mac, merged, self.settings, {key: other.values for key, other in (self.rollouts or {}).items()})
         if conflicts:
-            return conflicts
+            return merged, conflicts
         if merged.install_token == device.install_token:
             # The device's entry would count as the rollout's install.
-            return [f"rollout {mac}: install_token: the same value as the device settings' own; use a new one"]
-        return []
+            return merged, [f"rollout {mac}: install_token: the same value as the device settings' own; use a new one"]
+        return merged, []
+
+    def _release_check(self, mac, merged):
+        """The errors check_releases found for the rollout's merged
+        settings, () when their release allows them; None while it has not
+        checked them, and then they wait for it."""
+        found = self.release_checks.get(mac)
+        if found is not None and found[0] == merged:
+            return found[1]
+        self.awaiting[mac] = merged
+        return None
+
+    def check_releases(self):
+        """Check the rollouts that wait to arm against the releases their
+        channels resolve to, then sync. The releases are resolved without
+        the lock: reading one may take GitHub a while."""
+        with self.lock:
+            now = self.clock()
+            due = {mac: merged for mac, merged in self.awaiting.items() if self._due(mac, merged, now)}
+            self.awaiting = {}
+        found, unreachable = {}, {}
+        for mac, merged in sorted(due.items()):
+            try:
+                image = self.releases.image(merged.channel, merged.image.asset, merged.image.init_format)
+            except ReleaseError as error:
+                if error.transient:
+                    unreachable[mac] = str(error)
+                    continue
+                found[mac] = (merged, (f"rollout {mac}: image: {merged.image.name} ({merged.channel}): {error}",))
+                continue
+            found[mac] = (merged, tuple(f"rollout {mac}: {problem}"
+                                        for problem in netinstall_devices.release_problems(merged, image)))
+        with self.lock:
+            for mac, reason in unreachable.items():
+                self.next_check[mac] = (due[mac], now + RELEASE_RETRY)
+                if self.waiting.get(mac) != reason:
+                    self.log("rollout-waiting", device=mac, reason=reason)
+                self.waiting[mac] = reason
+            for mac, (merged, errors) in found.items():
+                self.waiting.pop(mac, None)
+                if errors:
+                    self.next_check[mac] = (merged, now + RELEASE_RECHECK)
+                else:
+                    self.next_check.pop(mac, None)
+            # What was found applies to this sync only: a later one checks
+            # the release again.
+            self.release_checks = found
+            try:
+                self.sync()
+            finally:
+                self.release_checks = {}
+
+    def _due(self, mac, merged, now):
+        """Whether to check the rollout's release now: not while the server
+        waits to check these settings again."""
+        waiting = self.next_check.get(mac)
+        return waiting is None or waiting[0] != merged or waiting[1] <= now
+
+    def refuse(self, mac, device, image, problems):
+        """Record that the install of the settings begin returned was
+        refused, since the release image it resolved to doesn't allow them
+        (problems, from netinstall_devices.release_problems): the rollout
+        that applies becomes invalid, or the device settings' record entry
+        holds the errors, for the page. Log install-refused; the errors.
+        A record that can't be written is logged: the install is refused
+        all the same."""
+        with self.lock:
+            current = self.devices.get(mac)
+            unchanged = current is not None and current.install_token == device.install_token
+            if self._applies(mac):
+                errors = tuple(f"rollout {mac}: {problem}" for problem in problems)
+                if unchanged:
+                    recorded = self.record.rollouts[mac]
+                    self._set_rollout(mac, replace(recorded, state=rollouts.INVALID, errors=errors))
+            else:
+                errors = tuple(f"device {mac}: {problem}" for problem in problems)
+                digest = token_sha256(device.install_token)
+
+                def refused(entry):
+                    if entry is None or entry.token_sha256 != digest:
+                        return Entry(digest, refused=errors)
+                    return replace(entry, refused=errors)
+
+                if unchanged and (self.record.entries.get(mac) is None
+                                  or self.record.entries[mac].refused != errors):
+                    try:
+                        self.record.update(mac, refused)
+                    except KubernetesError as error:
+                        self.log("record-failed", device=mac, error=str(error))
+            self.log("install-refused", device=mac, image=device.image.name, channel=device.channel,
+                     release=image.tag, errors=list(errors))
+            self._derive()
+            self.refresh()
+            return errors
 
     def _running(self, mac):
         """Whether the device's last attempt may still report."""
@@ -539,7 +689,8 @@ class Installs:
             def attempt(entry):
                 if entry is None or entry.token_sha256 != digest:
                     return Entry(digest, attempts=1, install=install, proof_sha256=proof_sha256)
-                return replace(entry, attempts=entry.attempts + 1, install=install, proof_sha256=proof_sha256)
+                return replace(entry, attempts=entry.attempts + 1, install=install, proof_sha256=proof_sha256,
+                               refused=())
 
             entry = self._update(mac, attempt, self._rollout_progress(mac, rollouts.INSTALLING))
             self.handed[mac] = (digest, image.sha256, self.clock())
@@ -573,7 +724,8 @@ class Installs:
             def finish(entry):
                 if entry is None or entry.token_sha256 != digest:
                     return Entry(digest, attempts=1, done=True, install=Install(finished=finished))
-                return replace(entry, done=True, install=replace(entry.install or Install(), finished=finished))
+                return replace(entry, done=True, install=replace(entry.install or Install(), finished=finished),
+                               refused=())
 
             self._update(mac, finish, self._rollout_progress(mac, rollouts.DONE))
             self.refresh()

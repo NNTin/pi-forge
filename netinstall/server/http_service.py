@@ -13,6 +13,12 @@ that LAN only. Each request is one JSON line in the log, with the device's
 key (its MAC) or the agent's key fingerprint; no line holds a token, an
 enrollment proof, a password hash, a Wi-Fi passphrase or a key.
 
+Before it hands out an install, the service checks the device's settings
+against the release image it resolved (pi-forge#116): settings the release
+doesn't allow are no install (404), the device's rollout, if one applies,
+becomes invalid, and the errors are logged (install-refused) and kept in
+the record. The Pi then boots its own disk.
+
 When a device's settings enable the agent, its install adds the agent's
 configuration to user-data: this server's address and port, and a new
 one-time enrollment proof, whose SHA-256 the record keeps with the attempt.
@@ -27,6 +33,7 @@ from urllib.parse import parse_qs, urlsplit
 import agents
 from image_cache import CacheError
 from install_state import Refused, Unavailable, token_sha256
+import netinstall_devices
 from netinstall_devices import AgentEnrollment
 from releases import ReleaseError
 
@@ -68,6 +75,11 @@ class App:
             if error.transient:
                 raise Unavailable(str(error)) from None
             raise Refused(HTTPStatus.NOT_FOUND, f"{device.image.name} ({device.channel}): {error}") from None
+        problems = netinstall_devices.release_problems(device, image)
+        if problems:
+            errors = self.installs.refuse(mac, device, image, problems)
+            raise Refused(HTTPStatus.NOT_FOUND, f"{device.image.name} ({device.channel}): release {image.tag} doesn't "
+                                                f"allow the settings: {'; '.join(errors)}")
         self.cache.keep(self.wanted_images())
         try:
             self.cache.prepare(image)

@@ -11,6 +11,17 @@ extract_sha256 and extract_size of the Imager manifest that describes it.
 The manifests are checked against SHA256SUMS too. A channel's release is
 kept for TTL seconds, so that installs don't spend the API's rate limit.
 
+Each image also carries what the server checks a device's settings
+against before it arms a rollout or hands out an install (pi-forge#116):
+its manifest entry's init_format, OS capabilities and release_date, and the
+device capabilities of the Raspberry Pi 4's entry in the manifest's
+imager.devices. A manifest without them, as of the releases before
+pi-forge#114, gives no capabilities and no date. Capabilities that are not a
+list of names, or a date that is not a text, make the image one that cannot
+be installed: it can't be checked. A capability the registry
+(imager_settings) doesn't know is kept, offers nothing, and is logged once
+per release as capability-unknown.
+
 The commit of a release, for the install record, is its target_commitish
 when that is a commit, as images.yml sets it for nightly, and otherwise the
 commit its tag points to. When GitHub can't tell, the commit is unknown
@@ -28,6 +39,8 @@ import urllib.error
 from urllib.parse import quote, urlsplit
 import urllib.request
 
+import imager_settings
+
 SUMS = "SHA256SUMS"
 MANIFESTS = ("pi-forge.rpi-imager-manifest", "pi-forge-nixos.rpi-imager-manifest")
 IMAGE_SUFFIX = ".img.xz"
@@ -38,6 +51,9 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 _COMMIT = re.compile(r"[0-9a-f]{40}")
 PER_PAGE = 100
 MAX_PAGES = 10
+# The tag of the Raspberry Pi 4 in a manifest's imager.devices, as
+# shared/create-imager-manifest.py writes it (BOARDS).
+PI4_TAG = "pi4-64bit"
 
 
 class ReleaseError(Exception):
@@ -64,6 +80,12 @@ class ReleaseImage:
     extract_sha256: str
     extract_size: int
     init_format: str
+    # From the manifest entry: its OS capabilities and release_date, and the
+    # device capabilities of the Pi 4's imager.devices entry; empty when the
+    # manifest has none, as before pi-forge#114.
+    os_capabilities: tuple = ()
+    device_capabilities: tuple = ()
+    release_date: str = ""
 
 
 @dataclass(frozen=True)
@@ -175,9 +197,12 @@ class _Cached:
 class Releases:
     """Resolves channels to releases, and keeps each for ttl seconds."""
 
-    def __init__(self, github, ttl=300, clock=time.monotonic):
+    def __init__(self, github, ttl=300, clock=time.monotonic, log=None):
         self.github, self.ttl, self.clock = github, ttl, clock
+        self.log = log or (lambda event, **fields: None)
         self.cached = {}
+        # (tag, side, capability) of the unknown capabilities logged.
+        self.unknown_logged = set()
         self.lock = threading.Lock()
 
     def image(self, channel, name, init_format):
@@ -245,10 +270,13 @@ class Releases:
             if sums.get(manifest) != hashlib.sha256(manifest_data).hexdigest():
                 raise ReleaseError(f"{manifest} of release {tag} does not match its {SUMS}")
             try:
-                os_list = json.loads(manifest_data)["os_list"]
+                parsed = json.loads(manifest_data)
+                os_list = parsed["os_list"]
+                # None, as a manifest without imager.devices has: no devices.
+                devices = (parsed.get("imager") or {}).get("devices")
                 for entry in os_list:
-                    entries[_name(entry["url"])] = entry
-            except (ValueError, KeyError, TypeError):
+                    entries[_name(entry["url"])] = (entry, devices)
+            except (ValueError, KeyError, TypeError, AttributeError):
                 raise ReleaseError(f"{manifest} of release {tag} is not an Imager manifest") from None
 
         commit = self._commit(data)
@@ -259,9 +287,10 @@ class Releases:
             if not name.endswith(IMAGE_SUFFIX):
                 continue
             try:
-                images[name] = self._image(tag, commit, name, asset, sums, entries.get(name))
+                images[name] = self._image(tag, commit, name, asset, sums, *entries.get(name, (None, None)))
             except ReleaseError as error:
                 problems[name] = str(error)
+        self._log_unknown(tag, images.values())
         return Release(tag=tag, commit=commit, images=images, problems=problems), commit_failed
 
     def _commit(self, data):
@@ -281,8 +310,19 @@ class Releases:
         sha = commit.get("sha") if isinstance(commit, dict) else None
         return sha if isinstance(sha, str) and _COMMIT.fullmatch(sha) else ""
 
+    def _log_unknown(self, tag, images):
+        """Log each capability of the release's images that the registry
+        doesn't know, once per release."""
+        for image in images:
+            offer = imager_settings.offer(image.init_format, image.os_capabilities, image.device_capabilities)
+            for capability in offer.unknown_capabilities():
+                key = (tag, capability.side, capability.name)
+                if key not in self.unknown_logged:
+                    self.unknown_logged.add(key)
+                    self.log("capability-unknown", release=tag, side=capability.side, capability=capability.name)
+
     @staticmethod
-    def _image(tag, commit, name, asset, sums, entry):
+    def _image(tag, commit, name, asset, sums, entry, devices):
         if name not in sums:
             raise ReleaseError(f"{SUMS} of release {tag} does not list {name}")
         if entry is None:
@@ -300,7 +340,39 @@ class Releases:
             raise ReleaseError(f"the manifest and {SUMS} of release {tag} disagree on {name}")
         if entry.get("image_download_size", size) != size:
             raise ReleaseError(f"the manifest and GitHub disagree on the size of {name} of release {tag}")
+        init_format = entry.get("init_format", "")
+        if not isinstance(init_format, str):
+            raise ReleaseError(f"the manifest of release {tag} gives {name} an init_format that is not a text")
+        release_date = entry.get("release_date", "")
+        if not isinstance(release_date, str):
+            raise ReleaseError(f"the manifest of release {tag} gives {name} a release_date that is not a text")
         return ReleaseImage(
             tag=tag, commit=commit, name=name, url=asset["browser_download_url"], size=size, sha256=sums[name],
-            extract_sha256=extract_sha256, extract_size=extract_size, init_format=entry.get("init_format", ""),
+            extract_sha256=extract_sha256, extract_size=extract_size, init_format=init_format,
+            os_capabilities=_capabilities(entry.get("capabilities"), f"the manifest of release {tag} gives {name}"),
+            device_capabilities=_pi4_capabilities(tag, devices), release_date=release_date,
         )
+
+
+def _capabilities(value, where):
+    """The capabilities of a manifest's entry: () when it has none."""
+    if value is None:
+        return ()
+    if not isinstance(value, list) or not all(isinstance(name, str) for name in value):
+        raise ReleaseError(f"{where} capabilities that are not a list of names")
+    return tuple(value)
+
+
+def _pi4_capabilities(tag, devices):
+    """The device capabilities of the Raspberry Pi 4's imager.devices entry:
+    () when the manifest has no such entry, or it has none."""
+    where = f"the manifest of release {tag} gives the Raspberry Pi 4"
+    if devices is None:
+        return ()
+    if not isinstance(devices, list):
+        raise ReleaseError(f"the manifest of release {tag} has imager.devices that are not a list")
+    found = [device for device in devices
+             if isinstance(device, dict) and isinstance(device.get("tags"), list) and PI4_TAG in device["tags"]]
+    if len(found) > 1:
+        raise ReleaseError(f"the manifest of release {tag} has more than one imager.devices entry for {PI4_TAG}")
+    return _capabilities(found[0].get("capabilities"), where) if found else ()

@@ -523,7 +523,10 @@ the token its install record holds as done. Changing the token installs the devi
   `:` as ConfigMap keys need: `{"token_sha256": "…", "attempts": 1, "done": true, "install": {…}}`. It holds the token's
   SHA-256, never the token: the ConfigMap is no Secret. The server reads it at start and writes it through the API, so a
   pod restart never installs a device again. An entry the server can't read blocks its device until someone fixes or
-  removes it; the server reads the record again every 30 s, so an edit takes effect without a restart.
+  removes it; the server reads the record again every 30 s, so an edit takes effect without a restart. An entry may also
+  hold `refused`: why the server last refused the install of the device's settings with this token, as
+  [the release check](#the-http-service) found; the next install handed out, or "done", clears it. Entries
+  without it, from older servers, stay valid.
 - **What was installed.** `install` describes the last attempt, written when it starts, and once "done" what the device
   runs ([#87](https://github.com/NNTin/pi-forge/issues/87)):
 
@@ -643,7 +646,12 @@ rollouts read last stay in use.
   `{"token_sha256": "…", "secret_token_sha256": "…", "state": "armed", "errors": []}`. `state` is `armed` (the server
   answers the device's network boot), `installing` (`GET /install` handed out its install), `done`, `failed` (every
   attempt failed, or the last one never reported: within 2 hours, or before the server restarted), `superseded` or
-  `invalid`. A failure report with attempts left arms it again; a late "done" makes a failed rollout done. `token_sha256` is the
+  `invalid`. A rollout arms, new or from `invalid`, only once **the release check** below allows its merged settings
+  for the release its channel resolves to; settings it doesn't allow make it `invalid`, with the errors, so the agent
+  is never told to reboot for an install that can't happen. While the server can't reach the release (GitHub down or
+  rate-limited), the rollout stays as it is: a new one has no state yet (the page shows it as *requested*), and the
+  server tries again after a minute, logging `rollout-waiting` once per reason. An `armed` rollout isn't checked again
+  until its install, nor is one an older server armed. A failure report with attempts left arms it again; a late "done" makes a failed rollout done. `token_sha256` is the
   SHA-256 of the rollout's token; the record never holds a token. Older servers skip these keys.
 
 ### The HTTP service
@@ -666,6 +674,27 @@ release it takes the image's `.img.xz` asset, its SHA-256 from `SHA256SUMS`, and
 from the Imager manifest that lists it; the manifests are checked against `SHA256SUMS` too. A release without the image
 (such as v0.2.0 and older for the current image names) is no install: `404` with the reason. GitHub unreachable is `503`,
 which the installer tries again, and costs no attempt.
+
+**The release check** ([#116](https://github.com/NNTin/pi-forge/issues/116)). A channel such as `nightly` can change
+between the control page and the install, so the server checks a device's merged settings against the release it
+resolved (`netinstall_devices.release_problems`), through the registry's gating function (`imager_settings.offer`):
+the manifest entry's `init_format`, OS `capabilities` and `release_date`, and the device capabilities of the
+Raspberry Pi 4's entry (tag `pi4-64bit`) in the manifest's `imager.devices`.
+
+- Every setting the settings set must be offered, and so must the chosen serial mode.
+- With `user_required`, the settings need a user name and a `password_hash`.
+- A yescrypt hash (`$y$`, `$gy$`) needs a `release_date` of 2023-01-01 or later, as Imager's `osUsesYescrypt` picks the
+  hash: an earlier or missing date gets sha256-crypt (`$5$`) from Imager.
+- A manifest without capabilities, as of the releases before [#114](https://github.com/NNTin/pi-forge/issues/114),
+  offers the settings that need none and refuses the rest. An unknown capability is kept, offers nothing, and is logged
+  once per release as `capability-unknown`. Capabilities that aren't a list of names, or a `release_date` that isn't
+  text, make the image one the server can't check, which is no install.
+
+It runs when a rollout arms, and again when `GET /install` hands out an install, after the release is resolved. A
+failure there is `404` with the errors: the Pi boots its own disk and keeps its system, no attempt is counted, the
+rollout that applies becomes `invalid`, settings without a rollout keep the errors in their record entry
+(`refused`) for the page, and `install-refused` is logged with them. The errors name the field and the release,
+never a value.
 
 **The image cache** is an `emptyDir` (`cache.sizeLimit`):
 
@@ -861,7 +890,8 @@ from anywhere else. It follows a redirect only to that same server, and fails on
 
 - `GET /install?mac=dc:a6:32:04:aa:0e&serial=10000000ad0e968c`: the device's install, as JSON. `serial` is for the log;
   the MAC is the key. A device without a pending install gets `404` and a line of text, which becomes the reason: not in
-  the settings, installed with its token, or three failed attempts. A `5xx` answer is tried again, 5 times, 3 s apart:
+  the settings, installed with its token, three failed attempts, or settings that the release doesn't allow
+  ([the release check](#the-http-service)). A `5xx` answer is tried again, 5 times, 3 s apart:
   `503` while the server can't reach GitHub or the install record, `507` when the image doesn't fit the cache.
 
   ```json
@@ -903,7 +933,7 @@ Both reports are JSON (`Content-Type: application/json`) and are tried again lik
 
 - The server's unit tests (`server/test_*.py`, run by `shared/run-tests.py`): the token logic and its record, what
   the record says was installed and the records of older servers, a pod restart, the failure limit, the Secret's
-  changes, the device view and that it holds no secret, rollouts (the merge, unknown MACs, superseded, the states),
+  changes, the device view and that it holds no secret, rollouts (the merge, unknown MACs, superseded, the states), the release check at arm and at install,
   the device API (signatures, challenges and replays, approvals, the pending cap, the proof once, commands), channel
   resolution and release commits and the cache against a fake GitHub, the Kubernetes client against a fake API, the
   dnsmasq configuration, and the HTTP service end to end, with a check that no secret value reaches the log. The chart's (`chart/test_chart.py`) render it with `helm template`.
@@ -912,8 +942,9 @@ Both reports are JSON (`Content-Type: application/json`) and are tried again lik
   refused and an accepted "done", the record with the installed release, the device view, and a restart that answers
   the installed device no more; a rollout from armed to done; and the device API with openssl's ed25519: the proof in
   the user-data, enrollment with it and its reuse, a replayed challenge, a report in the agents, the command of a
-  rollout and its acknowledgement, and a rejection. No secret and no proof is in the log, the record, the view or the
-  agents.
+  rollout and its acknowledgement, and a rejection; and the release check: a rollout onto a release whose manifests
+  declare no capabilities is `invalid` at arm, with its errors, and the device gets no install. No secret, no password
+  hash and no proof is in the log, the record, the view or the agents.
 - The control page's unit tests (`control/test_*.py`), against fake Kubernetes objects: the identity headers and the
   group, the `Origin` and the CSRF token on every form, the rules of a network install and every reason against one,
   the rollout state machine and when a rollout can be cancelled or replaced, the writes of the rollouts and the

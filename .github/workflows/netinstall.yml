@@ -221,13 +221,22 @@ jobs:
           echo fake-token >"$fake/account/token"
           echo pi-forge >"$fake/account/namespace"
           # The example's devices: 1 installs latest, 2 nightly with the
-          # agent. The files are 0644 here; in the pod the chart's fsGroup
-          # makes them readable for the server.
-          sed '/^    wifi: null$/a\    agent: {enabled: true}' netinstall/devices.example.yaml >"$fake/devices/devices.yaml"
+          # agent, both with a placeholder login password, which the
+          # manifests' user_required asks for (pi-forge#116). The files are
+          # 0644 here; in the pod the chart's fsGroup makes them readable
+          # for the server.
+          # shellcheck disable=SC2016 # a crypt(3) hash: its $ are no expansions
+          password_hash='$y$j9T$placeholderplaceholde$0000000000000000000000000000000000000000000'
+          echo "PASSWORD_HASH=$password_hash" >>"$GITHUB_ENV"
+          sed -e '/^    wifi: null$/a\    agent: {enabled: true}' \
+            -e "/^    name: pi-forge\$/a\\    password_hash: \"$password_hash\"" \
+            netinstall/devices.example.yaml >"$fake/devices/devices.yaml"
           grep -Fx '    agent: {enabled: true}' "$fake/devices/devices.yaml"
+          grep -Fx "    password_hash: \"$password_hash\"" "$fake/devices/devices.yaml"
           chmod 0644 "$fake"/account/* "$fake/devices/devices.yaml"
+          # v0.8.0's manifests are as before pi-forge#114: no capabilities.
           python3 netinstall/server/fake_services.py "$address" 8443 "$fake/cert.pem" "$fake/key.pem" \
-            --release v0.9.0 --release nightly --configmap netinstall-installed \
+            --release v0.9.0 --release nightly --legacy-release v0.8.0 --configmap netinstall-installed \
             --configmap netinstall-devices-view --configmap netinstall-agents --configmap netinstall-approvals \
             >"$fake/fake.log" 2>&1 &
           for _ in $(seq 30); do
@@ -347,14 +356,14 @@ jobs:
               "ssh": {"enabled": true, "password_authentication": false},
               "wifi": {"ssid": "Example network", "open": false, "country": "DE", "hidden": false, "wpa3_only": false},
               "interfaces": {"i2c": false, "spi": false, "onewire": false, "serial": "disabled", "usb_gadget": false},
-              "password_set": false, "wifi_passphrase_set": true,
+              "password_set": true, "wifi_passphrase_set": true,
               "ssh_key_fingerprints": ["SHA256:kmYcvdi2GkPeWxB6XLjrZB8JHsy2Hm8luHMFp9GMvqk"]},
             "dc-a6-32-00-00-02": {"hostname": "pi-forge-example-2", "image": "pi-forge-emeet",
               "channel": "nightly", "disk": "usb", "agent": true, "valid": true,
               "timezone": "Europe/Berlin", "keyboard": "de", "user": {"name": "pi-forge"}, "passwordless_sudo": true,
               "ssh": {"enabled": true, "password_authentication": false}, "wifi": null,
               "interfaces": {"i2c": true, "spi": false, "onewire": false, "serial": "disabled", "usb_gadget": false},
-              "password_set": false, "wifi_passphrase_set": false,
+              "password_set": true, "wifi_passphrase_set": false,
               "ssh_key_fingerprints": ["SHA256:kmYcvdi2GkPeWxB6XLjrZB8JHsy2Hm8luHMFp9GMvqk"]}}'
           for secret in example-passphrase AAAAC3NzaC1lZDI1NTE5 placeholder-token-; do
             if grep -F -- "$secret" view.json; then
@@ -536,6 +545,40 @@ jobs:
           test "$(agent a POST /agent/enroll "$(enrollment a)")" = 403
           jq -e '. == {"status": "rejected"}' agent.json
 
+          # The server checks a rollout against the release it resolves
+          # before it arms it (pi-forge#116): v0.8.0's manifests declare no
+          # capabilities, so device 1's passwordless sudo isn't offered, and
+          # v0.8.0 is undated, so its yescrypt hash isn't either. The rollout
+          # is invalid, so the device gets no install (and its agent no
+          # command). Device 2's rollout stays as it is.
+          rollout_three=rollout-token-test-0000000003
+          jq -n --arg one "$(jq -cn --arg token "$rollout_three" \
+                '{image: "pi-forge-emeet", channel: "v0.8.0", install_token: $token}' | base64 -w0)" \
+              --arg two "$(jq -cn --arg token "$rollout_two" \
+                '{image: "pi-forge-emeet", channel: "nightly", install_token: $token}' | base64 -w0)" \
+              '{apiVersion: "v1", kind: "Secret", type: "Opaque", metadata: {name: "netinstall-rollouts", namespace: "pi-forge"},
+                data: {"dc-a6-32-00-00-01": $one, "dc-a6-32-00-00-02": $two}}' |
+            curl -fsS --cacert "$fake/account/ca.crt" -X PUT -H 'Authorization: Bearer fake-token' \
+              -H 'Content-Type: application/json' --data @- \
+              "https://$ADDRESS:8443/api/v1/namespaces/pi-forge/secrets/netinstall-rollouts" >/dev/null
+          for _ in $(seq 30); do
+            [[ $(rollout) == invalid ]] && break
+            sleep 1
+          done
+          test "$(rollout)" = invalid
+          test "$(rollout_two_state)" = armed
+          kube netinstall-installed | tee -a record.json | jq -e --arg one "$one" \
+            --arg sudo "passwordless_sudo: pi-forge-emeet of release v0.8.0 doesn't offer it: the image doesn't declare the capability passwordless_sudo" \
+            --arg hash 'user.password_hash: a yescrypt hash, and pi-forge-emeet of release v0.8.0 is dated before 2023-01-01 or not dated: Imager gives its images a sha256-crypt ($5$) hash (osUsesYescrypt)' \
+            '.data["dc-a6-32-00-00-01.rollout"] | fromjson | .errors == ["rollout \($one): \($sudo)", "rollout \($one): \($hash)"]'
+          code=$(curl -sS -o refused.txt -w '%{http_code}' "$server/install?mac=$one")
+          test "$code" = 404
+          grep -F "the rollout of $one is not valid" refused.txt
+          if [[ $(hosts) == *"$one"* ]]; then
+            echo "device 1 is answered with an invalid rollout" >&2
+            exit 1
+          fi
+
           # The server runs as dnsmasq's user, which may signal dnsmasq.
           docker exec netinstall grep -E '^Uid:\s+100\s' /proc/1/status
           docker logs netinstall >server.log 2>&1
@@ -549,6 +592,7 @@ jobs:
           grep -F '"path": "/agent/enroll"' server.log | grep -F '"key_status": "pending"' | grep -F '"proof_valid": false'
           grep -F '"path": "/agent/commands"' server.log | grep -F '"result": "accepted"'
           grep -F '"event": "agent-removed"' server.log | grep -F "\"key\": \"$key_a\""
+          grep -F '"event": "rollout", "device": "dc:a6:32:00:00:01", "state": "invalid"' server.log
           # No secret value of the device settings, and no enrollment proof,
           # is in the log, and none of them, nor a token's hash, in the
           # record, the view or the agents. The settings' SSID is in the view
@@ -558,7 +602,7 @@ jobs:
             exit 1
           fi
           for secret in placeholder-token- rollout-token- example-passphrase rollout-passphrase \
-              "Rollout network" AAAAC3NzaC1lZDI1NTE5 "$proof"; do
+              "Rollout network" AAAAC3NzaC1lZDI1NTE5 "$proof" "$PASSWORD_HASH" placeholderplaceholde; do
             if grep -F -- "$secret" server.log record.json view.json agents.json; then
               echo "the log, the record, the view or the agents hold a secret value" >&2
               exit 1

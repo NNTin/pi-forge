@@ -282,7 +282,8 @@ class DeviceSettings:
 def watch(device_settings, rollouts, installs, view, device_api, cache, stopping, interval=WATCH_INTERVAL,
           record_interval=RECORD_INTERVAL, clock=time.monotonic):
     """Read the install record every record_interval seconds, the rollouts
-    and the approvals every round, and the device settings whenever they
+    and the approvals every round, the releases of the rollouts that wait
+    to arm too, and the device settings whenever they
     change, and publish their view; drop the images nobody needs.
 
     The record is read again so that an edit of the ConfigMap, such as a
@@ -327,6 +328,8 @@ def watch(device_settings, rollouts, installs, view, device_api, cache, stopping
                 installs.set_devices(snapshot.devices)
                 view.set(snapshot.view())
             attempt("rollouts", lambda: installs.set_rollouts(rollouts.read()))
+            # Arms the rollouts whose releases allow them (pi-forge#116).
+            installs.check_releases()
             attempt("devices-view", view.flush)
             attempt("agents", device_api.load)
             attempt("approvals", lambda: device_api.set_approvals(device_api.approvals_reader.read()))
@@ -393,12 +396,13 @@ def serve(env=os.environ):
     # owner may change its mode without a capability, not its owner.
     settings.cache.mkdir(parents=True, exist_ok=True)
     settings.cache.chmod(0o1777)
-    installs = Installs(InstallRecord(kube, settings.install_record, log), hosts, log)
     github = GitHub(settings.github_api, settings.repository)
+    releases = Releases(github, log=log)
+    installs = Installs(InstallRecord(kube, settings.install_record, log), hosts, log, releases)
     cache = ImageCache(settings.cache, settings.cache_size, github.open, log)
     device_api = DeviceApi(AgentRecord(kube, settings.agents, log), Approvals(kube, settings.approvals, log), installs,
                            log)
-    app = App(installs, Releases(github), cache, device_api, f"{address}:{settings.http_port}", subnet,
+    app = App(installs, releases, cache, device_api, f"{address}:{settings.http_port}", subnet,
               lambda: dnsmasq.poll() is None, log)
     httpd = Server((address, settings.http_port), app)
     (settings.run_dir / "http-address").write_text(f"{address}:{settings.http_port}\n", encoding="utf-8")
