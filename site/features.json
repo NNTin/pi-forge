@@ -23,6 +23,14 @@
           "cells": {"pi3-nixos": "○", "pi3-raspios": "○", "pi4-nixos": "○", "pi4-raspios": "○"}
         },
         {
+          "name": "I2C, SPI, 1-Wire and serial port",
+          "cells": {"pi3-nixos": "–", "pi3-raspios": "○", "pi4-nixos": "–", "pi4-raspios": "○"}
+        },
+        {
+          "name": "USB gadget (Ethernet over USB-C)",
+          "cells": {"pi3-nixos": "–", "pi3-raspios": "–", "pi4-nixos": "–", "pi4-raspios": "○"}
+        },
+        {
           "name": "<hostname>.local (mDNS)",
           "cells": {"pi3-nixos": "✓", "pi3-raspios": "✓", "pi4-nixos": "✓", "pi4-raspios": "✓"}
         },

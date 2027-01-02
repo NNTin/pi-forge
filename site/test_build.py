@@ -1,8 +1,10 @@
 import hashlib
 import io
 import json
+import lzma
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -14,6 +16,9 @@ import build
 # The registry of Imager's settings and capabilities (pi-forge#109).
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "shared"))
 import imager_settings  # noqa: E402
+
+# What writes a release's two manifests.
+MANIFEST_SCRIPT = build.SITE_DIR.parent / "shared" / "create-imager-manifest.py"
 
 
 def official_entry(**changes):
@@ -462,14 +467,110 @@ class WebsiteBuildTest(unittest.TestCase):
             ],
         )
 
-    def test_the_combined_manifest_declares_only_supported_or_excluded_capabilities(self):
-        # The boards as shared/create-imager-manifest.py describes them.
+    def use_the_manifest_script(self):
+        """Make the fixture a current release whose manifests are those
+        shared/create-imager-manifest.py writes for every image."""
+        directory = self.root / "images"
+        directory.mkdir()
+        for name in [name for name in self.assets if name.endswith(build.IMAGE_SUFFIX)]:
+            del self.assets[name]
+        for names in ALL_IMAGES.values():
+            for name in names:
+                data = lzma.compress(name.encode())
+                (directory / name).write_bytes(data)
+                self.assets[name] = self.asset(
+                    name, data, f"https://github.com/NNTin/pi-forge/releases/download/v1/{name}"
+                )
+        devices = []
+        self.entries = {}
+        for manifest_name, option in (
+            ("pi-forge.rpi-imager-manifest", []),
+            ("pi-forge-nixos.rpi-imager-manifest", ["--nixos"]),
+        ):
+            subprocess.run(
+                [sys.executable, str(MANIFEST_SCRIPT), *option, str(directory), "NNTin/pi-forge", "v1"],
+                check=True,
+            )
+            manifest = json.loads((directory / manifest_name).read_text(encoding="utf-8"))
+            self.entries[manifest_name] = manifest["os_list"]
+            devices.append(manifest["imager"]["devices"])
+        # write_fixture gives both manifests the same devices: so does the script.
+        self.assertEqual(devices[0], devices[1])
+        self.devices = devices[0]
+        self.write_fixture()
+        self.release["assets"] = list(self.assets.values())
+
+    def test_a_current_release_declares_the_capabilities_per_family_and_board(self):
+        # pi-forge#114: the manifests as the release writes them, combined.
+        self.use_the_manifest_script()
+        combined, _ = self.published(self.build())
+
+        self.assertEqual(combined["imager"]["devices"], [
+            {"name": "Raspberry Pi 3 Model B", "description": "Model B v1.2", "tags": ["pi3-64bit"],
+             "capabilities": ["i2c", "spi", "onewire", "serial"]},
+            {"name": "Raspberry Pi 4", "description": "Model B", "tags": ["pi4-64bit"],
+             "capabilities": ["i2c", "spi", "onewire", "serial", "usb_otg"]},
+        ])
+        raspberry_pi_os = ["passwordless_sudo", "user_required", "i2c", "spi", "onewire", "serial", "usb_otg"]
+        nixos = ["passwordless_sudo", "user_required"]
+        self.assertEqual(
+            [(entry["name"], entry["capabilities"]) for entry in combined["os_list"]],
+            [
+                ("pi-forge AO v1", raspberry_pi_os),
+                ("pi-forge EMEET v1", raspberry_pi_os),
+                *[(f"pi-forge NixOS {variant} ({board}) v1", nixos)
+                  for variant in ("AO", "EMEET") for board in ("Raspberry Pi 3 Model B", "Raspberry Pi 4")],
+                # Raspberry Pi's own entry is published as Raspberry Pi wrote it.
+                (build.OFFICIAL_ENTRY, official_entry()["capabilities"]),
+            ],
+        )
+        self.assertEqual(combined["os_list"][-1], {**official_entry(), "devices": ["pi4-64bit", "pi3-64bit"]})
+
+    def test_an_older_release_gets_passwordless_sudo_and_nothing_else(self):
+        # A release before pi-forge#114: its images don't honour the new
+        # settings, so the site declares nothing for them but
+        # passwordless_sudo, and its boards stay without capabilities.
         self.devices = [
             {"name": "Raspberry Pi 3 Model B", "description": "Model B v1.2", "tags": ["pi3-64bit"]},
             {"name": "Raspberry Pi 4", "description": "Model B", "tags": ["pi4-64bit"]},
         ]
         self.write_fixture()
         self.release["assets"] = list(self.assets.values())
+        combined, _ = self.published(self.build())
+
+        self.assertEqual(combined["imager"]["devices"], self.devices)
+        pi_forge = combined["os_list"][:-1]
+        self.assertEqual([entry["capabilities"] for entry in pi_forge], [["passwordless_sudo"]] * len(pi_forge))
+        devices = combined["imager"]["devices"]
+        for entry in pi_forge:
+            for device in devices:
+                if device["tags"][0] not in entry["devices"]:
+                    continue
+                with self.subTest(entry=entry["name"], device=device["name"]):
+                    offered = {o.setting.name for o in imager_settings.offer_for_entry(entry, device).offered()}
+                    self.assertFalse(offered & {"user_required", "i2c", "spi", "onewire", "serial", "usb_gadget"})
+        self.assertEqual(combined["os_list"][-1]["capabilities"], official_entry()["capabilities"])
+
+    def test_a_board_that_differs_between_the_manifests_is_refused(self):
+        self.use_the_manifest_script()
+        manifest_name = "pi-forge-nixos.rpi-imager-manifest"
+        manifest = json.loads(self.manifest_paths[manifest_name].read_text(encoding="utf-8"))
+        manifest["imager"]["devices"][1]["capabilities"] = ["i2c"]
+        data = json.dumps(manifest).encode()
+        self.manifest_paths[manifest_name].write_bytes(data)
+        self.assets[manifest_name] = self.asset(manifest_name, data)
+        self.write_sums("".join(
+            f"{asset['digest'].removeprefix('sha256:')}  {name}\n"
+            for name, asset in self.assets.items() if name != build.CHECKSUMS
+        ))
+        self.release["assets"] = list(self.assets.values())
+        with self.assertRaisesRegex(ValueError, f"Conflicting Imager devices for pi4-64bit: {manifest_name}"):
+            self.build()
+        self.assertFalse((self.root / "public").exists())
+
+    def test_the_combined_manifest_declares_only_supported_or_excluded_capabilities(self):
+        # The manifests as shared/create-imager-manifest.py writes them.
+        self.use_the_manifest_script()
         combined, _ = self.published(self.build())
 
         devices = combined["imager"]["devices"]
@@ -483,8 +584,14 @@ class WebsiteBuildTest(unittest.TestCase):
                     self.assertEqual(offer.unknown_capabilities(), ())
                     for capability in offer.capabilities:
                         self.assertIn(capability.state, (imager_settings.SUPPORTED, imager_settings.EXCLUDED))
-                        seen[capability.name] = capability.state
-        self.assertEqual(seen["passwordless_sudo"], imager_settings.SUPPORTED)
+                        seen.setdefault((capability.name, capability.state), set()).add(entry["name"])
+        # pi-forge's entries declare only what pi-forge supports; the one
+        # exclusion is in Raspberry Pi's entry.
+        self.assertEqual({key for key in seen if key[1] != imager_settings.SUPPORTED},
+                         {("rpi_connect", imager_settings.EXCLUDED)})
+        self.assertEqual(seen[("rpi_connect", imager_settings.EXCLUDED)], {build.OFFICIAL_ENTRY})
+        self.assertEqual({name for name, _ in seen} - {"rpi_connect"},
+                         {"passwordless_sudo", "user_required", "i2c", "spi", "onewire", "serial", "usb_otg"})
 
         # Raspberry Pi's own Lite entry declares rpi_connect, which pi-forge
         # excludes. It is published as Raspberry Pi wrote it and installed by
