@@ -659,6 +659,14 @@ class Control:
     def check_rollout(self, snapshot, mac, image, channel):
         """The Device that may get a rollout of image from channel; Refused
         with the reason otherwise."""
+        device = self.check_device(snapshot, mac)
+        self.check_image(image, channel)
+        return device
+
+    @staticmethod
+    def check_device(snapshot, mac):
+        """The Device in the snapshot that may get a rollout now; Refused
+        with the reason otherwise. It reads nothing."""
         device = snapshot.device(mac) if isinstance(mac, str) else None
         if device is None:
             raise Refused(HTTPStatus.NOT_FOUND, "no such device in the device settings")
@@ -670,6 +678,11 @@ class Control:
                 raise Refused(HTTPStatus.CONFLICT, f"{device.hostname} has a rollout {device.rollout.state}; "
                                                    "cancel it first")
             raise Refused(HTTPStatus.CONFLICT, f"{device.hostname} is installing; wait until it is done or failed")
+        return device
+
+    def check_image(self, image, channel):
+        """Refused unless image and channel may be rolled out: a v* channel
+        must be a published release with the image, in GitHub's list."""
         if image not in IMAGES:
             raise Refused(HTTPStatus.BAD_REQUEST, f"choose one of the images {', '.join(IMAGES)}")
         if not isinstance(channel, str) or not netinstall_devices.CHANNEL.fullmatch(channel):
@@ -683,7 +696,6 @@ class Control:
                 raise Refused(HTTPStatus.BAD_REQUEST, f"there is no published release {channel}")
             if f"{image}.img.xz" not in tags[channel]:
                 raise Refused(HTTPStatus.BAD_REQUEST, f"release {channel} has no {image}")
-        return device
 
     def release_image(self, image, channel):
         """The releases.ReleaseImage of the image in the channel's release,
@@ -701,9 +713,8 @@ class Control:
                     "allows, and writes no rollout; try again shortly")) from None
             raise Refused(HTTPStatus.CONFLICT, f"{image} from {channel} can't be installed: {error}") from None
 
-    def _confirmation(self, snapshot, mac, image, channel):
-        device = self.check_rollout(snapshot, mac, image, channel)
-        release = self.release_image(image, channel)
+    @staticmethod
+    def _confirmation(device, release):
         view = device.view
         form = rollout_form.build(netinstall_devices.release_offer(release), view.settings, view.facts)
         return Confirmation(device, release, form)
@@ -712,7 +723,8 @@ class Control:
         """The Confirmation of a rollout of image from channel; Refused with
         the reason when the device may not get it, or the release can't be
         read."""
-        return self._confirmation(self.snapshot(), mac, image, channel)
+        device = self.check_rollout(self.snapshot(), mac, image, channel)
+        return self._confirmation(device, self.release_image(image, channel))
 
     def start_rollout(self, mac, image, channel, wiped, confirmed_hostname, user, fields=None):
         """Write a new rollout for the device: image, channel, a new
@@ -726,10 +738,18 @@ class Control:
         release the channel resolves to now, through the registry's gating
         function as the server checks it (pi-forge#116): a field that the
         entry doesn't allow is refused. Passphrases are written and never
-        shown, returned or logged; the log names the settings set."""
+        shown, returned or logged; the log names the settings set.
+
+        The release is resolved before the lock is taken: reading it from
+        GitHub may take up to GitHub's timeout, and cancelling a rollout or
+        deciding a key must not wait for it. Under the lock, the objects are
+        read again and the device checked again, so the rollout is decided
+        on the state then."""
+        self.check_rollout(self.snapshot(), mac, image, channel)
+        release = self.release_image(image, channel)
         with self.lock:
             snapshot, secret = self._read()
-            confirmation = self._confirmation(snapshot, mac, image, channel)
+            confirmation = self._confirmation(self.check_device(snapshot, mac), release)
             device = confirmation.device
             if not wiped:
                 raise Refused(HTTPStatus.BAD_REQUEST, "confirm that the rollout wipes the disk")

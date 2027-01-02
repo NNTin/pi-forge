@@ -528,9 +528,11 @@ class RolloutStateMachineTest(unittest.TestCase):
             ("Wi-Fi passphrase", "set with this rollout"), ("Wi-Fi country", "NL"), ("I2C", "on"),
             ("Serial", "Console & Hardware")))
         self.assertNotIn("SECRET", repr(view))
-        # No Wi-Fi, and a rollout of before pi-forge#117: #104's Wi-Fi.
-        for wifi, expected in (({"ssid": None}, (("Wi-Fi network", "none: no Wi-Fi, the wired link only"),)),
-                               (None, (("Wi-Fi network", "none: no Wi-Fi, the wired link only"),)),
+        # No Wi-Fi, as the form writes it and as null, says that the rollout
+        # removes it, not the network's default text; and a rollout of
+        # before pi-forge#117: #104's Wi-Fi.
+        removed = (("Wi-Fi", "none (removed with this rollout)"),)
+        for wifi, expected in (({"ssid": None}, removed), (None, removed), ({"ssid": None, "country": "DE"}, removed),
                                ({"ssid": "Net", "password": "SECRET-passphrase", "country": "DE"},
                                 (("Wi-Fi network", "Net"), ("Wi-Fi passphrase", "set with this rollout"),
                                  ("Wi-Fi country", "DE")))):
@@ -747,6 +749,8 @@ class RolloutWriteTest(unittest.TestCase, Fixture):
         self.start(fields={"wifi": "none", "wifi.ssid": HOME_SSID, "wifi.country": "DE"})
         self.assertEqual(self.kube.rollouts()[ONE]["wifi"], {"ssid": None})
         self.assertIsNone(netinstall_devices.merge_rollout(self.settings(), self.kube.rollouts()[ONE]).wifi)
+        self.assertEqual(self.control.snapshot().device(ONE).rollout.settings,
+                         (("Wi-Fi", "none (removed with this rollout)"),))
 
     def test_wifi_that_is_not_valid_is_refused_without_its_value(self):
         base = {"wifi": "set", "wifi.ssid": "SECRET-net", "wifi.password": "SECRET-passphrase", "wifi.country": "DE"}
@@ -1031,6 +1035,76 @@ class RolloutSettingsTest(unittest.TestCase, Fixture):
         text = json.dumps(self.logs) + repr(self.control.snapshot())
         for value in ("SECRET-passphrase", DEVICE_SSH_KEY.split()[1], *self.secret_values()):
             self.assertNotIn(value, text)
+
+
+class SlowReleaseTest(unittest.TestCase, Fixture):
+    """A rollout waits for GitHub without the lock: cancelling a rollout or
+    deciding a key meanwhile doesn't wait for it, and the rollout is decided
+    on the objects as they are once the release is read."""
+
+    def setUp(self):
+        self.setup()
+        self.entered, self.release = threading.Event(), threading.Event()
+        image = self.images.image
+
+        def slow(*args):
+            self.entered.set()
+            self.assertTrue(self.release.wait(10))
+            return image(*args)
+
+        self.images.image = slow
+        self.addCleanup(self.release.set)
+
+    def start_in_background(self):
+        errors = []
+
+        def start():
+            try:
+                self.control.start_rollout(ONE, "pi-forge-emeet", "nightly", True, "", "owner",
+                                           {"timezone": "Europe/Paris"})
+            except Refused as refusal:
+                errors.append(refusal)
+
+        thread = threading.Thread(target=start)
+        thread.start()
+        self.assertTrue(self.entered.wait(10))
+        return thread, errors
+
+    def in_time(self, action, *args):
+        """Run action in a thread; fail unless it is done within 5 seconds."""
+        thread = threading.Thread(target=action, args=args)
+        thread.start()
+        thread.join(5)
+        self.assertFalse(thread.is_alive(), f"{action.__name__} waited for the release")
+
+    def test_a_cancel_does_not_wait_for_the_release(self):
+        self.set_rollout(TWO, OLD_ROLLOUT_TOKEN, rollouts.ARMED)
+        thread, errors = self.start_in_background()
+        self.in_time(self.control.cancel_rollout, TWO, "owner")
+        self.in_time(self.control.approve, fingerprint("pending"), "owner")
+        self.assertNotIn(TWO, self.kube.rollouts())
+        self.release.set()
+        thread.join(10)
+        self.assertEqual(errors, [])
+        self.assertEqual(self.kube.rollouts()[ONE]["timezone"], "Europe/Paris")
+        self.assertEqual([entry["event"] for entry in self.logs], ["rollout-cancelled", "key", "rollout-requested"])
+
+    def test_the_rollout_is_decided_on_the_state_after_the_release(self):
+        thread, errors = self.start_in_background()
+        # ONE starts installing while the release is read: no rollout replaces it.
+        self.set_rollout(ONE, OLD_ROLLOUT_TOKEN, rollouts.INSTALLING)
+        self.release.set()
+        thread.join(10)
+        self.assertEqual([(error.status, "is installing" in error.text) for error in errors], [(409, True)])
+        self.assertEqual(self.kube.rollouts()[ONE]["install_token"], OLD_ROLLOUT_TOKEN)
+        self.assertEqual(self.logs, [])
+
+    def test_a_refused_device_reads_no_release(self):
+        self.set_rollout(ONE, OLD_ROLLOUT_TOKEN, rollouts.INSTALLING)
+        self.release.set()
+        with self.assertRaises(Refused):
+            self.control.start_rollout(ONE, "pi-forge-emeet", "nightly", True, "", "owner", {})
+        self.assertFalse(self.entered.is_set())
 
 
 class KeysTest(unittest.TestCase, Fixture):
