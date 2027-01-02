@@ -238,7 +238,7 @@ class StagesTest(unittest.TestCase):
                 # identity, as build-os.yml wrote it, and the agent with its units.
                 common = stage / "01-pi-forge"
                 self.assertEqual(sorted(p.name for p in stage.iterdir() if p.is_dir()), [f"00-{variant}", "01-pi-forge"])
-                self.assertEqual(sorted(p.name for p in common.iterdir()), ["01-run.sh", "02-run-chroot.sh", "files"])
+                self.assertEqual(sorted(p.name for p in common.iterdir()), ["00-packages-nr", "01-run.sh", "02-run-chroot.sh", "files"])
                 self.assertEqual(
                     sorted(p.name for p in (common / "files").iterdir()),
                     ["image.json", "pi-forge-agent", "pi-forge-agent.path", "pi-forge-agent.service"],
@@ -252,6 +252,13 @@ class StagesTest(unittest.TestCase):
                         (stage / "00-emeet/files/70-emeet-pixy.rules").read_bytes(),
                         (RASPIOS / "70-emeet-pixy.rules").read_bytes(),
                     )
+
+    def test_the_common_stage_names_what_the_rpi_section_needs(self):
+        # pi-forge#114: cc_raspberry_pi runs raspi-config and rpi-usb-gadget.
+        # pi-gen drops the comments of a package list.
+        text = (RASPIOS / "stage-common/00-packages-nr").read_text()
+        packages = " ".join(line.split("#", 1)[0] for line in text.splitlines()).split()
+        self.assertEqual(packages, ["cloud-init", "raspi-config", "rpi-usb-gadget"])
 
     def test_the_common_stage_installs_the_agent_and_enables_only_its_path_unit(self):
         run = (RASPIOS / "stage-common/01-run.sh").read_text()

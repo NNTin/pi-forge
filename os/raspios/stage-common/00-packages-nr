@@ -1,0 +1,5 @@
+# What Imager's rpi: section needs (pi-forge#114): cloud-init's
+# cc_raspberry_pi sets the interfaces with raspi-config and the USB gadget
+# with rpi-usb-gadget. The pinned pi-gen's Lite stages install them already;
+# they are named here because pi-forge's images rely on them.
+cloud-init raspi-config rpi-usb-gadget
