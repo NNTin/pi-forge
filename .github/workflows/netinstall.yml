@@ -336,13 +336,32 @@ jobs:
                   "image": "pi-forge-nixos-ao-rpi4", "channel": "latest", "release": "v0.9.0",
                   "commit": $commit, "image_sha256": $image, "disk": "sd"}}'
 
-          # The device view: the settings without their secrets.
+          # The device view: the settings without their secrets (pi-forge#113):
+          # the shown settings, and of the passphrase, the password hash and
+          # the keys only whether they are set and the keys' fingerprints.
           kube netinstall-devices-view | tee view.json | jq -e '.data | map_values(fromjson) == {
             "settings": {"state": "valid", "devices": 2},
             "dc-a6-32-00-00-01": {"hostname": "pi-forge-example-1", "image": "pi-forge-nixos-ao-rpi4",
-              "channel": "latest", "disk": "sd", "agent": false, "valid": true},
+              "channel": "latest", "disk": "sd", "agent": false, "valid": true,
+              "timezone": "Europe/Berlin", "keyboard": "de", "user": {"name": "pi-forge"}, "passwordless_sudo": true,
+              "ssh": {"enabled": true, "password_authentication": false},
+              "wifi": {"ssid": "Example network", "open": false, "country": "DE", "hidden": false, "wpa3_only": false},
+              "interfaces": {"i2c": false, "spi": false, "onewire": false, "serial": "disabled", "usb_gadget": false},
+              "password_set": false, "wifi_passphrase_set": true,
+              "ssh_key_fingerprints": ["SHA256:kmYcvdi2GkPeWxB6XLjrZB8JHsy2Hm8luHMFp9GMvqk"]},
             "dc-a6-32-00-00-02": {"hostname": "pi-forge-example-2", "image": "pi-forge-emeet",
-              "channel": "nightly", "disk": "usb", "agent": true, "valid": true}}'
+              "channel": "nightly", "disk": "usb", "agent": true, "valid": true,
+              "timezone": "Europe/Berlin", "keyboard": "de", "user": {"name": "pi-forge"}, "passwordless_sudo": true,
+              "ssh": {"enabled": true, "password_authentication": false}, "wifi": null,
+              "interfaces": {"i2c": true, "spi": false, "onewire": false, "serial": "disabled", "usb_gadget": false},
+              "password_set": false, "wifi_passphrase_set": false,
+              "ssh_key_fingerprints": ["SHA256:kmYcvdi2GkPeWxB6XLjrZB8JHsy2Hm8luHMFp9GMvqk"]}}'
+          for secret in example-passphrase AAAAC3NzaC1lZDI1NTE5 placeholder-token-; do
+            if grep -F -- "$secret" view.json; then
+              echo "the device view holds a secret" >&2
+              exit 1
+            fi
+          done
 
           # A restart never installs device 1 again.
           docker restart netinstall
