@@ -380,6 +380,7 @@ def nest(settings):
 # ------------------------------------------------------------ following one
 
 NOT_VALID = "not valid"
+REMOVED_WITH_THIS_ROLLOUT = "none (removed with this rollout)"
 
 
 def _shown(setting, value):
@@ -412,8 +413,10 @@ def _described(setting, value):
 def describe(values):
     """((label, text), ...) of the settings a rollout's values set, in the
     registry's order: the value of a shown setting, "set with this rollout"
-    for a passphrase or a password, and the fingerprints of SSH keys. It
-    never holds a value that is not shown."""
+    for a passphrase or a password, and the fingerprints of SSH keys. A
+    group the rollout removes, as the form's "none" writes it (wifi:
+    {ssid: null}) or as null, is one row that says so, not the default of
+    its first field. It never holds a value that is not shown."""
     if not isinstance(values, dict):
         return ()
     described = []
@@ -421,6 +424,10 @@ def describe(values):
         if top in netinstall_devices.ROLLOUT_REQUIRED_FIELDS or top not in values:
             continue
         value = values[top]
+        if top in MODE_GROUPS and (value is None or isinstance(value, dict) and leaves[0] in value
+                                   and value[leaves[0]] is None):
+            described.append((GROUP_LABELS.get(top, top), REMOVED_WITH_THIS_ROLLOUT))
+            continue
         if not leaves:
             given = {top: value}
         elif value is None:

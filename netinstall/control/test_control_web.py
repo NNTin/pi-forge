@@ -409,6 +409,15 @@ class HttpTest(unittest.TestCase, WebFixture):
         self.assertIn("<div>Wi-Fi passphrase: set with this rollout</div>", row)
         self.assertNotIn("a-passphrase", text)
 
+    def test_a_rollout_without_wifi(self):
+        # The row says that the rollout removes the Wi-Fi, not the network's default text.
+        self.assertEqual(self.start(wifi="none")[0], 303)
+        self.assertEqual(self.kube.rollouts()[ONE]["wifi"], {"ssid": None})
+        _, _, text = self.request("GET", "/")
+        row = re.search(r'<tr id="dc-a6-32-00-00-01">(.*?)</tr>', text).group(1)
+        self.assertIn("<div>Wi-Fi: none (removed with this rollout)</div>", row)
+        self.assertNotIn("Wi-Fi network", row)
+
     def test_a_rollout_with_settings(self):
         status, _, _ = self.start(**{"hostname": "pi-renamed", "timezone": "", "ssh.enabled": "off",
                                      "interfaces.serial": "console_and_hardware", "interfaces.i2c": "on",

@@ -214,6 +214,11 @@ with `400`, never dropped. The log names the settings set, such as `"settings": 
 (such as SSH on without keys or password login): the server does, and a rollout that fails shows as *invalid* with its
 errors.
 
+**Reading the release never holds up the page's other actions.** The page resolves the release before it takes the
+lock under which it writes, one action at a time: a release that GitHub is slow to answer holds up only that rollout,
+never a cancel or a key decision. It then reads the objects again and checks the device again under the lock, so a
+rollout is decided on the state as it is then: a device that started installing meanwhile gets no new rollout.
+
 **When the release can't be read**, the page refuses the rollout (`503`, or `409` for a release that can't be
 installed) and writes nothing. Without the manifest entry it can't tell which settings the image allows, so any field
 it wrote, even the Wi-Fi of [#104](https://github.com/NNTin/pi-forge/issues/104), might be one the server refuses at
@@ -230,8 +235,8 @@ The page refreshes every 10 s. A rollout shows as:
 4. *installing* once the installer asked for the install;
 5. *done*, *failed*, *superseded* or *invalid*, with its errors.
 
-Each rollout lists the settings it sets: the value of a shown setting, the SSH keys by their fingerprints, and "set
-with this rollout" for a Wi-Fi passphrase. The page reads the rollouts Secret back for this and for the rollouts' state
+Each rollout lists the settings it sets: the value of a shown setting, the SSH keys by their fingerprints, "set
+with this rollout" for a Wi-Fi passphrase, and "Wi-Fi: none (removed with this rollout)" for a rollout without Wi-Fi. The page reads the rollouts Secret back for this and for the rollouts' state
 only.
 
 On the spare Pi 4, a rollout was *rebooting* about 30 s after the click and *done* 8 to 11 minutes later; the new
