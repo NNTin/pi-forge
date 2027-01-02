@@ -146,6 +146,53 @@ jobs:
             python3 shared/release-notes.py check releases
           fi
 
+  # Imager's own generator is the reference for shared/imager_cloudinit.py
+  # (pi-forge#111). This builds the harness of shared/imager-oracle, Imager's
+  # src/customization_generator.cpp with its bundled sha256crypt and yescrypt
+  # against QtCore 6, from the commit shared/pins.json pins, and fails with a
+  # diff unless the port and the golden files of
+  # shared/testdata/netinstall/expected/ are its output byte for byte, for
+  # every case of shared/imager-oracle/cases.json. It also checks Imager's
+  # password hashes against imager_settings.password_hashing and libxcrypt.
+  #
+  # The Imager checkout is untrusted data, in a directory of its own next to
+  # pi-forge's and without credentials: the harness's CMakeLists.txt, which
+  # is pi-forge's, compiles those sources of it and nothing else; none of
+  # Imager's build files or scripts run. Like every build, it starts after
+  # the release notes check.
+  imager-reference:
+    name: Compare imager_cloudinit with Imager's generator
+    needs: release-notes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: pi-forge
+
+      - uses: ./pi-forge/.github/actions/checkout-rpi-imager
+        with:
+          pi-forge: pi-forge
+          path: rpi-imager
+
+      - name: Install Qt 6 base
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qt6-base-dev
+          pip install pyyaml
+
+      - name: Build the harness
+        run: |
+          set -euo pipefail
+          cmake -S pi-forge/shared/imager-oracle -B "$RUNNER_TEMP/imager-oracle" \
+            -DRPI_IMAGER_SOURCE_DIR="$GITHUB_WORKSPACE/rpi-imager"
+          cmake --build "$RUNNER_TEMP/imager-oracle" -j2
+
+      - name: Compare imager_cloudinit with Imager's generator
+        working-directory: pi-forge
+        run: python3 shared/imager_reference.py "$RUNNER_TEMP/imager-oracle/imager-oracle"
+
   # The one bundle of both AO variants, built from NNTin/ao.
   ao:
     name: Build NNTin AO ARM64 bundle

@@ -1,0 +1,67 @@
+name: Check out the pinned Imager
+description: >-
+  Check out the Raspberry Pi Imager that shared/pins.json pins as rpi-imager,
+  after checking that its tag still names its commit. The checkout is
+  untrusted data: it gets a directory of its own, next to pi-forge's, and no
+  credentials. imager-contract.yml only reads it; images.yml compiles the
+  harness of shared/imager-oracle from it and nothing else.
+
+inputs:
+  pi-forge:
+    description: The directory of pi-forge's checkout.
+    required: true
+  path:
+    description: The directory to check out rpi-imager to, next to pi-forge's.
+    required: true
+
+outputs:
+  repository:
+    description: The pinned repository.
+    value: ${{ steps.pins.outputs.repository }}
+  tag:
+    description: The pinned tag.
+    value: ${{ steps.pins.outputs.tag }}
+  commit:
+    description: The pinned commit, which is checked out.
+    value: ${{ steps.pins.outputs.commit }}
+
+runs:
+  using: composite
+  steps:
+    - name: Read the Imager pin
+      id: pins
+      shell: bash
+      working-directory: ${{ inputs.pi-forge }}
+      run: |
+        set -euo pipefail
+        {
+          echo "repository=$(python3 shared/pins.py get rpi-imager.repository)"
+          echo "tag=$(python3 shared/pins.py get rpi-imager.tag)"
+          echo "commit=$(python3 shared/pins.py get rpi-imager.commit)"
+        } >>"$GITHUB_OUTPUT"
+
+    # The pinned tag must still name the pinned commit.
+    - name: Check that the tag names the commit
+      shell: bash
+      env:
+        REPOSITORY: ${{ steps.pins.outputs.repository }}
+        TAG: ${{ steps.pins.outputs.tag }}
+        COMMIT: ${{ steps.pins.outputs.commit }}
+      run: |
+        set -euo pipefail
+        tagged=$(git ls-remote "https://github.com/$REPOSITORY.git" "refs/tags/$TAG^{}" | cut -f1)
+        if [[ -z $tagged ]]; then
+          tagged=$(git ls-remote "https://github.com/$REPOSITORY.git" "refs/tags/$TAG" | cut -f1)
+        fi
+        if [[ $tagged != "$COMMIT" ]]; then
+          echo "::error::$REPOSITORY $TAG names ${tagged:-no commit}, shared/pins.json pins $COMMIT"
+          exit 1
+        fi
+        echo "$REPOSITORY $TAG is $COMMIT"
+
+    - uses: actions/checkout@v7
+      with:
+        repository: ${{ steps.pins.outputs.repository }}
+        ref: ${{ steps.pins.outputs.commit }}
+        path: ${{ inputs.path }}
+        persist-credentials: false

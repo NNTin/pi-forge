@@ -556,5 +556,87 @@ class RegistryTest(unittest.TestCase):
         self.assertEqual(supported, gated)
 
 
+class ImagerCustomizationTest(unittest.TestCase):
+    """imager_customization: the port's settings as Imager's keys. The
+    reference test (test_imager_reference.py, and imager_reference.py in CI)
+    checks the values against Imager's generator; these check the keys."""
+
+    KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA made-up"
+
+    def test_nothing_set_gives_no_key(self):
+        self.assertEqual(registry.imager_customization(imager_cloudinit.Settings()), {})
+
+    def test_every_field_set(self):
+        settings = imager_cloudinit.Settings(
+            hostname="pi", timezone="Europe/Berlin", keyboard="de", user="alice", password_hash="$5$made-up",
+            ssh_keys=(self.KEY, self.KEY + "2"), passwordless_sudo=True, wifi_ssid="net",
+            wifi_password="passphrase", wifi_country="DE")
+        self.assertEqual(registry.imager_customization(settings), {
+            "hostname": "pi", "timezone": "Europe/Berlin", "keyboard": "de", "recommendedWifiCountry": "DE",
+            "sshUserName": "alice", "sshUserPassword": "$5$made-up", "passwordlessSudo": True,
+            "sshEnabled": True, "sshPasswordAuth": False, "sshAuthorizedKeys": f"{self.KEY}\n{self.KEY}2",
+            "wifiConfigured": True, "wifiSSID": "net", "wifiMode": "secure", "wifiPassword": "passphrase",
+        })
+
+    def test_an_open_network(self):
+        imager = registry.imager_customization(imager_cloudinit.Settings(wifi_ssid="net"))
+        self.assertEqual(imager, {"wifiConfigured": True, "wifiSSID": "net", "wifiMode": "open"})
+
+    def test_a_passphrase_or_country_without_a_network_is_no_network(self):
+        imager = registry.imager_customization(imager_cloudinit.Settings(wifi_password="passphrase", wifi_country="DE"))
+        self.assertEqual(imager, {"recommendedWifiCountry": "DE"})
+
+    def test_the_password_goes_only_as_its_hash(self):
+        imager = registry.imager_customization(imager_cloudinit.Settings(user="alice", password_hash="$5$made-up"))
+        self.assertNotIn("sshUserPasswordPlain", imager)
+        self.assertEqual(imager["sshUserPassword"], "$5$made-up")
+
+    def test_every_key_is_a_settings_key_of_the_registry(self):
+        settings = imager_cloudinit.Settings(**{name: value for _, with_it in SAMPLES.values()
+                                                for name, value in with_it.items()})
+        keys = {key for setting in registry.SETTINGS.values() for key in setting.imager_keys}
+        imager = registry.imager_customization(settings)
+        self.assertLessEqual(set(imager), keys)
+        self.assertFalse(set(imager) & set(registry.UNUSED_KEYS))
+
+    def test_each_supported_setting_is_given_as_one_of_its_keys(self):
+        for name, (without, with_it) in SAMPLES.items():
+            with self.subTest(setting=name):
+                before = registry.imager_customization(imager_cloudinit.Settings(**without))
+                after = registry.imager_customization(imager_cloudinit.Settings(**with_it))
+                changed = {key for key in {*before, *after} if before.get(key) != after.get(key)}
+                self.assertTrue(changed & set(registry.SETTINGS[name].imager_keys), changed)
+
+
+class PasswordHashingTest(unittest.TestCase):
+    """password_hashing: Imager's cryptPassword, which the reference test
+    checks against Imager's own hashes."""
+
+    def test_yescrypt_from_2023_on(self):
+        for release_date in ("2023-01-01", "2025-11-24", "9999-12-31"):
+            with self.subTest(release_date=release_date):
+                self.assertEqual(registry.password_hashing(release_date), registry.YESCRYPT)
+
+    def test_sha256_crypt_before_and_without_a_valid_date(self):
+        for release_date in ("2022-12-31", "2013-07-26", "", "nightly", "2023-02-30", "2023-1-1", "2023-01-01 ",
+                             "20230101", "2023-W01-1"):
+            with self.subTest(release_date=release_date):
+                self.assertEqual(registry.password_hashing(release_date), registry.SHA256_CRYPT)
+
+    def test_the_schemes(self):
+        self.assertEqual(registry.YESCRYPT, registry.PasswordHashing("yescrypt", "$y$jB5$", 16))
+        self.assertEqual(registry.SHA256_CRYPT, registry.PasswordHashing("sha256crypt", "$5$", 10))
+        self.assertEqual(len(registry.SALT_ALPHABET), 64)
+        self.assertEqual(len(set(registry.SALT_ALPHABET)), 64)
+
+    def test_it_refuses_what_is_not_a_date_string(self):
+        with self.assertRaises(TypeError):
+            registry.password_hashing(None)
+
+    def test_line_terminators_are_not_hashed(self):
+        self.assertEqual(registry.password_to_hash("made\r\nup\n\r"), "madeup")
+        self.assertEqual(registry.password_to_hash(" made up\t"), " made up\t")
+
+
 if __name__ == "__main__":
     unittest.main()
